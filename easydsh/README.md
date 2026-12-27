@@ -1,10 +1,10 @@
 # EasyDSH 远程访问
 
-当前版本：`0.10.4`
+当前版本：`0.10.5`
 
 EasyDSH 是一个独立的 DeepSeek Harness（DSH）插件：通过 **Cloudflare Tunnel + Cloudflare Access** 把本机 DSH Web UI 发布到固定 HTTPS 域名。浏览器经 Access 登录后，插件在 DSH 进程内校验身份并签发 `owner` 会话，同时托管本机 `cloudflared`，让手机、平板或其他电脑都能方便、稳定地访问自己的 DSH。
 
-适配 DSH `0.3.0-rc.4`（`engines.dsh: ^0.3.0-rc.4`）与 Node.js ≥ 22.19。
+适配 DSH `>= 0.3.0-rc.4`（`engines.dsh: >=0.3.0-rc.4`）与 Node.js ≥ 22.19。
 
 ## 核心特性
 

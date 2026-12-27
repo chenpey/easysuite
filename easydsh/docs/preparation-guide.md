@@ -1,6 +1,6 @@
 # 前置准备手册
 
-使用 **一键配置** 开启 EasyDSH 远程访问，只需准备三样东西：Cloudflare 托管的域名、一个最小权限的自定义 User API Token，以及本机环境（DSH 0.3.x 与 `cloudflared`）。
+使用 **一键配置** 开启 EasyDSH 远程访问，只需准备三样东西：Cloudflare 托管的域名、一个最小权限的自定义 User API Token，以及本机环境（DSH ≥ 0.3.0-rc.4 与 `cloudflared`）。
 
 ## 1. 域名与 Zero Trust
 
@@ -34,7 +34,7 @@ Token 由 DSH Credentials 统一托管，不写入明文配置、不回显、不
 
 ### DeepSeek Harness
 
-- **DeepSeek Harness 0.3.x**（`engines.dsh: ^0.3.0-rc.4`，Node.js ≥ 22.19）
+- **DeepSeek Harness ≥ 0.3.0-rc.4**（`engines.dsh: >=0.3.0-rc.4`，Node.js ≥ 22.19）
 
 ### 安装 cloudflared
 

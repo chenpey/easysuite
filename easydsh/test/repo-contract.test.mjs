@@ -65,7 +65,7 @@ test('package manifest is the standalone easydsh bundle with no install-time hoo
   for (const script of ['prepare', 'prepack', 'postinstall', 'install']) {
     assert.equal(pkg.scripts[script], undefined, `unexpected install-time script: ${script}`)
   }
-  assert.match(pkg.engines.dsh, /\^0\.3\.0-rc\.4/)
+  assert.equal(pkg.engines.dsh, '>=0.3.0-rc.4')
   assert.match(pkg.engines.node, />=22\.19\.0/)
   assert.match(pkg.repository.url, /chenpey\/easy_suite\.git/)
   assert.equal(pkg.repository.directory, 'easydsh')

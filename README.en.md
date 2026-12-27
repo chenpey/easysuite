@@ -13,7 +13,7 @@ Easy Suite is a multi-project repository for cross-device file transfer, self-ho
 | [EasyNote](easynote/) | `1.7.2` |
 | [EasyTest](easytest/) | `0.4.2` |
 | [EasyGSync](easygsync/) | `1.2.6` |
-| [EasyDSH](easydsh/) | `0.10.4` |
+| [EasyDSH](easydsh/) | `0.10.5` |
 <!-- versions:end -->
 
 ## Projects
@@ -63,7 +63,7 @@ See [EasyGSync README](easygsync/README.md) for details.
 A standalone remote-access plugin for DeepSeek Harness (DSH) that publishes the DSH Web UI at a fixed HTTPS hostname through Cloudflare Tunnel + Access and verifies Access identities as DSH owner sessions inside the Host process.
 
 - **Key Capabilities**: One-click Cloudflare Tunnel/Access/DNS setup, automatic shared-tunnel ingress port sync, Access JWT/JWKS verification and owner sessions, an identity allowlist, a dedicated settings page, secure DSH Credentials storage, precise cloud cleanup, and packaged `dsh plugin` install/update/uninstall commands (`easydsh-update`, `easydsh-uninstall`).
-- **Tech Stack**: Node.js 22.19+, DSH `^0.3.0-rc.4`, Cloudflare Tunnel + Access APIs, local `cloudflared`, esbuild-built precommitted artifacts.
+- **Tech Stack**: Node.js 22.19+, DSH `>=0.3.0-rc.4`, Cloudflare Tunnel + Access APIs, local `cloudflared`, esbuild-built precommitted artifacts.
 - **Install & Run**: Install with `dsh plugin --profile desktop add "github:chenpey/easy_suite#main&path:/easydsh"`, then update and fully uninstall (Cloudflare resources, profile config and DSH Credentials included) with `dsh plugin --profile desktop exec easydsh-update` and `dsh plugin --profile desktop exec easydsh-uninstall --apply`; verify in the `easydsh` directory with `npm ci --ignore-scripts && npm run check:dist && npm test`.
 
 See [EasyDSH README](easydsh/README.md) for details.
@@ -75,7 +75,7 @@ Run project commands inside each project directory:
 - **EasyDrop / EasyNote**: Node.js 22+
 - **EasyTest**: Python 3.12 / 3.13 with `uv`
 - **EasyGSync**: Prebuilt single binaries ready to run, or Go 1.26+ to build from source
-- **EasyDSH**: Node.js 22.19+, DSH `0.3.0-rc.4` or a compatible release, plus local `cloudflared` for remote runtime
+- **EasyDSH**: Node.js 22.19+, DSH ≥ `0.3.0-rc.4`, plus local `cloudflared` for remote runtime
 
 ## Version Management
 

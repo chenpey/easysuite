@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "EasyDSH",
-    "description": "EasyDSH 用来远程连接你的 DSH：把本机 DSH Web UI 通过 Cloudflare Tunnel + Access 发布到固定 HTTPS 域名，在手机、平板或另一台电脑的浏览器里登录即可使用，无需开放入站端口。内置一键配置、DSH 端口自动同步、本机 cloudflared 托管与专属设置页，凭据保存在 DSH Credentials。安装：dsh plugin --profile desktop add \"github:chenpey/easysuite#main&path:/easydsh\"；更新：dsh plugin --profile desktop exec easydsh-update；卸载：dsh plugin --profile desktop exec easydsh-uninstall --apply。",
+    "description": "在外也能连上自己的 DSH。 EasyDSH 是一个用来远程连接 DSH 的插件：把本机 DSH Web UI 发布到固定 HTTPS 域名，在手机、平板或另一台电脑的浏览器里，经 Cloudflare Access 登录后即可直接进入自己的 DSH，无需开放入站端口。",
     "detail": "docs/DETAIL.zh.md"
   }
 }

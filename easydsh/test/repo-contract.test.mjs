@@ -173,11 +173,11 @@ test('root, main and admin display metadata, configuration preview and icon are 
     assert.equal(bundle.title, 'EasyDSH')
     assert.ok(bundle.description.trim().length > 0)
     assert.equal(bundle.detail, language === 'zh' ? 'docs/DETAIL.zh.md' : 'docs/DETAIL.en.md')
-    assert.match(await read(bundle.detail), /config-entry/)
+    const detailText = await read(bundle.detail)
+    assert.match(detailText, /config-entry/)
     assert.equal(/DSH-Pi|DSH-Remote|dsh-remote|非官方|未实测|未验证|fail-closed|legacy|迁移|安全提示/.test(bundle.description), false)
-    for (const command of LIFECYCLE_COMMANDS) {
-      assert.ok(bundle.description.includes(command), `${language} plugin description is missing: ${command}`)
-    }
+    const overviewLead = detailText.split(/\r?\n\r?\n/u)[0].replaceAll('**', '').trim()
+    assert.equal(bundle.description, overviewLead, `${language} plugin description must mirror the overview lead paragraph`)
     const mainTitle = language === 'zh' ? 'EasyDSH 远程访问' : 'EasyDSH remote access'
     const main = JSON.parse(await read(`main/locale/${language}.json`)).meta
     assert.equal(main.title, mainTitle)

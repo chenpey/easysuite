@@ -1,4 +1,4 @@
-/* easydsh | MIT | bundles @deepseek-ai/schemastery & @deepseek-ai/cosmokit (MIT) */
+/* easydsh | MITNC-1.1 | bundles @deepseek-ai/schemastery & @deepseek-ai/cosmokit (MIT) */
 
 // node_modules/@deepseek-ai/cosmokit/lib/index.js
 function isNullable(value) {

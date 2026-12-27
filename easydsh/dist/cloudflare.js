@@ -1,4 +1,4 @@
-/* easydsh | MIT */
+/* easydsh | MITNC-1.1 */
 
 // src/jwt.js
 var MAX_TOKEN_LENGTH = 8 * 1024;

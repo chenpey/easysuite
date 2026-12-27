@@ -104,3 +104,8 @@ uv run easytest run --root examples/jsonplaceholder
 uv run easytest run mock_cases --root examples/jsonplaceholder
 uv run pytest -c examples/jsonplaceholder/pytest.ini examples/jsonplaceholder/test_cases.py --easytest-root examples/jsonplaceholder
 ```
+
+## 许可
+
+本项目采用 **MIT + No Capture License (MITNC-1.1)**（`SPDX-License-Identifier: LicenseRef-MITNC-1.1`），Source-Available（非 OSI 开源），详见 [LICENSE](LICENSE)。
+

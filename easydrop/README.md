@@ -151,3 +151,8 @@ npm test               # API 与部署协议集成测试
 npm run test:ui        # Playwright 浏览器测试
 bash reset.sh --remote # 重置远端 Worker、D1 与 R2
 ```
+
+## 许可
+
+本项目采用 **MIT + No Capture License (MITNC-1.1)**（`SPDX-License-Identifier: LicenseRef-MITNC-1.1`），Source-Available（非 OSI 开源），详见 [LICENSE](LICENSE)。
+

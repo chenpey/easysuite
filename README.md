@@ -98,3 +98,8 @@ cd easydrop && bash reset.sh --remote
 ```
 
 完成后在项目目录执行 `bash deploy.sh` 即可重新部署。
+
+## 开源协议
+
+本仓库及其下各项目均采用 **MIT + No Capture License (MITNC-1.1)**（`SPDX-License-Identifier: LicenseRef-MITNC-1.1`），Source-Available（非 OSI 开源），详见 [LICENSE](./LICENSE)。
+

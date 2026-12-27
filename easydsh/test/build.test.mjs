@@ -365,9 +365,9 @@ test('buildDist resolves entries and working directory from the provided root wi
     assert.equal(options[0].outfile, join(outDir, 'index.js'))
     assert.equal(options[1].outfile, join(outDir, 'admin.js'))
     assert.equal(options[2].outfile, join(outDir, 'cloudflare.js'))
-    assert.match(options[0].banner.js, /^\/\* easydsh \| MIT \| bundles @deepseek-ai\/schemastery & @deepseek-ai\/cosmokit \(MIT\) \*\/$/)
-    assert.match(options[1].banner.js, /^\/\* easydsh \| MIT \*\/$/)
-    assert.match(options[2].banner.js, /^\/\* easydsh \| MIT \*\/$/)
+    assert.match(options[0].banner.js, /^\/\* easydsh \| MITNC-1\.1 \| bundles @deepseek-ai\/schemastery & @deepseek-ai\/cosmokit \(MIT\) \*\/$/)
+    assert.match(options[1].banner.js, /^\/\* easydsh \| MITNC-1\.1 \*\/$/)
+    assert.match(options[2].banner.js, /^\/\* easydsh \| MITNC-1\.1 \*\/$/)
     assert.doesNotMatch(options[0].banner.js, /9\.9\.9/)
   } finally {
     await rm(fixtureRoot, { recursive: true, force: true })

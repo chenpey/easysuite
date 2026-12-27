@@ -144,3 +144,8 @@ npx playwright install chromium && npm run test:ui
 node scripts/version.mjs bump easynote patch
 node scripts/version.mjs check
 ```
+
+## 许可
+
+本项目采用 **MIT + No Capture License (MITNC-1.1)**（`SPDX-License-Identifier: LicenseRef-MITNC-1.1`），Source-Available（非 OSI 开源），详见 [LICENSE](LICENSE)。
+

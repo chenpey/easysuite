@@ -1,4 +1,4 @@
-/* easydsh | MIT */
+/* easydsh | MITNC-1.1 */
 
 // src/admin.js
 import { randomUUID } from "node:crypto";

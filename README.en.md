@@ -98,3 +98,8 @@ cd easydrop && bash reset.sh --remote
 ```
 
 Run `bash deploy.sh` in the project directory afterwards to redeploy.
+
+## License
+
+This repository and each project under it are licensed under the **MIT + No Capture License (MITNC-1.1)** (`SPDX-License-Identifier: LicenseRef-MITNC-1.1`), a Source-Available license (not OSI Open Source). See [LICENSE](./LICENSE).
+

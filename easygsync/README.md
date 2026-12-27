@@ -226,3 +226,8 @@ GSYNC_CLIENT_ID=<id> GSYNC_CLIENT_SECRET=<secret> make build
 ```
 
 推送 `gsync-v*` 标签后，GitHub Actions（`.github/workflows/release-gsync.yml`）会自动完成格式检查、测试、交叉编译，并发布 4 个平台产物、`install.sh`、`install.ps1` 与 `SHA256SUMS.txt`。仓库 Secrets 必须配置 `GSYNC_CLIENT_ID` 与 `GSYNC_CLIENT_SECRET`，否则发布构建会直接失败。
+
+## 许可
+
+本项目采用 **MIT + No Capture License (MITNC-1.1)**（`SPDX-License-Identifier: LicenseRef-MITNC-1.1`），Source-Available（非 OSI 开源），详见 [LICENSE](LICENSE)。
+

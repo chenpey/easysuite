@@ -39,7 +39,7 @@ export async function buildDist(outDir, esbuild = loadEsbuild(), buildRoot = roo
       sourcemap: false,
       legalComments: 'none',
       banner: {
-        js: `/* easydsh | MIT${entry === 'src/index.js' ? ' | bundles @deepseek-ai/schemastery & @deepseek-ai/cosmokit (MIT)' : ''} */`,
+        js: `/* easydsh | MITNC-1.1${entry === 'src/index.js' ? ' | bundles @deepseek-ai/schemastery & @deepseek-ai/cosmokit (MIT)' : ''} */`,
       },
     })
   }

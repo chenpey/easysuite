@@ -144,3 +144,8 @@ To bump and verify versions from the repository root:
 node scripts/version.mjs bump easynote patch
 node scripts/version.mjs check
 ```
+
+## License
+
+This project is licensed under the **MIT + No Capture License (MITNC-1.1)** (`SPDX-License-Identifier: LicenseRef-MITNC-1.1`), a Source-Available license (not OSI Open Source). See [LICENSE](LICENSE).
+

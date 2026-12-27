@@ -151,3 +151,8 @@ npm test               # API and deploy integration tests
 npm run test:ui        # Playwright browser tests
 bash reset.sh --remote # Reset remote Worker, D1, and R2
 ```
+
+## License
+
+This project is licensed under the **MIT + No Capture License (MITNC-1.1)** (`SPDX-License-Identifier: LicenseRef-MITNC-1.1`), a Source-Available license (not OSI Open Source). See [LICENSE](LICENSE).
+

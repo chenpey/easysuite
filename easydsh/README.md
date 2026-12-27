@@ -1,6 +1,6 @@
 # EasyDSH 远程访问
 
-当前版本：`0.10.6`
+当前版本：`0.10.7`
 
 **在外也能连上自己的 DSH。** EasyDSH 是一个用来远程连接 DeepSeek Harness（DSH）的独立插件：把本机 DSH Web UI 发布到一个固定 HTTPS 域名，手机、平板或另一台电脑打开浏览器、经 Cloudflare Access 登录后，就能直接进入自己的 DSH。不需要给电脑开放入站端口，也不用记随 DSH 启动变化的本地端口。
 

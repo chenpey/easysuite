@@ -6,3 +6,13 @@
 - **Get started**: prepare a Cloudflare-hosted domain, an API Token and the local `cloudflared`, then open the settings page from the entry below.
 
 ![EasyDSH configuration entry: on the DSH plugin detail page, click “EasyDSH remote access >” under Components to open its settings](config-entry.en.svg)
+
+## Install / update / uninstall
+
+```sh
+dsh plugin --profile desktop add "github:chenpey/easysuite#main&path:/easydsh"
+dsh plugin --profile desktop exec easydsh-update
+dsh plugin --profile desktop exec easydsh-uninstall --apply
+```
+
+The three commands install, update and fully uninstall the plugin; restart DSH after running one so it takes effect in new sessions.

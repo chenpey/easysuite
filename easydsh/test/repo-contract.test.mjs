@@ -201,6 +201,9 @@ test('root, main and admin display metadata, configuration preview and icon are 
   for (const name of ['docs/DETAIL.en.md', 'docs/DETAIL.zh.md']) {
     const detail = await read(name)
     assert.doesNotMatch(detail, /preview\.svg|preview\.en\.svg/, 'detail pages show the configuration entry, not a competing install flow')
+    for (const command of LIFECYCLE_COMMANDS) {
+      assert.ok(detail.split('\n').includes(command), `${name} must list ${command} on its own line`)
+    }
     for (const match of detail.matchAll(/\]\(([^)]+\.svg)\)/g)) {
       assert.ok(existsSync(join(root, name, '..', match[1])), `missing detail image ${match[1]} referenced by ${name}`)
     }

@@ -6,3 +6,13 @@
 - **开始使用**：按 [前置准备手册](preparation-guide.md) 准备域名、API Token 与本机 `cloudflared`，再从下方入口打开设置页完成配置。
 
 ![EasyDSH 配置入口：在 DSH 插件详情页的「包含的组件」中点击「EasyDSH 远程访问 >」进入配置页](config-entry.svg)
+
+## 安装 / 更新 / 卸载
+
+```sh
+dsh plugin --profile desktop add "github:chenpey/easysuite#main&path:/easydsh"
+dsh plugin --profile desktop exec easydsh-update
+dsh plugin --profile desktop exec easydsh-uninstall --apply
+```
+
+三条命令分别完成首次安装、更新与完全卸载；执行后重启 DSH，新会话生效。

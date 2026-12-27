@@ -22,7 +22,7 @@ window.__ModuleLoader__.load({
     const WRITE_TIMEOUT_CLEANUP_MS = 190000
 
     const zh = {
-      summary: 'EasyDSH：通过 Cloudflare Tunnel + Access 远程访问 DSH Web UI。',
+      summary: 'EasyDSH：从手机、平板或另一台电脑远程连接并访问你的 DSH。',
       loading: '正在读取配置…',
       loadFailed: '读取配置失败',
       retry: '重试',
@@ -39,10 +39,10 @@ window.__ModuleLoader__.load({
       clockSkewInvalid: '时钟偏差必须是 0–120 之间的数字。',
       saveFailed: '保存失败',
       sectionGuide: '快速开始',
-      guideIntro: '先在 Cloudflare 准备域名和 API Token，然后：',
+      guideIntro: '要让手机、平板或另一台电脑连上本机 DSH，先在 Cloudflare 准备域名和 API Token，然后：',
       guideStep1: '「公网主机名」推荐使用 dsh.你的域名，例如 dsh.example.com。留空也可以：Token 只能访问一个 Zone 时，自动配置会使用 dsh.<该 Zone>。',
       guideStep2: '在「一键配置」粘贴 Cloudflare API Token，点「自动配置并启用」。插件会创建或复用 Access 应用与 Allow 策略、Tunnel、路由和 DNS 记录，然后保存并启用。',
-      guideStep3: '打开公网主机名，用 Cloudflare Access 登录后即可进入 DSH。',
+      guideStep3: '在手机、平板或另一台电脑打开公网主机名，用 Cloudflare Access 登录后即可进入 DSH。',
       guideLink: '打开使用说明',
       sectionAuto: '一键配置',
       autoIntro: '只需公网主机名和 Cloudflare API Token。点一下，插件会在 Cloudflare 创建或复用 Access 应用、Tunnel 与 DNS 记录，并自动保存、启用，无需再点底部的「保存」。',
@@ -92,7 +92,7 @@ window.__ModuleLoader__.load({
     }
 
     const en = {
-      summary: 'EasyDSH: reach the DSH Web UI through Cloudflare Tunnel + Access.',
+      summary: 'EasyDSH: connect to and use your DSH remotely from your phone, tablet or another computer.',
       loading: 'Loading configuration…',
       loadFailed: 'Could not load the configuration',
       retry: 'Retry',
@@ -109,10 +109,10 @@ window.__ModuleLoader__.load({
       clockSkewInvalid: 'Clock skew must be a number between 0 and 120.',
       saveFailed: 'Save failed',
       sectionGuide: 'Quick start',
-      guideIntro: 'Prepare a domain and an API token in Cloudflare, then:',
+      guideIntro: 'To reach this DSH from your phone, tablet or another computer, prepare a Cloudflare-hosted domain and an API Token, then:',
       guideStep1: 'Use dsh.your-domain as the Public hostname, for example dsh.example.com. Or leave it empty: when the token can access one zone, setup uses dsh.<that zone>.',
       guideStep2: 'Paste your Cloudflare API Token under One-click setup and press “Configure and enable”. The plugin creates or reuses the Access application and Allow policy, Tunnel, its route and the DNS record, then saves and enables remote access.',
-      guideStep3: 'Open the public hostname, sign in through Cloudflare Access, and you are in DSH.',
+      guideStep3: 'Open the public hostname on your phone, tablet or another computer, sign in through Cloudflare Access, and you are in DSH.',
       guideLink: 'Open the usage guide',
       sectionAuto: 'One-click setup',
       autoIntro: 'Only a public hostname and a Cloudflare API Token are needed. One click finds or creates the Access application, Tunnel and DNS record in Cloudflare, then saves and enables the plugin. No extra Save is needed.',

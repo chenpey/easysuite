@@ -2,7 +2,7 @@
 
 [简体中文](README.md) | [English](README.en.md)
 
-Easy Suite 是一个多项目工具集，包含跨设备文件中转、自托管 Markdown 笔记、表格驱动测试框架、Google Drive 单向备份工具，以及面向 DeepSeek Harness 的 Cloudflare 远程访问插件。各项目相互独立，拥有各自的配置与文档。
+Easy Suite 是一个多项目工具集，包含跨设备文件中转、自托管 Markdown 笔记、表格驱动测试框架、Google Drive 单向备份工具，以及用来远程连接 DeepSeek Harness（DSH）的插件。各项目相互独立，拥有各自的配置与文档。
 
 ## 版本
 
@@ -13,7 +13,7 @@ Easy Suite 是一个多项目工具集，包含跨设备文件中转、自托管
 | [EasyNote](easynote/) | `1.7.2` |
 | [EasyTest](easytest/) | `0.4.2` |
 | [EasyGSync](easygsync/) | `1.2.6` |
-| [EasyDSH](easydsh/) | `0.10.5` |
+| [EasyDSH](easydsh/) | `0.10.6` |
 <!-- versions:end -->
 
 ## 项目目录
@@ -60,9 +60,9 @@ Easy Suite 是一个多项目工具集，包含跨设备文件中转、自托管
 
 ### [EasyDSH](easydsh/)
 
-独立的 DeepSeek Harness（DSH）远程访问插件，通过 Cloudflare Tunnel + Access 将 DSH Web UI 发布到固定 HTTPS 域名，并在 Host 进程内把 Access 身份校验为 DSH owner 会话。
+用来远程连接 DeepSeek Harness（DSH）的独立插件：把本机 DSH Web UI 通过 Cloudflare Tunnel + Access 发布到固定 HTTPS 域名，在手机、平板或另一台电脑的浏览器里登录后即可使用，无需开放入站端口。
 
-- **核心能力**：Cloudflare Tunnel/Access/DNS 一键配置、共享 Tunnel ingress 端口自动同步、Access JWT/JWKS 身份校验与 owner 会话、身份允许列表、专属设置页、DSH Credentials 安全存储、精确云端清理，以及 `dsh plugin` 安装/更新/卸载命令封装（`easydsh-update`、`easydsh-uninstall`）。
+- **核心能力**：固定 HTTPS 域名远程访问 DSH、Cloudflare Tunnel/Access/DNS 一键配置、共享 Tunnel ingress 端口自动同步、Access JWT/JWKS 身份校验与 owner 会话、身份允许列表、专属设置页、DSH Credentials 安全存储、精确云端清理，以及 `dsh plugin` 安装/更新/卸载命令封装（`easydsh-update`、`easydsh-uninstall`）。
 - **技术栈**：Node.js 22.19+、DSH `>=0.3.0-rc.4`、Cloudflare Tunnel + Access API、本地 `cloudflared`、esbuild 预构建产物。
 - **安装与运行**：使用 `dsh plugin --profile desktop add "github:chenpey/easy_suite#main&path:/easydsh"` 安装，再用 `dsh plugin --profile desktop exec easydsh-update`、`dsh plugin --profile desktop exec easydsh-uninstall --apply` 完成更新与完全卸载（含 Cloudflare 云端资源、profile 配置与 DSH Credentials 清理）；在 `easydsh` 目录运行 `npm ci --ignore-scripts && npm run check:dist && npm test` 验证。
 

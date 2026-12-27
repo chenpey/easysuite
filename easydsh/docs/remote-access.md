@@ -1,9 +1,10 @@
 # EasyDSH · 功能与运维说明
 
-EasyDSH 通过 Cloudflare Tunnel + Cloudflare Access 为 DSH Web UI 提供固定 HTTPS 域名访问。浏览器经 Access 登录后，插件在 DSH Host 进程内完成身份验证并建立 `owner` 会话，同时托管本机 `cloudflared` 进程。
+EasyDSH 是一个用来远程连接 DSH 的插件：把本机 DSH Web UI 发布到固定 HTTPS 域名，让你在手机、平板或另一台电脑的浏览器里，经 Cloudflare Access 登录后直接使用自己的 DSH。连接由本机 `cloudflared` 主动向外建立，无需开放入站端口，也不受 DSH 本地端口变化影响。浏览器经 Access 登录后，插件在 DSH Host 进程内完成身份验证并建立 `owner` 会话。
 
 ## 功能概览
 
+- **随处连接 DSH**：固定 HTTPS 域名供手机、平板与其它电脑的浏览器访问；DSH 每次启动绑定新的回环端口时自动同步 Tunnel ingress。
 - **Host 内身份验证**：校验 Cloudflare Access JWT / JWKS、issuer、audience、有效期与允许时钟偏差（0–120 秒），支持未知 `kid` 的平滑刷新与 JWKS 公钥缓存。验证通过且命中允许身份后建立 DSH `owner` Peer。
 - **身份允许列表**：`allowedIdentities` 支持完整邮箱、`@域名` 与 `sub:<subject>`；留空时接受该 Access 应用允许的全部登录用户。一键托管策略支持完整邮箱与 `@域名`。
 - **可信回环连接**：适配 DSH webServer 的明文回环 HTTP 监听，由 Cloudflare 边缘终止 TLS；支持 `localhost`、`*.localhost`、`127.0.0.0/8` 与 `::1`。

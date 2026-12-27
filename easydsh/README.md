@@ -1,20 +1,29 @@
 # EasyDSH 远程访问
 
-当前版本：`0.10.5`
+当前版本：`0.10.6`
 
-EasyDSH 是一个独立的 DeepSeek Harness（DSH）插件：通过 **Cloudflare Tunnel + Cloudflare Access** 把本机 DSH Web UI 发布到固定 HTTPS 域名。浏览器经 Access 登录后，插件在 DSH 进程内校验身份并签发 `owner` 会话，同时托管本机 `cloudflared`，让手机、平板或其他电脑都能方便、稳定地访问自己的 DSH。
+**在外也能连上自己的 DSH。** EasyDSH 是一个用来远程连接 DeepSeek Harness（DSH）的独立插件：把本机 DSH Web UI 发布到一个固定 HTTPS 域名，手机、平板或另一台电脑打开浏览器、经 Cloudflare Access 登录后，就能直接进入自己的 DSH。不需要给电脑开放入站端口，也不用记随 DSH 启动变化的本地端口。
+
+浏览器登录后，插件在 DSH 进程内校验 Cloudflare Access 身份并建立 `owner` 会话，同时托管本机 `cloudflared`；内置一键配置、端口自动同步、DSH Credentials 安全存储与专属设置页。
 
 适配 DSH `>= 0.3.0-rc.4`（`engines.dsh: >=0.3.0-rc.4`）与 Node.js ≥ 22.19。
 
+## 使用流程
+
+1. 用下方安装命令安装插件并重启 DSH。
+2. 按 [前置准备手册](docs/preparation-guide.md) 准备 Cloudflare 托管域名、最小权限 User API Token 与本机 `cloudflared`。
+3. 在本机 DSH 的 EasyDSH 设置页填写公网主机名与 Cloudflare API Token，点击 **自动配置并启用**。
+4. 在手机、平板或另一台电脑打开 `https://<你的公网主机名>`，用 Cloudflare Access 登录后即可进入 DSH。
+
 ## 核心特性
 
+- **随处连接 DSH**：一个固定 HTTPS 域名访问本机 DSH，电脑、手机、平板浏览器通用；隧道由本机 `cloudflared` 主动向外建立，无需开放入站端口。
 - **一键配置**：填写公网主机名与 Cloudflare API Token，自动创建或复用 Access 应用、Allow 策略、共享 Tunnel、ingress 规则与 DNS CNAME，并自动保存启用。
-- **平滑兼容**：支持复用已有 Access 应用、共享 Tunnel 与 DNS 记录，新资源统一使用 `EasyDSH <主机名>`、`EasyDSH allow` 与 `easydsh` 命名。
 - **端口自动同步**：DSH Desktop 每次启动绑定新的回环端口时，插件自动把共享 Tunnel 对应主机名的 ingress 指向当前 DSH 地址，重启后也能直接访问。
-- **完整身份校验**：在 Host 进程内完成 Cloudflare Access JWT / JWKS 校验、允许身份过滤与 owner Peer 会话建立；支持完整邮箱、`@域名` 与 `sub:<subject>`。
+- **只有你能进**：在 Host 进程内完成 Cloudflare Access JWT / JWKS 校验、允许身份过滤与 `owner` 会话建立；支持完整邮箱、`@域名` 与 `sub:<subject>`。
 - **凭据安全管理**：Cloudflare API Token 与 Tunnel Token 保存在 DSH Credentials（`CLOUDFLARE_API_TOKEN`、`CLOUDFLARE_TUNNEL_TOKEN`），不写入明文配置、不回显、不记日志。
 - **专属设置页**：在 DSH Plugins 中直接打开 EasyDSH 设置页，查看状态、允许身份、端口同步与清理选项；经公网访问时自动启用只读保护。
-- **可控清理与回滚**：保存与清理内置校验、幂等复用、补偿回滚和精确归属检查；共享 Tunnel 始终保持可用，云端资源按需清理。
+- **平滑兼容与可控清理**：支持复用已有 Access 应用、共享 Tunnel 与 DNS 记录；保存与清理内置校验、幂等复用、补偿回滚和精确归属检查，共享 Tunnel 始终保持可用，云端资源按需清理。
 
 完整功能与运维说明见 [远程访问说明](docs/remote-access.md)。
 
@@ -46,7 +55,7 @@ dsh plugin --profile desktop exec easydsh-uninstall --apply
 
 ![EasyDSH 配置入口：在 EasyDSH 插件详情页的「包含的组件」中点击 EasyDSH 远程访问 > 进入设置页](docs/config-entry.svg)
 
-一键配置会自动完成 Zero Trust 团队域读取、Access 应用与 Allow 策略配置、共享 Tunnel 与 ingress 配置、CNAME 配置、`connection.trustedHosts` 更新以及插件保存启用。成功后即可打开公网主机名，经 Cloudflare Access 登录进入 DSH。
+一键配置会自动完成 Zero Trust 团队域读取、Access 应用与 Allow 策略配置、共享 Tunnel 与 ingress 配置、CNAME 配置、`connection.trustedHosts` 更新以及插件保存启用。成功后打开公网主机名，经 Cloudflare Access 登录即可进入 DSH。
 
 - 允许身份留空时，新建策略默认放行 Cloudflare 账号邮箱，也可以在设置页填入完整邮箱、`@域名` 或 `sub:<subject>`。
 - 公网主机名留空时，Token 可访问唯一 Zone 的情况下自动使用 `dsh.<该 Zone>`。

@@ -1,7 +1,7 @@
 {
   "name": "easydsh",
-  "version": "0.10.5",
-  "description": "EasyDSH: expose the DSH Web UI through Cloudflare Tunnel and Cloudflare Access, verifying Access JWTs as DSH owner sessions and managing a local cloudflared process.",
+  "version": "0.10.6",
+  "description": "EasyDSH: connect to your DSH remotely. Publishes the local DSH Web UI at a fixed HTTPS hostname through Cloudflare Tunnel + Cloudflare Access so you can open it from your phone, tablet or another computer, with one-click setup, automatic port sync, owner-session identity verification and a managed local cloudflared process.",
   "license": "SEE LICENSE IN LICENSE",
   "type": "module",
   "engines": {

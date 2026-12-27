@@ -2,7 +2,7 @@
 
 [简体中文](README.md) | [English](README.en.md)
 
-Easy Suite is a multi-project repository for cross-device file transfer, self-hosted Markdown notes, table-driven API testing, one-way Google Drive backups, and a Cloudflare remote-access plugin for DeepSeek Harness. Each project is independent with its own configuration and documentation.
+Easy Suite is a multi-project repository for cross-device file transfer, self-hosted Markdown notes, table-driven API testing, one-way Google Drive backups, and a plugin for connecting to DeepSeek Harness (DSH) remotely. Each project is independent with its own configuration and documentation.
 
 ## Versions
 
@@ -13,7 +13,7 @@ Easy Suite is a multi-project repository for cross-device file transfer, self-ho
 | [EasyNote](easynote/) | `1.7.2` |
 | [EasyTest](easytest/) | `0.4.2` |
 | [EasyGSync](easygsync/) | `1.2.6` |
-| [EasyDSH](easydsh/) | `0.10.5` |
+| [EasyDSH](easydsh/) | `0.10.6` |
 <!-- versions:end -->
 
 ## Projects
@@ -60,9 +60,9 @@ See [EasyGSync README](easygsync/README.md) for details.
 
 ### [EasyDSH](easydsh/)
 
-A standalone remote-access plugin for DeepSeek Harness (DSH) that publishes the DSH Web UI at a fixed HTTPS hostname through Cloudflare Tunnel + Access and verifies Access identities as DSH owner sessions inside the Host process.
+A standalone plugin for connecting to DeepSeek Harness (DSH) remotely: it publishes your local DSH Web UI at a fixed HTTPS hostname through Cloudflare Tunnel + Access, so you can open it from your phone, tablet or another computer after signing in, with no inbound ports to open.
 
-- **Key Capabilities**: One-click Cloudflare Tunnel/Access/DNS setup, automatic shared-tunnel ingress port sync, Access JWT/JWKS verification and owner sessions, an identity allowlist, a dedicated settings page, secure DSH Credentials storage, precise cloud cleanup, and packaged `dsh plugin` install/update/uninstall commands (`easydsh-update`, `easydsh-uninstall`).
+- **Key Capabilities**: remote access to DSH at a fixed HTTPS hostname, one-click Cloudflare Tunnel/Access/DNS setup, automatic shared-tunnel ingress port sync, Access JWT/JWKS verification and owner sessions, an identity allowlist, a dedicated settings page, secure DSH Credentials storage, precise cloud cleanup, and packaged `dsh plugin` install/update/uninstall commands (`easydsh-update`, `easydsh-uninstall`).
 - **Tech Stack**: Node.js 22.19+, DSH `>=0.3.0-rc.4`, Cloudflare Tunnel + Access APIs, local `cloudflared`, esbuild-built precommitted artifacts.
 - **Install & Run**: Install with `dsh plugin --profile desktop add "github:chenpey/easy_suite#main&path:/easydsh"`, then update and fully uninstall (Cloudflare resources, profile config and DSH Credentials included) with `dsh plugin --profile desktop exec easydsh-update` and `dsh plugin --profile desktop exec easydsh-uninstall --apply`; verify in the `easydsh` directory with `npm ci --ignore-scripts && npm run check:dist && npm test`.
 

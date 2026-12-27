@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "EasyDSH remote access",
-    "description": "Cloudflare Tunnel + Access remote access for DSH with one-click setup, automatic ingress port sync, Access JWT verification and owner-only settings. Open this component to configure and enable remote access."
+    "description": "Connect to your DSH remotely from your phone, tablet or another computer: publishes it at a fixed HTTPS hostname through Cloudflare Tunnel + Access, with automatic setup and port sync and sign-in identity checks in DSH. Open this component to configure and enable remote access."
   }
 }

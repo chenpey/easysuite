@@ -1,6 +1,6 @@
 # 前置准备手册
 
-使用 **一键配置** 开启 EasyDSH 远程访问，只需准备三样东西：Cloudflare 托管的域名、一个最小权限的自定义 User API Token，以及本机环境（DSH ≥ 0.3.0-rc.4 与 `cloudflared`）。
+要用 **一键配置** 让手机、平板或另一台电脑远程连上本机 DSH，只需准备三样东西：Cloudflare 托管的域名、一个最小权限的自定义 User API Token，以及本机环境（DSH ≥ 0.3.0-rc.4 与 `cloudflared`）。
 
 ## 1. 域名与 Zero Trust
 

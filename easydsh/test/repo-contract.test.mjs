@@ -11,6 +11,11 @@ const root = fileURLToPath(new URL('..', import.meta.url)).replace(/\/+$/, '')
 const read = (relativePath) => readFile(join(root, relativePath), 'utf8')
 const pkg = JSON.parse(await read('package.json'))
 const lock = JSON.parse(await read('package-lock.json'))
+const LIFECYCLE_COMMANDS = [
+  'dsh plugin --profile desktop add "github:chenpey/easysuite#main&path:/easydsh"',
+  'dsh plugin --profile desktop exec easydsh-update',
+  'dsh plugin --profile desktop exec easydsh-uninstall --apply',
+]
 
 function escapeRegExp(text) {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -170,8 +175,9 @@ test('root, main and admin display metadata, configuration preview and icon are 
     assert.equal(bundle.detail, language === 'zh' ? 'docs/DETAIL.zh.md' : 'docs/DETAIL.en.md')
     assert.match(await read(bundle.detail), /config-entry/)
     assert.equal(/DSH-Pi|DSH-Remote|dsh-remote|非官方|未实测|未验证|fail-closed|legacy|迁移|安全提示/.test(bundle.description), false)
-    assert.match(bundle.description, /easydsh-update/)
-    assert.match(bundle.description, /easydsh-uninstall/)
+    for (const command of LIFECYCLE_COMMANDS) {
+      assert.ok(bundle.description.includes(command), `${language} plugin description is missing: ${command}`)
+    }
     const mainTitle = language === 'zh' ? 'EasyDSH 远程访问' : 'EasyDSH remote access'
     const main = JSON.parse(await read(`main/locale/${language}.json`)).meta
     assert.equal(main.title, mainTitle)
@@ -276,11 +282,7 @@ test('README exposes only three lifecycle commands while keeping positive config
   const readme = await read('README.md')
   assert.match(readme, new RegExp(`当前版本：\x60${escapeRegExp(pkg.version)}\x60`))
   const commands = readme.split('\n').filter((line) => line.startsWith('dsh plugin '))
-  assert.deepEqual(commands, [
-    'dsh plugin --profile desktop add "github:chenpey/easysuite#main&path:/easydsh"',
-    'dsh plugin --profile desktop exec easydsh-update',
-    'dsh plugin --profile desktop exec easydsh-uninstall --apply',
-  ])
+  assert.deepEqual(commands, LIFECYCLE_COMMANDS)
   assert.doesNotMatch(readme, /dlx|easydsh install|easydsh update|easydsh uninstall|--version|easydsh help|--help|exec easydsh |DSH-Pi|DSH-Remote|dsh-remote|非官方|未实测|未验证|fail-closed|legacy|迁移/)
   assert.match(readme, /核心特性/)
   assert.match(readme, /启用与一键配置/)

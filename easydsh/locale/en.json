@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "EasyDSH",
-    "description": "EasyDSH lets you connect to your DSH remotely: it publishes your local DSH Web UI at a fixed HTTPS hostname through Cloudflare Tunnel + Cloudflare Access, so you can open it from your phone, tablet or another computer after signing in, with no inbound ports to open. It includes one-click setup, automatic DSH port sync, local cloudflared management and a dedicated settings page, and stores credentials in DSH Credentials. Install, update or uninstall with three dsh plugin commands: add, exec easydsh-update and exec easydsh-uninstall --apply.",
+    "description": "EasyDSH lets you connect to your DSH remotely: it publishes your local DSH Web UI at a fixed HTTPS hostname through Cloudflare Tunnel + Cloudflare Access, so you can open it from your phone, tablet or another computer after signing in, with no inbound ports to open. It includes one-click setup, automatic DSH port sync, local cloudflared management and a dedicated settings page, and stores credentials in DSH Credentials. Install: dsh plugin --profile desktop add \"github:chenpey/easysuite#main&path:/easydsh\"; update: dsh plugin --profile desktop exec easydsh-update; uninstall: dsh plugin --profile desktop exec easydsh-uninstall --apply.",
     "detail": "docs/DETAIL.en.md"
   }
 }

@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/chenpey/easy_suite/easygsync/internal/archiver"
+	"github.com/chenpey/easysuite/easygsync/internal/archiver"
 )
 
 // TestArchiveLifecycleAndRetention covers AC-15: empty-source protection,

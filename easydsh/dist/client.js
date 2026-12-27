@@ -13,7 +13,7 @@ window.__ModuleLoader__.load({
     // plugins.row.config is keyed by "<bundle package name>#<row id>";
     // the row's module specifier (easydsh/main) is not the key.
     const PAGE_KEY = 'easydsh#easydsh'
-    const PREP_URL = 'https://github.com/chenpey/easy_suite/blob/main/easydsh/README.md'
+    const PREP_URL = 'https://github.com/chenpey/easysuite/blob/main/easydsh/README.md'
     const PROTOCOL_ERROR = Symbol('protocol-error')
     const LOAD_TIMEOUT = Symbol('load-timeout')
     const GET_TIMEOUT_CONFIG_MS = 30000

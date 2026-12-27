@@ -5,7 +5,7 @@ DIST_DIR := dist
 # VERSION is stamped into `gsync status`; git describe is only a convenience, so a
 # build outside a git checkout (or a source tarball) keeps the development value.
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo development)
-MODULE := github.com/chenpey/easy_suite/easygsync
+MODULE := github.com/chenpey/easysuite/easygsync
 LDFLAGS := -s -w -X $(MODULE)/internal/cli.version=$(VERSION)
 ifneq ($(strip $(GSYNC_CLIENT_ID)),)
 LDFLAGS += -X $(MODULE)/internal/auth.DefaultClientID=$(GSYNC_CLIENT_ID)

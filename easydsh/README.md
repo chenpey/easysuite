@@ -32,7 +32,7 @@
 以下三条命令均由 `dsh plugin` 封装，分别完成首次安装、更新与完全卸载：
 
 ```sh
-dsh plugin --profile desktop add "github:chenpey/easy_suite#main&path:/easydsh"
+dsh plugin --profile desktop add "github:chenpey/easysuite#main&path:/easydsh"
 dsh plugin --profile desktop exec easydsh-update
 dsh plugin --profile desktop exec easydsh-uninstall --apply
 ```
@@ -76,7 +76,7 @@ npm run check:dist        # 校验预构建产物与 src 完全一致
 npm test                  # 单元测试（含生命周期命令行封装）
 ```
 
-源码在 `src/`，`dist/` 是随仓库提交的发布产物。修改源码后运行 `npm run build` 并提交 `dist/`。`dist` 文件头保持稳定，不内嵌版本号；在 easy_suite 根目录执行 `node scripts/version.mjs bump easydsh <kind>` 即可同步版本号到包清单、锁文件、README 与版本总表。
+源码在 `src/`，`dist/` 是随仓库提交的发布产物。修改源码后运行 `npm run build` 并提交 `dist/`。`dist` 文件头保持稳定，不内嵌版本号；在 easysuite 根目录执行 `node scripts/version.mjs bump easydsh <kind>` 即可同步版本号到包清单、锁文件、README 与版本总表。
 
 ## 许可
 

@@ -11,9 +11,9 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/chenpey/easy_suite/easygsync/internal/archiver"
-	"github.com/chenpey/easy_suite/easygsync/internal/drive"
-	"github.com/chenpey/easy_suite/easygsync/internal/scanner"
+	"github.com/chenpey/easysuite/easygsync/internal/archiver"
+	"github.com/chenpey/easysuite/easygsync/internal/drive"
+	"github.com/chenpey/easysuite/easygsync/internal/scanner"
 )
 
 // archiveStampLen is the length of the "<YYYYMMDD-HHMMSSZ>" part of a snapshot

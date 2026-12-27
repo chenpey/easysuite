@@ -5,7 +5,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/chenpey/easy_suite/easygsync/internal/drive"
+	"github.com/chenpey/easysuite/easygsync/internal/drive"
 )
 
 // failingAuthError is a test double for a credential error that is not the

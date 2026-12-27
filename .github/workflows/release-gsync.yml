@@ -58,9 +58,9 @@ jobs:
             echo "::error::repository secrets GSYNC_CLIENT_ID and GSYNC_CLIENT_SECRET are required so released binaries can run 'gsync login' without a user-supplied credentials.json" >&2
             exit 1
           fi
-          ldflags="-s -w -X github.com/chenpey/easy_suite/easygsync/internal/cli.version=${GSYNC_VERSION}"
-          ldflags+=" -X github.com/chenpey/easy_suite/easygsync/internal/auth.DefaultClientID=${GSYNC_CLIENT_ID}"
-          ldflags+=" -X github.com/chenpey/easy_suite/easygsync/internal/auth.DefaultClientSecret=${GSYNC_CLIENT_SECRET}"
+          ldflags="-s -w -X github.com/chenpey/easysuite/easygsync/internal/cli.version=${GSYNC_VERSION}"
+          ldflags+=" -X github.com/chenpey/easysuite/easygsync/internal/auth.DefaultClientID=${GSYNC_CLIENT_ID}"
+          ldflags+=" -X github.com/chenpey/easysuite/easygsync/internal/auth.DefaultClientSecret=${GSYNC_CLIENT_SECRET}"
 
           mkdir -p dist
           targets=(

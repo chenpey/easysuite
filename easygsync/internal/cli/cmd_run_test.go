@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/chenpey/easy_suite/easygsync/internal/lock"
-	"github.com/chenpey/easy_suite/easygsync/internal/state"
+	"github.com/chenpey/easysuite/easygsync/internal/lock"
+	"github.com/chenpey/easysuite/easygsync/internal/state"
 )
 
 // assertCommandFailureLogged covers AC-L8 item 1: a failed non-status command

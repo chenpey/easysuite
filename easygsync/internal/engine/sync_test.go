@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/chenpey/easy_suite/easygsync/internal/scanner"
+	"github.com/chenpey/easysuite/easygsync/internal/scanner"
 )
 
 // TestSyncCircuitBreakerCount covers AC-03: a planned deletion count above

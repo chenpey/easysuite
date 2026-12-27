@@ -123,7 +123,7 @@ func isFileURLBuilderName(name string) bool {
 // internal/state.
 func TestNoStateDependency(t *testing.T) {
 	root := repoRoot(t)
-	const forbidden = "github.com/chenpey/easy_suite/easygsync/internal/state"
+	const forbidden = "github.com/chenpey/easysuite/easygsync/internal/state"
 	entries, err := os.ReadDir(filepath.Join(root, "internal", "drive"))
 	if err != nil {
 		t.Fatalf("read internal/drive: %v", err)

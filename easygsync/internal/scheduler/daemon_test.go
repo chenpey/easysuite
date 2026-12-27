@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/chenpey/easy_suite/easygsync/internal/config"
-	"github.com/chenpey/easy_suite/easygsync/internal/drive"
-	"github.com/chenpey/easy_suite/easygsync/internal/engine"
+	"github.com/chenpey/easysuite/easygsync/internal/config"
+	"github.com/chenpey/easysuite/easygsync/internal/drive"
+	"github.com/chenpey/easysuite/easygsync/internal/engine"
 )
 
 // fakeRunner records every cycle it is asked to run, together with the wall

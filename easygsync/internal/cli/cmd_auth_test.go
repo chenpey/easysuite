@@ -10,8 +10,8 @@ import (
 
 	"github.com/zalando/go-keyring"
 
-	"github.com/chenpey/easy_suite/easygsync/internal/auth"
-	"github.com/chenpey/easy_suite/easygsync/internal/cred"
+	"github.com/chenpey/easysuite/easygsync/internal/auth"
+	"github.com/chenpey/easysuite/easygsync/internal/cred"
 )
 
 // TestLoginPKCEStoresToken covers AC-18 item 1: the printed authorization URL

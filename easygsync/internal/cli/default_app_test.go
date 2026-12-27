@@ -10,9 +10,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/chenpey/easy_suite/easygsync/internal/auth"
-	"github.com/chenpey/easy_suite/easygsync/internal/drive"
-	"github.com/chenpey/easy_suite/easygsync/internal/paths"
+	"github.com/chenpey/easysuite/easygsync/internal/auth"
+	"github.com/chenpey/easysuite/easygsync/internal/drive"
+	"github.com/chenpey/easysuite/easygsync/internal/paths"
 )
 
 // TestNewDefaultAppWiresProductionDependencies covers the assembly the thin

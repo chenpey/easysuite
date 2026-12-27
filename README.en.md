@@ -64,7 +64,7 @@ A standalone plugin for connecting to DeepSeek Harness (DSH) remotely: it publis
 
 - **Key Capabilities**: remote access to DSH at a fixed HTTPS hostname, one-click Cloudflare Tunnel/Access/DNS setup, automatic shared-tunnel ingress port sync, Access JWT/JWKS verification and owner sessions, an identity allowlist, a dedicated settings page, secure DSH Credentials storage, precise cloud cleanup, and packaged `dsh plugin` install/update/uninstall commands (`easydsh-update`, `easydsh-uninstall`).
 - **Tech Stack**: Node.js 22.19+, DSH `>=0.3.0-rc.4`, Cloudflare Tunnel + Access APIs, local `cloudflared`, esbuild-built precommitted artifacts.
-- **Install & Run**: Install with `dsh plugin --profile desktop add "github:chenpey/easy_suite#main&path:/easydsh"`, then update and fully uninstall (Cloudflare resources, profile config and DSH Credentials included) with `dsh plugin --profile desktop exec easydsh-update` and `dsh plugin --profile desktop exec easydsh-uninstall --apply`; verify in the `easydsh` directory with `npm ci --ignore-scripts && npm run check:dist && npm test`.
+- **Install & Run**: Install with `dsh plugin --profile desktop add "github:chenpey/easysuite#main&path:/easydsh"`, then update and fully uninstall (Cloudflare resources, profile config and DSH Credentials included) with `dsh plugin --profile desktop exec easydsh-update` and `dsh plugin --profile desktop exec easydsh-uninstall --apply`; verify in the `easydsh` directory with `npm ci --ignore-scripts && npm run check:dist && npm test`.
 
 See [EasyDSH README](easydsh/README.md) for details.
 

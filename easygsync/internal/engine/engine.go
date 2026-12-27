@@ -19,10 +19,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/chenpey/easy_suite/easygsync/internal/config"
-	"github.com/chenpey/easy_suite/easygsync/internal/drive"
-	"github.com/chenpey/easy_suite/easygsync/internal/scanner"
-	"github.com/chenpey/easy_suite/easygsync/internal/state"
+	"github.com/chenpey/easysuite/easygsync/internal/config"
+	"github.com/chenpey/easysuite/easygsync/internal/drive"
+	"github.com/chenpey/easysuite/easygsync/internal/scanner"
+	"github.com/chenpey/easysuite/easygsync/internal/state"
 )
 
 var (

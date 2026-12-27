@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/chenpey/easy_suite/easygsync/internal/lock"
-	"github.com/chenpey/easy_suite/easygsync/internal/state"
+	"github.com/chenpey/easysuite/easygsync/internal/lock"
+	"github.com/chenpey/easysuite/easygsync/internal/state"
 )
 
 // TestStatusNotLoggedIn covers AC-19 item 2: an offline status of a fresh

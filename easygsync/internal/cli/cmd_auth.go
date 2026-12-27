@@ -6,7 +6,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/chenpey/easy_suite/easygsync/internal/cred"
+	"github.com/chenpey/easysuite/easygsync/internal/cred"
 )
 
 // newLoginCmd runs the PKCE authorization-code flow over a 127.0.0.1 loopback

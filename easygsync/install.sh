@@ -1,7 +1,7 @@
 #!/bin/sh
 # gsync installer.
 #
-#   curl -fsSL https://github.com/chenpey/easy_suite/releases/latest/download/install.sh | sh
+#   curl -fsSL https://github.com/chenpey/easysuite/releases/latest/download/install.sh | sh
 #
 # It installs the binary and every bit of gsync state into one hidden directory
 # (default "$HOME/.gsync") and puts that directory first on PATH for the current
@@ -18,7 +18,7 @@
 
 set -eu
 
-repo="chenpey/easy_suite"
+repo="chenpey/easysuite"
 home_dir="${GSYNC_HOME:-$HOME/.gsync}"
 bin_dir="$home_dir/bin"
 bin_path="$bin_dir/gsync"

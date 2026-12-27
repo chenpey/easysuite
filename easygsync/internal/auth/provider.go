@@ -6,7 +6,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/chenpey/easy_suite/easygsync/internal/cred"
+	"github.com/chenpey/easysuite/easygsync/internal/cred"
 )
 
 const (

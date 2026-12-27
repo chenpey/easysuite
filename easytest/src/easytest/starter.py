@@ -30,7 +30,7 @@ uv run pytest /本项目的绝对路径/test_cases.py --easytest-root /本项目
 
 ```bash
 uv venv
-uv pip install /本机/easy_suite/easytest
+uv pip install /本机/easysuite/easytest
 source .venv/bin/activate
 easytest run
 pytest
@@ -51,7 +51,7 @@ macOS/Linux 选择 `.venv/bin/python`，Windows 选择
 python -c "import sys, easytest; print(sys.executable); print(easytest.__version__)"
 ```
 
-第一行必须指向本项目 `.venv`。如果编辑器打开的是 `easy_suite/` 仓库根目录，
+第一行必须指向本项目 `.venv`。如果编辑器打开的是 `easysuite/` 仓库根目录，
 框架开发解释器应选择 `easytest/.venv/bin/python`。
 
 Excel 的 cases 页维护用例名称，steps 页维护 operation、request、expect；

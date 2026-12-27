@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/chenpey/easy_suite/easygsync/internal/state"
+	"github.com/chenpey/easysuite/easygsync/internal/state"
 )
 
 // TestMultiJobIsolation covers the multi-job isolation rule of the design: one

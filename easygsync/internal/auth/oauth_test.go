@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/chenpey/easy_suite/easygsync/internal/logging"
+	"github.com/chenpey/easysuite/easygsync/internal/logging"
 )
 
 // fakeOAuthServer serves the /token and /revoke endpoints offline and records

@@ -22,12 +22,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/chenpey/easy_suite/easygsync/internal/auth"
-	"github.com/chenpey/easy_suite/easygsync/internal/cred"
-	"github.com/chenpey/easy_suite/easygsync/internal/drive"
-	"github.com/chenpey/easy_suite/easygsync/internal/logging"
-	"github.com/chenpey/easy_suite/easygsync/internal/paths"
-	"github.com/chenpey/easy_suite/easygsync/internal/sysservice"
+	"github.com/chenpey/easysuite/easygsync/internal/auth"
+	"github.com/chenpey/easysuite/easygsync/internal/cred"
+	"github.com/chenpey/easysuite/easygsync/internal/drive"
+	"github.com/chenpey/easysuite/easygsync/internal/logging"
+	"github.com/chenpey/easysuite/easygsync/internal/paths"
+	"github.com/chenpey/easysuite/easygsync/internal/sysservice"
 )
 
 // fakeRootID is the canonical My Drive root ID the fake exposes for the "root"

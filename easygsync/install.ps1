@@ -1,6 +1,6 @@
 # gsync installer for Windows (mirrors install.sh).
 #
-#   irm https://github.com/chenpey/easy_suite/releases/latest/download/install.ps1 | iex
+#   irm https://github.com/chenpey/easysuite/releases/latest/download/install.ps1 | iex
 #
 # It installs the binary and every bit of gsync state into one hidden directory
 # (default "%USERPROFILE%\.gsync") and adds that directory to the current user's
@@ -23,7 +23,7 @@
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'
 
-    $repo = 'chenpey/easy_suite'
+    $repo = 'chenpey/easysuite'
     $userRoot = $env:USERPROFILE
     if (-not $userRoot) { $userRoot = $HOME }
     if ($env:GSYNC_HOME) { $homeDir = $env:GSYNC_HOME } else { $homeDir = Join-Path $userRoot '.gsync' }

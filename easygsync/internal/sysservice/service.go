@@ -28,7 +28,7 @@ import (
 
 	"github.com/kardianos/service"
 
-	"github.com/chenpey/easy_suite/easygsync/internal/logging"
+	"github.com/chenpey/easysuite/easygsync/internal/logging"
 )
 
 // ErrWindowsServiceRequiresUserAccount reports the deterministic refusal to

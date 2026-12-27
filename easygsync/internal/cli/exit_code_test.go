@@ -7,10 +7,10 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/chenpey/easy_suite/easygsync/internal/auth"
-	"github.com/chenpey/easy_suite/easygsync/internal/drive"
-	"github.com/chenpey/easy_suite/easygsync/internal/engine"
-	"github.com/chenpey/easy_suite/easygsync/internal/lock"
+	"github.com/chenpey/easysuite/easygsync/internal/auth"
+	"github.com/chenpey/easysuite/easygsync/internal/drive"
+	"github.com/chenpey/easysuite/easygsync/internal/engine"
+	"github.com/chenpey/easysuite/easygsync/internal/lock"
 )
 
 // TestExitCodeTable pins the frozen exit code table, including the severity

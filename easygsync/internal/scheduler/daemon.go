@@ -11,9 +11,9 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/chenpey/easy_suite/easygsync/internal/config"
-	"github.com/chenpey/easy_suite/easygsync/internal/engine"
-	"github.com/chenpey/easy_suite/easygsync/internal/lock"
+	"github.com/chenpey/easysuite/easygsync/internal/config"
+	"github.com/chenpey/easysuite/easygsync/internal/engine"
+	"github.com/chenpey/easysuite/easygsync/internal/lock"
 )
 
 // Runner executes one backup cycle; *engine.Engine implements it.

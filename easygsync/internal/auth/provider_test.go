@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/chenpey/easy_suite/easygsync/internal/cred"
-	"github.com/chenpey/easy_suite/easygsync/internal/logging"
+	"github.com/chenpey/easysuite/easygsync/internal/cred"
+	"github.com/chenpey/easysuite/easygsync/internal/logging"
 )
 
 // fakeKeyring is an in-memory cred.Keyring.

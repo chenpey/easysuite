@@ -28,7 +28,7 @@
 6. **不新增 spec 之外的 public CLI 子命令**。
 
 ### 1.4 冻结的编排级约束映射
-- **Go Module**：自包含于 `easygsync/`，module path 固定为 `github.com/chenpey/easy_suite/easygsync`，不引入仓库其它 JS/TS 项目依赖。
+- **Go Module**：自包含于 `easygsync/`，module path 固定为 `github.com/chenpey/easysuite/easygsync`，不引入仓库其它 JS/TS 项目依赖。
 - **离线测试**：`go test ./...` 零真实外网请求；Google API、OAuth 端点与 `*http.Client` 均可注入，默认指向生产地址。
 - **只读本地不变量**：`local_dir` 下零写/删系统调用，通过单元测试（目录指纹比对 + Unix `0555` 只读目录测试）与静态 AST 检查双重核对。
 - **零物理删除云端不变量**：代码库中**不存在** `DELETE /drive/v3/files/{fileId}`（`files.delete`）调用路径，一切云端删除统一走 `PATCH /drive/v3/files/{fileId}`（`{"trashed": true}`）；`DELETE` 仅用于中止脏读的 resumable `session_uri`。
@@ -85,9 +85,9 @@
 
 ### 3.1 仓库与构建目录布局
 ```text
-easy_suite/
+easysuite/
 ├── .github/workflows/release-gsync.yml   # GitHub Actions 三端 CGO_ENABLED=0 交叉编译（见 §10 路径确认项）
-└── easygsync/                            # 自包含 Go module: github.com/chenpey/easy_suite/easygsync
+└── easygsync/                            # 自包含 Go module: github.com/chenpey/easysuite/easygsync
     ├── go.mod
     ├── go.sum
     ├── Makefile                          # build / test / lint / clean / build-all
@@ -713,7 +713,7 @@ easy_suite/
   - 向 `~/.zshrc`（bash 为 `~/.bash_profile`/`~/.bashrc`，其他为 `~/.profile`）追加带 `# >>> gsync >>>` 标记的 `GSYNC_CONFIG_DIR`/`GSYNC_DATA_DIR`/`PATH` 三行，幂等；`GSYNC_NO_PROFILE=1` 可跳过。
   - 重跑即升级：保留配置、凭证与 `state.db`；结束时打印二进制/配置/凭证位置与下一步命令。
 - **`easygsync/install.ps1`**（与 `install.sh` 等价的 Windows 一键安装器，纯 ASCII、兼容 Windows PowerShell 5.1 与 PowerShell 7）：
-  - 调用方式：`irm https://github.com/chenpey/easy_suite/releases/latest/download/install.ps1 | iex`；全程用 `throw` 报错而非 `exit`，避免 `| iex` 时关掉调用方 shell。环境变量同 `install.sh`：`GSYNC_HOME`/`GSYNC_VERSION`/`GSYNC_NO_PROFILE=1`。
+  - 调用方式：`irm https://github.com/chenpey/easysuite/releases/latest/download/install.ps1 | iex`；全程用 `throw` 报错而非 `exit`，避免 `| iex` 时关掉调用方 shell。环境变量同 `install.sh`：`GSYNC_HOME`/`GSYNC_VERSION`/`GSYNC_NO_PROFILE=1`。
   - 平台探测：仅 `AMD64`（`gsync-windows-amd64.exe`）；`ARM64`/x86 直接报错；32 位 PowerShell 用 `PROCESSOR_ARCHITEW6432` 识别真实架构；PS 5.1 下补开 TLS 1.2。
   - 下载 `gsync-windows-amd64.exe` 与 `SHA256SUMS.txt`（3 次尝试）→ `Get-FileHash -Algorithm SHA256` 校验 → `Copy-Item -Force` 到 `$GSYNC_HOME\bin\gsync.exe`（默认 `%USERPROFILE%\.gsync\bin\gsync.exe`；目标被运行中的进程锁定时报错而非半写）。
   - 以 `GSYNC_CONFIG_DIR=GSYNC_DATA_DIR=$GSYNC_HOME` 执行一次 `gsync.exe init`（已存在 `config.toml` 则保留）。

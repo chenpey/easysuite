@@ -19,7 +19,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/chenpey/easy_suite/easygsync/internal/cred"
+	"github.com/chenpey/easysuite/easygsync/internal/cred"
 )
 
 // AuthExpiredError reports a revoked or expired grant that requires a new

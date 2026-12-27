@@ -67,7 +67,7 @@ test('package manifest is the standalone easydsh bundle with no install-time hoo
   }
   assert.equal(pkg.engines.dsh, '>=0.3.0-rc.4')
   assert.match(pkg.engines.node, />=22\.19\.0/)
-  assert.match(pkg.repository.url, /chenpey\/easy_suite\.git/)
+  assert.match(pkg.repository.url, /chenpey\/easysuite\.git/)
   assert.equal(pkg.repository.directory, 'easydsh')
 })
 
@@ -157,7 +157,7 @@ test('browser module id, page slot key, locale namespace and API routes use easy
   assert.match(client, /const API = 'easydsh\/api\/config'/)
   assert.match(client, /const PROVISION_API = 'easydsh\/api\/provision'/)
   assert.match(client, /const CLEANUP_API = 'easydsh\/api\/cleanup'/)
-  assert.match(client, /PREP_URL = 'https:\/\/github\.com\/chenpey\/easy_suite\/blob\/main\/easydsh\/README\.md'/)
+  assert.match(client, /PREP_URL = 'https:\/\/github\.com\/chenpey\/easysuite\/blob\/main\/easydsh\/README\.md'/)
   assert.doesNotMatch(client, /DSH-Remote|dsh-remote|dshRemote|DSH-Pi|@local\/dsh-pi/)
   assert.doesNotMatch(client, /@local\//)
 })
@@ -277,7 +277,7 @@ test('README exposes only three lifecycle commands while keeping positive config
   assert.match(readme, new RegExp(`当前版本：\x60${escapeRegExp(pkg.version)}\x60`))
   const commands = readme.split('\n').filter((line) => line.startsWith('dsh plugin '))
   assert.deepEqual(commands, [
-    'dsh plugin --profile desktop add "github:chenpey/easy_suite#main&path:/easydsh"',
+    'dsh plugin --profile desktop add "github:chenpey/easysuite#main&path:/easydsh"',
     'dsh plugin --profile desktop exec easydsh-update',
     'dsh plugin --profile desktop exec easydsh-uninstall --apply',
   ])

@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/chenpey/easy_suite/easygsync/internal/sysservice"
+	"github.com/chenpey/easysuite/easygsync/internal/sysservice"
 )
 
 // TestServiceCommands covers AC-19 item 3 for both verbs: `install` validates

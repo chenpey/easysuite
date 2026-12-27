@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/chenpey/easy_suite/easygsync/internal/cli"
+	"github.com/chenpey/easysuite/easygsync/internal/cli"
 )
 
 func main() {

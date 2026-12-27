@@ -10,9 +10,9 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/chenpey/easy_suite/easygsync/internal/drive"
-	"github.com/chenpey/easy_suite/easygsync/internal/scanner"
-	"github.com/chenpey/easy_suite/easygsync/internal/state"
+	"github.com/chenpey/easysuite/easygsync/internal/drive"
+	"github.com/chenpey/easysuite/easygsync/internal/scanner"
+	"github.com/chenpey/easysuite/easygsync/internal/state"
 )
 
 // Delete markers shared by the dry-run output and the plan log, so a deletion

@@ -10,8 +10,10 @@ import {
   parseUninstallArgs,
   planUninstall,
   rewriteCredentialRefs,
+  rewriteModulesState,
   rewriteProfilePatch,
   rewriteWorkspaceAllowBuilds,
+  rewriteWorkspaceState,
   runUninstallCli,
 } from '../scripts/uninstall-core.mjs'
 
@@ -115,7 +117,7 @@ function defaultManifest() {
     dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', 'easydsh', '@local/dsh-pure'] } },
     dependencies: {
       '@local/dsh-pure': 'github:chenpey/DSH-Pure',
-      easydsh: 'github:chenpey/easy_suite#main&path:/easydsh',
+      easydsh: 'github:chenpey/easysuite#main&path:/easydsh',
     },
   }
 }
@@ -294,6 +296,84 @@ test('applyUninstall cleans Cloudflare, profile config, credentials, approvals, 
     assert.ok(outcome.notes.some((note) => /Access 应用已删除/u.test(note)))
     assert.ok(outcome.notes.some((note) => /已从 DSH Credentials 移除/u.test(note)))
     assert.ok(outcome.notes.some((note) => /pnpm-workspace\.yaml 移除 1 条构建许可/u.test(note)))
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('current and pre-rename repository build approvals are both removed', () => {
+  const newKey = 'easydsh@https://codeload.github.com/chenpey/easysuite/tar.gz/new123#path:/easydsh'
+  const oldKey = 'easydsh@https://codeload.github.com/chenpey/easy_suite/tar.gz/old123#path:/easydsh'
+  const forkKey = newKey.replace('chenpey/easysuite', 'chenpey/easysuite-fork')
+  const numberedKey = newKey.replace('chenpey/easysuite', 'chenpey/easysuite2')
+  const otherKey = 'other-pkg@https://example.com/other'
+  const workspace = `packages:
+  - .
+allowBuilds:
+  ${newKey}: true
+  ${oldKey}: true
+  ${forkKey}: true
+  ${numberedKey}: true
+  ${otherKey}: true
+`
+  const rewritten = rewriteWorkspaceAllowBuilds(workspace)
+  assert.equal(rewritten.changed, true)
+  assert.deepEqual(rewritten.removedKeys, [newKey, oldKey])
+  assert.match(rewritten.text, /other-pkg@/u)
+  assert.equal(rewritten.text.includes(forkKey), true)
+  assert.equal(rewritten.text.includes(numberedKey), true)
+
+  const modules = rewriteModulesState(JSON.stringify({
+    allowBuilds: { [newKey]: true, [oldKey]: true, [forkKey]: true, [numberedKey]: true, [otherKey]: true },
+  }))
+  assert.equal(modules.changed, true)
+  assert.deepEqual(modules.removedKeys.sort(), [newKey, oldKey].sort())
+  assert.deepEqual(JSON.parse(modules.text).allowBuilds, { [forkKey]: true, [numberedKey]: true, [otherKey]: true })
+
+  const workspaceState = rewriteWorkspaceState(JSON.stringify({
+    settings: { allowBuilds: { [newKey]: true, [oldKey]: true, [forkKey]: true, [numberedKey]: true, [otherKey]: true } },
+  }))
+  assert.equal(workspaceState.changed, true)
+  assert.deepEqual(workspaceState.removedKeys.sort(), [newKey, oldKey].sort())
+  assert.deepEqual(JSON.parse(workspaceState.text).settings.allowBuilds, { [forkKey]: true, [numberedKey]: true, [otherKey]: true })
+})
+
+test('applyUninstall cleans current and legacy build approvals under the renamed repository', async () => {
+  const currentKey = ARCHIVED_LOCATION_KEY.replace('easy_suite', 'easysuite')
+  const legacyKey = ARCHIVED_BUILD_KEY.replace('easy_suite', 'easysuite')
+  const otherKey = 'other-pkg@https://example.com/other'
+  const workspace = `packages:
+  - .
+allowBuilds:
+  ${currentKey}: true
+  ${legacyKey}: true
+  ${otherKey}: true
+`
+  const modulesState = JSON.stringify({
+    hoistedLocations: { '@local/dsh-pure@github:chenpey/DSH-Pure': ['node_modules/@local/dsh-pure'] },
+    allowBuilds: { [currentKey]: true, [legacyKey]: true, [otherKey]: true },
+  })
+  const workspaceState = JSON.stringify({
+    settings: { allowBuilds: { [currentKey]: true, [legacyKey]: true, [otherKey]: true } },
+  })
+  const fixture = makeFixture({ workspace, modulesState, workspaceState })
+  try {
+    const outcome = await applyUninstall({
+      profileDir: fixture.profileDir,
+      env: {},
+      cleanupCloudflare: cleanupStub().cleanup,
+      runPnpm: pnpmStub().run,
+    })
+    assert.equal(outcome.ok, true, outcome.error)
+    const workspaceAfter = readFileSync(join(fixture.profileDir, 'pnpm-workspace.yaml'), 'utf8')
+    assert.equal(workspaceAfter.includes(currentKey), false)
+    assert.equal(workspaceAfter.includes(legacyKey), false)
+    assert.equal(workspaceAfter.includes(otherKey), true)
+    const modulesAfter = JSON.parse(readFileSync(join(fixture.profileDir, 'node_modules', '.modules.yaml'), 'utf8'))
+    assert.deepEqual(modulesAfter.allowBuilds, { [otherKey]: true })
+    assert.deepEqual(modulesAfter.hoistedLocations, { '@local/dsh-pure@github:chenpey/DSH-Pure': ['node_modules/@local/dsh-pure'] })
+    const workspaceStateAfter = JSON.parse(readFileSync(join(fixture.profileDir, 'node_modules', '.pnpm-workspace-state-v1.json'), 'utf8'))
+    assert.deepEqual(workspaceStateAfter.settings.allowBuilds, { [otherKey]: true })
   } finally {
     fixture.cleanup()
   }

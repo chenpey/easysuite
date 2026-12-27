@@ -10,9 +10,9 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/chenpey/easy_suite/easygsync/internal/config"
-	"github.com/chenpey/easy_suite/easygsync/internal/cred"
-	"github.com/chenpey/easy_suite/easygsync/internal/state"
+	"github.com/chenpey/easysuite/easygsync/internal/config"
+	"github.com/chenpey/easysuite/easygsync/internal/cred"
+	"github.com/chenpey/easysuite/easygsync/internal/state"
 )
 
 // newStatusCmd reports the offline state. It never takes sync.lock, never

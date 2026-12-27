@@ -1,4 +1,4 @@
-module github.com/chenpey/easy_suite/easygsync
+module github.com/chenpey/easysuite/easygsync
 
 go 1.26.0
 

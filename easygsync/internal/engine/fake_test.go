@@ -20,10 +20,10 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 
-	"github.com/chenpey/easy_suite/easygsync/internal/archiver"
-	"github.com/chenpey/easy_suite/easygsync/internal/config"
-	"github.com/chenpey/easy_suite/easygsync/internal/drive"
-	"github.com/chenpey/easy_suite/easygsync/internal/state"
+	"github.com/chenpey/easysuite/easygsync/internal/archiver"
+	"github.com/chenpey/easysuite/easygsync/internal/config"
+	"github.com/chenpey/easysuite/easygsync/internal/drive"
+	"github.com/chenpey/easysuite/easygsync/internal/state"
 )
 
 // fakeDrive is an in-memory DriveAPI. It owns the remote tree (with the "root"

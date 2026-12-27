@@ -41,8 +41,8 @@ const CONNECTION_NAME = '@deepseek-ai/dsh-client-connection'
 const PNPM_BINARY_RE = /^pnpm(?:\.exe)?$/iu
 const PNPM_CMD_LAUNCHER_RE = /^pnpm\.cmd$/iu
 /** pnpm build approvals recorded for this package (current or renamed). */
-const CURRENT_BUILD_APPROVAL_RE = /^easydsh@[^#\s]*chenpey\/easy_suite[^#\s]*#path:\/easydsh$/u
-const LEGACY_BUILD_APPROVAL_RE = /^dsh-cloudflare-remote@[^#\s]*chenpey\/easy_suite[^#\s]*#path:\/easydsh$/u
+const CURRENT_BUILD_APPROVAL_RE = /^easydsh@[^#\s]*chenpey\/(?:easy_suite|easysuite)(?=[/?#]|\.git(?:[/?#]|$))[^#\s]*#path:\/easydsh$/u
+const LEGACY_BUILD_APPROVAL_RE = /^dsh-cloudflare-remote@[^#\s]*chenpey\/(?:easy_suite|easysuite)(?=[/?#]|\.git(?:[/?#]|$))[^#\s]*#path:\/easydsh$/u
 /** Any pnpm state entry that belongs to one of this package's instances. */
 const CURRENT_STATE_RE = /^easydsh@/u
 const LEGACY_STATE_RE = /^dsh-cloudflare-remote@/u

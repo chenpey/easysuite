@@ -15,7 +15,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/chenpey/easy_suite/easygsync/internal/logging"
+	"github.com/chenpey/easysuite/easygsync/internal/logging"
 )
 
 const (

@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/chenpey/easy_suite/easygsync/internal/config"
+	"github.com/chenpey/easysuite/easygsync/internal/config"
 )
 
 // TestInitCreatesTemplateThenRefusesOverwrite covers AC-19 item 1: the generated

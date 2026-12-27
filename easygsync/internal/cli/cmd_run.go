@@ -11,9 +11,9 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/chenpey/easy_suite/easygsync/internal/engine"
-	"github.com/chenpey/easy_suite/easygsync/internal/lock"
-	"github.com/chenpey/easy_suite/easygsync/internal/scheduler"
+	"github.com/chenpey/easysuite/easygsync/internal/engine"
+	"github.com/chenpey/easysuite/easygsync/internal/lock"
+	"github.com/chenpey/easysuite/easygsync/internal/scheduler"
 )
 
 // forceGrace is the window between the first stop signal and the hard

@@ -25,7 +25,7 @@ import (
 
 	"github.com/pelletier/go-toml/v2"
 
-	"github.com/chenpey/easy_suite/easygsync/internal/scanner"
+	"github.com/chenpey/easysuite/easygsync/internal/scanner"
 )
 
 // SupportedVersion is the only config schema version v1 accepts.

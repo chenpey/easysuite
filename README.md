@@ -64,7 +64,7 @@ Easy Suite 是一个多项目工具集，包含跨设备文件中转、自托管
 
 - **核心能力**：固定 HTTPS 域名远程访问 DSH、Cloudflare Tunnel/Access/DNS 一键配置、共享 Tunnel ingress 端口自动同步、Access JWT/JWKS 身份校验与 owner 会话、身份允许列表、专属设置页、DSH Credentials 安全存储、精确云端清理，以及 `dsh plugin` 安装/更新/卸载命令封装（`easydsh-update`、`easydsh-uninstall`）。
 - **技术栈**：Node.js 22.19+、DSH `>=0.3.0-rc.4`、Cloudflare Tunnel + Access API、本地 `cloudflared`、esbuild 预构建产物。
-- **安装与运行**：使用 `dsh plugin --profile desktop add "github:chenpey/easy_suite#main&path:/easydsh"` 安装，再用 `dsh plugin --profile desktop exec easydsh-update`、`dsh plugin --profile desktop exec easydsh-uninstall --apply` 完成更新与完全卸载（含 Cloudflare 云端资源、profile 配置与 DSH Credentials 清理）；在 `easydsh` 目录运行 `npm ci --ignore-scripts && npm run check:dist && npm test` 验证。
+- **安装与运行**：使用 `dsh plugin --profile desktop add "github:chenpey/easysuite#main&path:/easydsh"` 安装，再用 `dsh plugin --profile desktop exec easydsh-update`、`dsh plugin --profile desktop exec easydsh-uninstall --apply` 完成更新与完全卸载（含 Cloudflare 云端资源、profile 配置与 DSH Credentials 清理）；在 `easydsh` 目录运行 `npm ci --ignore-scripts && npm run check:dist && npm test` 验证。
 
 详细说明见 [EasyDSH README](easydsh/README.md)。
 

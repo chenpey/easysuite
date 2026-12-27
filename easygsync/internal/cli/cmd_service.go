@@ -7,7 +7,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/chenpey/easy_suite/easygsync/internal/sysservice"
+	"github.com/chenpey/easysuite/easygsync/internal/sysservice"
 )
 
 // newServiceCmd groups the two service verbs. Only `install` validates

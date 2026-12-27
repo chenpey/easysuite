@@ -62,10 +62,10 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/chenpey/easy_suite.git",
+    "url": "git+https://github.com/chenpey/easysuite.git",
     "directory": "easydsh"
   },
-  "homepage": "https://github.com/chenpey/easy_suite/tree/main/easydsh#readme",
+  "homepage": "https://github.com/chenpey/easysuite/tree/main/easydsh#readme",
   "keywords": [
     "dsh",
     "dsh-plugin",

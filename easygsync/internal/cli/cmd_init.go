@@ -14,7 +14,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/chenpey/easy_suite/easygsync/internal/config"
+	"github.com/chenpey/easysuite/easygsync/internal/config"
 )
 
 // initOptions holds the flags of `gsync init`. With --local-dir and --remote-dir

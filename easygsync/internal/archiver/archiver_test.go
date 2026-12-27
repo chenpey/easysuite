@@ -21,7 +21,7 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 
-	"github.com/chenpey/easy_suite/easygsync/internal/scanner"
+	"github.com/chenpey/easysuite/easygsync/internal/scanner"
 )
 
 // readOnlyLogger keeps scanner warnings out of the test output.

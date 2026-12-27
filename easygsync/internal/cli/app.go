@@ -19,16 +19,16 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 
-	"github.com/chenpey/easy_suite/easygsync/internal/auth"
-	"github.com/chenpey/easy_suite/easygsync/internal/config"
-	"github.com/chenpey/easy_suite/easygsync/internal/cred"
-	"github.com/chenpey/easy_suite/easygsync/internal/drive"
-	"github.com/chenpey/easy_suite/easygsync/internal/engine"
-	"github.com/chenpey/easy_suite/easygsync/internal/lock"
-	"github.com/chenpey/easy_suite/easygsync/internal/logging"
-	"github.com/chenpey/easy_suite/easygsync/internal/paths"
-	"github.com/chenpey/easy_suite/easygsync/internal/state"
-	"github.com/chenpey/easy_suite/easygsync/internal/sysservice"
+	"github.com/chenpey/easysuite/easygsync/internal/auth"
+	"github.com/chenpey/easysuite/easygsync/internal/config"
+	"github.com/chenpey/easysuite/easygsync/internal/cred"
+	"github.com/chenpey/easysuite/easygsync/internal/drive"
+	"github.com/chenpey/easysuite/easygsync/internal/engine"
+	"github.com/chenpey/easysuite/easygsync/internal/lock"
+	"github.com/chenpey/easysuite/easygsync/internal/logging"
+	"github.com/chenpey/easysuite/easygsync/internal/paths"
+	"github.com/chenpey/easysuite/easygsync/internal/state"
+	"github.com/chenpey/easysuite/easygsync/internal/sysservice"
 )
 
 // Exit codes of the unified table (design §4.1).
@@ -59,7 +59,7 @@ const defaultHTTPTimeout = 5 * time.Minute
 
 // version is the build stamp reported by `gsync status`. The release build
 // injects it with
-// `-ldflags -X github.com/chenpey/easy_suite/easygsync/internal/cli.version=<ver>`;
+// `-ldflags -X github.com/chenpey/easysuite/easygsync/internal/cli.version=<ver>`;
 // an unstamped build keeps the development value.
 var version = "development"
 

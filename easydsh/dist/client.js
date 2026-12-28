@@ -93,7 +93,7 @@ window.__ModuleLoader__.load({
       requestTimeout: '请求超时：服务器可能已完成更改，请刷新或重新加载页面确认当前状态。',
       invalidResponse: '服务端响应异常（缺少有效配置），请重新加载确认当前状态。',
       trustedHostsExpressionPreserved: 'trustedHosts 使用表达式配置，插件无法自动移除旧的公网主机名；请在 DSH 配置中手动核对 Host 信任项。',
-      updateAvailable: 'EasyDSH 有新版本 {latest}（当前 {current}）。更新方式不变：在终端运行 dsh plugin --profile desktop exec easydsh-update（profile 名按你的安装 profile 替换）。',
+      updateAvailable: 'EasyDSH 有新版本 {latest}（当前 {current}）。更新方式不变：在终端运行 dsh plugin --profile desktop exec easydsh-update。',
     }
 
     const en = {
@@ -164,7 +164,7 @@ window.__ModuleLoader__.load({
       requestTimeout: 'The request timed out. The server may have completed the change; refresh or reload the page to confirm the current state.',
       invalidResponse: 'The server response is invalid (missing configuration). Reload to confirm the current state.',
       trustedHostsExpressionPreserved: 'trustedHosts is configured as an expression, so the plugin cannot remove the old public hostname automatically; review the trusted hosts in your DSH configuration manually.',
-      updateAvailable: 'EasyDSH {latest} is available (you have {current}). To update, run dsh plugin --profile desktop exec easydsh-update in a terminal (replace desktop with your install profile).',
+      updateAvailable: 'EasyDSH {latest} is available (you have {current}). To update, run dsh plugin --profile desktop exec easydsh-update in a terminal.',
     }
 
     // The update banner rule is shared: the row page emits it inside STYLE, and

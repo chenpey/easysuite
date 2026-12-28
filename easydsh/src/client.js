@@ -14,6 +14,9 @@ window.__ModuleLoader__.load({
     // plugins.row.config is keyed by "<bundle package name>#<row id>";
     // the row's module specifier (easydsh/main) is not the key.
     const PAGE_KEY = 'easydsh#easydsh'
+    // plugins.bundle.config is keyed by the npm package name of the bundle
+    // itself (no "#<row id>" suffix), unlike the row slot key above.
+    const BUNDLE_KEY = 'easydsh'
     const PREP_URL = 'https://github.com/chenpey/easysuite/blob/main/easydsh/README.md'
     const PROTOCOL_ERROR = Symbol('protocol-error')
     const LOAD_TIMEOUT = Symbol('load-timeout')
@@ -164,6 +167,10 @@ window.__ModuleLoader__.load({
       updateAvailable: 'EasyDSH {latest} is available (you have {current}). To update, run dsh plugin --profile desktop exec easydsh-update in a terminal (replace desktop with your install profile).',
     }
 
+    // The update banner rule is shared: the row page emits it inside STYLE, and
+    // the bundle details page has no STYLE, so it injects only this rule.
+    const UPDATE_CSS = '.cfr-update { margin: 0; padding: 10px 12px; border-radius: var(--dsw-radius-md, 8px); background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-layer-1)); color: var(--dsw-alias-state-warn-primary); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }'
+
     const STYLE = String.raw`
 .cfr-root { display: flex; flex-direction: column; gap: 24px; max-width: 720px; font-size: 13px; line-height: 1.5; color: var(--dsw-alias-label-primary); }
 .cfr-section { display: flex; flex-direction: column; }
@@ -190,7 +197,7 @@ window.__ModuleLoader__.load({
 .cfr-notice-error { color: var(--dsw-alias-state-error-primary); }
 .cfr-notice-ok { color: var(--dsw-alias-state-success-primary); }
 .cfr-readonly { margin: 0; padding: 10px 12px; border-radius: var(--dsw-radius-md, 8px); background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-layer-1)); color: var(--dsw-alias-state-warn-primary); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
-.cfr-update { margin: 0; padding: 10px 12px; border-radius: var(--dsw-radius-md, 8px); background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-layer-1)); color: var(--dsw-alias-state-warn-primary); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+${UPDATE_CSS}
 .cfr-loading { margin: 0; color: var(--dsw-alias-label-secondary); }
 .cfr-guide { padding: 12px 16px; gap: 8px; }
 .cfr-guide-intro { margin: 0; font-size: 12px; line-height: 1.5; color: var(--dsw-alias-label-secondary); }
@@ -343,6 +350,73 @@ window.__ModuleLoader__.load({
       )
     }
 
+    // Background update reminder: strictly once per mount, only on a full page
+    // view, and silent on every failure. Shared by the row settings page and the
+    // EasyDSH bundle details page so both show the same banner.
+    function useUpdateReminder(view) {
+      const [update, setUpdate] = useState(null)
+      const updateChecked = useRef(false)
+      useEffect(() => {
+        if (view !== 'page' || updateChecked.current) return
+        updateChecked.current = true
+        const controller = new AbortController()
+        let active = true
+        const run = async () => {
+          try {
+            const res = await fetch(UPDATE_API, {
+              method: 'GET',
+              credentials: 'same-origin',
+              cache: 'no-store',
+              headers: { accept: 'application/json' },
+              signal: controller.signal,
+            })
+            if (!res?.ok) return
+            let data = null
+            try {
+              data = await res.json()
+            } catch {
+              data = null
+            }
+            if (!active || data === null || typeof data !== 'object') return
+            if (data.ok === true && data.hasUpdate === true && typeof data.latest === 'string' && data.latest !== '') {
+              setUpdate({ latest: data.latest, current: typeof data.current === 'string' ? data.current : '' })
+            }
+          } catch {
+            // Offline host, abort, network failure: a reminder must never surface as an error.
+          }
+        }
+        void run()
+        return () => {
+          active = false
+          if (typeof controller.abort === 'function') controller.abort()
+        }
+      }, [view])
+      return update
+    }
+
+    function updateBanner(t, update) {
+      if (update === null) return null
+      return h('p', { className: 'cfr-update', role: 'status' },
+        t('updateAvailable').replace('{latest}', update.latest).replace('{current}', update.current),
+      )
+    }
+
+    // Rendered in the EasyDSH bundle details page "Settings" tab by DSH's
+    // plugins.bundle.config slot. It stays invisible (null) unless a newer
+    // release exists, and injects the banner rule itself because the row page's
+    // STYLE never loads here.
+    function BundleUpdateNotice(props) {
+      const view = props.view
+      const t = props.t
+      const update = useUpdateReminder(view)
+      const banner = updateBanner(t, update)
+      if (banner === null) return null
+      return h('div', { className: 'cfr-root' },
+        h('style', null, UPDATE_CSS),
+        banner,
+      )
+    }
+
     function CloudflareRemoteSettings(props) {
       const t = props.t
       const view = props.view
@@ -359,8 +433,6 @@ window.__ModuleLoader__.load({
       const [cleaningUp, setCleaningUp] = useState(false)
       const [deleteCloudflare, setDeleteCloudflare] = useState(false)
       const [notice, setNotice] = useState(null)
-      const [update, setUpdate] = useState(null)
-      const updateChecked = useRef(false)
       const actionLock = useRef(false)
       const ticketSeq = useRef(0)
       const activeTicket = useRef(0)
@@ -547,43 +619,7 @@ window.__ModuleLoader__.load({
         }
       }, [applyServer, beginGet, beginGetTimeout, isCurrentGet, isCurrentWrite])
 
-      // Background update reminder: strictly once per mount, only after the
-      // configuration load has started, and silent on every failure.
-      useEffect(() => {
-        if (view !== 'page' || updateChecked.current) return
-        updateChecked.current = true
-        const controller = new AbortController()
-        let active = true
-        const run = async () => {
-          try {
-            const res = await fetch(UPDATE_API, {
-              method: 'GET',
-              credentials: 'same-origin',
-              cache: 'no-store',
-              headers: { accept: 'application/json' },
-              signal: controller.signal,
-            })
-            if (!res?.ok) return
-            let data = null
-            try {
-              data = await res.json()
-            } catch {
-              data = null
-            }
-            if (!active || data === null || typeof data !== 'object') return
-            if (data.ok === true && data.hasUpdate === true && typeof data.latest === 'string' && data.latest !== '') {
-              setUpdate({ latest: data.latest, current: typeof data.current === 'string' ? data.current : '' })
-            }
-          } catch {
-            // Offline host, abort, network failure: a reminder must never surface as an error.
-          }
-        }
-        void run()
-        return () => {
-          active = false
-          if (typeof controller.abort === 'function') controller.abort()
-        }
-      }, [view])
+      const update = useUpdateReminder(view)
 
       if (view === 'summary') return t('summary')
 
@@ -883,11 +919,7 @@ window.__ModuleLoader__.load({
             server.localOrigin ? ` ${server.localOrigin}` : '',
           )
           : null,
-        update === null
-          ? null
-          : h('p', { className: 'cfr-update', role: 'status' },
-            t('updateAvailable').replace('{latest}', update.latest).replace('{current}', update.current),
-          ),
+        updateBanner(t, update),
         h('section', { className: 'cfr-section', 'aria-labelledby': 'cfr-guide-heading' },
           h('h4', { className: 'cfr-section-title', id: 'cfr-guide-heading' }, t('sectionGuide')),
           h('div', { className: 'cfr-panel cfr-guide' },
@@ -1059,6 +1091,11 @@ window.__ModuleLoader__.load({
           key: PAGE_KEY,
           locale: NS,
         }, CloudflareRemoteSettings))
+        ctx.slots.inject('plugins.bundle.config', () => ctx.slots.register({
+          name: 'plugins.bundle.config',
+          key: BUNDLE_KEY,
+          locale: NS,
+        }, BundleUpdateNotice))
       },
     }
   },

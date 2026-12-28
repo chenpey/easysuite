@@ -86,6 +86,7 @@ function noticeOf(page) {
 }
 async function mountSettings(server, options = {}) {
   let component
+  let bundleComponent
   let latestTree
   let dictionaries
   const fetchCalls = []
@@ -170,21 +171,31 @@ async function mountSettings(server, options = {}) {
     },
     slots: {
       inject(name, callback) {
-        assert.equal(name, 'plugins.row.config')
+        assert.ok(name === 'plugins.row.config' || name === 'plugins.bundle.config', `unexpected slot inject: ${name}`)
         callback()
       },
       register(slotOptions, render) {
+        if (slotOptions.name === 'plugins.row.config') {
+          assert.deepEqual({ ...slotOptions }, {
+            name: 'plugins.row.config',
+            key: 'easydsh#easydsh',
+            locale: 'easydsh',
+          })
+          component = render
+          return () => {}
+        }
         assert.deepEqual({ ...slotOptions }, {
-          name: 'plugins.row.config',
-          key: 'easydsh#easydsh',
+          name: 'plugins.bundle.config',
+          key: 'easydsh',
           locale: 'easydsh',
         })
-        component = render
+        bundleComponent = render
         return () => {}
       },
     },
   })
   assert.equal(typeof component, 'function')
+  assert.equal(typeof bundleComponent, 'function')
   const translate = (key) => {
     if (options.useDictionary) { const language = options.locale === 'en' ? 'en' : 'zh' ; return dictionaries?.[language]?.[key] ?? key }
     return options.t === undefined ? key : options.t(key)
@@ -260,6 +271,119 @@ async function mountSettings(server, options = {}) {
   }
   await settle()
   return { get tree() { return latestTree }, get dictionaries() { return dictionaries }, fetchCalls, confirmCalls, changeText, setEnabled, clickSave, clickProvision, clickCleanup, toggleDeleteCloudflare, setView, unmount, settle, pendingTimers, fireTimer }
+}
+
+async function mountBundleNotice(options = {}) {
+  let bundleComponent
+  let latestTree
+  let dictionaries
+  const fetchCalls = []
+  const slots = []
+  let hookIndex = 0
+  let dirty = false
+  let pendingEffects = []
+  let currentView = 'view' in options ? options.view : 'page'
+  let unmounted = false
+  const React = {
+    createElement,
+    useEffect(effect, deps) {
+      const index = hookIndex++
+      const slot = slots[index]
+      if (slot?.kind === 'effect' && sameDeps(slot.deps, deps)) return
+      const previousCleanup = slot?.kind === 'effect' ? slot.cleanup : undefined
+      const nextSlot = { kind: 'effect', deps, cleanup: undefined }
+      slots[index] = nextSlot
+      pendingEffects.push({ slot: nextSlot, effect, previousCleanup })
+    },
+    useRef(initial) {
+      const index = hookIndex++
+      if (slots[index] === undefined) slots[index] = { kind: 'ref', current: initial }
+      return slots[index]
+    },
+    useState(initial) {
+      const index = hookIndex++
+      if (slots[index] === undefined) slots[index] = { kind: 'state', value: initial }
+      const slot = slots[index]
+      return [slot.value, (next) => {
+        const value = typeof next === 'function' ? next(slot.value) : next
+        if (!Object.is(value, slot.value)) { slot.value = value ; dirty = true }
+      }]
+    },
+  }
+  const fetchImpl = async (url, init = {}) => {
+    const method = init.method ?? 'GET'
+    fetchCalls.push({ url, method, signal: init.signal })
+    if (method === 'GET' && url === UPDATE_URL) {
+      if (options.updateResponse !== undefined) return options.updateResponse(url, init)
+      return jsonResponse({ ok: false, error: 'test stop' }, 400)
+    }
+    return jsonResponse({ ok: false, error: 'test stop' }, 400)
+  }
+  const { plugin } = await loadClient(React, fetchImpl, { AbortController: options.AbortController })
+  plugin.apply({
+    effect(callback) { callback() },
+    locale: {
+      register(namespace, value) {
+        assert.equal(namespace, 'easydsh')
+        dictionaries = value
+      },
+    },
+    slots: {
+      inject(name, callback) {
+        assert.ok(name === 'plugins.row.config' || name === 'plugins.bundle.config', `unexpected slot inject: ${name}`)
+        callback()
+      },
+      register(slotOptions, render) {
+        if (slotOptions.name === 'plugins.bundle.config') {
+          assert.deepEqual({ ...slotOptions }, {
+            name: 'plugins.bundle.config',
+            key: 'easydsh',
+            locale: 'easydsh',
+          })
+          bundleComponent = render
+        }
+        return () => {}
+      },
+    },
+  })
+  assert.equal(typeof bundleComponent, 'function')
+  const translate = (key) => {
+    if (options.useDictionary) { const language = options.locale === 'en' ? 'en' : 'zh' ; return dictionaries?.[language]?.[key] ?? key }
+    return options.t === undefined ? key : options.t(key)
+  }
+  function runEffects() {
+    const queue = pendingEffects
+    pendingEffects = []
+    for (const entry of queue) {
+      if (typeof entry.previousCleanup === 'function') entry.previousCleanup()
+      if (unmounted) continue
+      const cleanup = entry.effect()
+      if (typeof cleanup === 'function') entry.slot.cleanup = cleanup
+    }
+  }
+  async function settle() {
+    if (unmounted) return latestTree
+    for (let pass = 0; pass < 50; pass += 1) {
+      hookIndex = 0
+      dirty = false
+      pendingEffects = []
+      latestTree = bundleComponent({ view: currentView, t: translate })
+      runEffects()
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      await Promise.resolve()
+      if (!dirty) return latestTree
+    }
+    throw new Error('bundle notice did not settle')
+  }
+  const setView = async (view) => { currentView = view ; await settle() }
+  const unmount = () => {
+    unmounted = true
+    for (const slot of slots) {
+      if (slot?.kind === 'effect' && typeof slot.cleanup === 'function') { const cleanup = slot.cleanup ; slot.cleanup = undefined ; cleanup() }
+    }
+  }
+  await settle()
+  return { get tree() { return latestTree }, get dictionaries() { return dictionaries }, fetchCalls, setView, unmount, settle }
 }
 
 function sameDeps(a, b) {
@@ -1351,4 +1475,54 @@ test('the update reminder is checked once per mount across view switches', async
   await page.setView('page')
   assert.equal(updateGets(), 1)
   assert.ok(findElement(page.tree, (node) => node.props?.className === 'cfr-update'))
+})
+
+test('the bundle details page shows the update banner with its own style and one check', async () => {
+  const page = await mountBundleNotice({
+    useDictionary: true,
+    locale: 'zh',
+    updateResponse: async () => jsonResponse({ ok: true, current: '0.10.8', latest: '0.11.0', hasUpdate: true, checkedAt: 1 }),
+  })
+  const banner = findElement(page.tree, (node) => node.type === 'p' && node.props?.className === 'cfr-update')
+  assert.ok(banner, 'the bundle details page renders the update banner')
+  assert.equal(banner.props.role, 'status')
+  assert.match(banner.props.children, /0\.11\.0/)
+  assert.match(banner.props.children, /0\.10\.8/)
+  assert.match(banner.props.children, /easydsh-update/)
+  assert.equal(findElement(page.tree, (node) => node.props?.role === 'alert'), undefined)
+  const style = findElement(page.tree, (node) => node.type === 'style')
+  assert.ok(style, 'the bundle notice injects the banner rule itself')
+  assert.match(String(style.props.children), /\.cfr-update \{/)
+  const updateGets = () => page.fetchCalls.filter((call) => call.method === 'GET' && call.url === UPDATE_URL)
+  assert.equal(updateGets().length, 1)
+  await page.setView('summary')
+  await page.setView('page')
+  assert.equal(updateGets().length, 1, 'the bundle notice checks once per mount across view switches')
+})
+
+test('bundle update reminder failures render nothing and still check only once', async () => {
+  for (const updateResponse of [
+    async () => jsonResponse({ ok: true, current: '0.10.8', latest: '0.11.0', hasUpdate: false, checkedAt: 1 }),
+    async () => jsonResponse({ ok: true, current: '0.10.8', latest: '0.11.0', hasUpdate: true, checkedAt: 1 }, 500),
+    async () => nonJsonResponse(502),
+    async () => { throw new Error('offline') },
+  ]) {
+    const page = await mountBundleNotice({ useDictionary: true, locale: 'zh', updateResponse })
+    assert.equal(page.tree, null)
+    assert.equal(findElement(page.tree, (node) => node.props?.role === 'alert'), undefined)
+    assert.equal(page.fetchCalls.filter((call) => call.method === 'GET' && call.url === UPDATE_URL).length, 1)
+  }
+})
+
+test('the bundle update reminder never checks outside the full page view', async () => {
+  for (const view of ['summary', undefined]) {
+    const page = await mountBundleNotice({
+      view,
+      useDictionary: true,
+      locale: 'zh',
+      updateResponse: async () => jsonResponse({ ok: true, current: '0.10.8', latest: '0.11.0', hasUpdate: true, checkedAt: 1 }),
+    })
+    assert.equal(page.fetchCalls.filter((call) => call.method === 'GET' && call.url === UPDATE_URL).length, 0, String(view))
+    assert.equal(page.tree, null, String(view))
+  }
 })

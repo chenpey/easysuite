@@ -158,6 +158,8 @@ test('browser module id, page slot key, locale namespace and API routes use easy
   const client = await read('src/client.js')
   assert.match(client, /__ModuleLoader__\.load\(\{\s*id: 'easydsh'/)
   assert.match(client, new RegExp(`PAGE_KEY = '${escapeRegExp(`${pkg.name}#easydsh`)}'`))
+  assert.match(client, /const BUNDLE_KEY = 'easydsh'/)
+  assert.match(client, /slots\.inject\('plugins\.bundle\.config'/)
   assert.match(client, /const NS = 'easydsh'/)
   assert.match(client, /const API = 'easydsh\/api\/config'/)
   assert.match(client, /const PROVISION_API = 'easydsh\/api\/provision'/)

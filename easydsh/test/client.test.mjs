@@ -6,6 +6,7 @@ const SOURCE = new URL('../src/client.js', import.meta.url)
 const CONFIG_URL = 'easydsh/api/config'
 const PROVISION_URL = 'easydsh/api/provision'
 const CLEANUP_URL = 'easydsh/api/cleanup'
+const UPDATE_URL = 'easydsh/api/update'
 function createElement(type, props, ...children) {
   const nextProps = { ...(props ?? {}) }
   if (children.length === 1) nextProps.children = children[0]
@@ -137,6 +138,10 @@ async function mountSettings(server, options = {}) {
     if (method === 'GET' && url === CONFIG_URL) {
       if (options.getResponse !== undefined) return options.getResponse(url, init)
       return jsonResponse(options.getServer?.() ?? server)
+    }
+    if (method === 'GET' && url === UPDATE_URL) {
+      if (options.updateResponse !== undefined) return options.updateResponse(url, init)
+      return jsonResponse({ ok: false, error: 'test stop' }, 400)
     }
     if (options.postResponse !== undefined) return options.postResponse(url, init)
     return jsonResponse({ ok: false, error: 'test stop' }, 400)
@@ -382,7 +387,7 @@ test('a partial auto-provision state-read failure shows server text, refreshes, 
   const posts = await page.clickProvision()
   assert.equal(posts.length, 1); assert.equal(posts[0].body.apiToken, 'pasted-token')
   const alert = findElement(page.tree, (node) => node.props?.role === 'alert')
-  assert.equal(alert.props.children, '远程访问配置已保存，但读取最新状态失败。请刷新页面确认已保存状态。 state: describe failed'); assert.equal(page.fetchCalls.filter((call) => call.method === 'GET').length, 2); assert.equal(tokenInput(page).props.value, 'pasted-token')
+  assert.equal(alert.props.children, '远程访问配置已保存，但读取最新状态失败。请刷新页面确认已保存状态。 state: describe failed'); assert.equal(page.fetchCalls.filter((call) => call.method === 'GET' && call.url === CONFIG_URL).length, 2); assert.equal(tokenInput(page).props.value, 'pasted-token')
 })
 
 test('non-JSON config load and provision failures use fixed error prefixes', async () => {
@@ -527,7 +532,7 @@ test('overlapping config loads only apply the latest ticket and late old success
   await page.setView('summary')
   assert.equal(firstSignal.aborted, true)
   await page.setView('page')
-  const gets = page.fetchCalls.filter((call) => call.method === 'GET')
+  const gets = page.fetchCalls.filter((call) => call.method === 'GET' && call.url === CONFIG_URL)
   assert.equal(gets.length, 2)
   second.resolve(jsonResponse(serverB))
   await page.settle()
@@ -580,7 +585,7 @@ test('retry after a failed load only allows the newest attempt to succeed', asyn
   retryButton.props.onClick()
   retryButton.props.onClick()
   await page.settle()
-  const gets = page.fetchCalls.filter((call) => call.method === 'GET')
+  const gets = page.fetchCalls.filter((call) => call.method === 'GET' && call.url === CONFIG_URL)
   assert.equal(gets.length, 3); assert.equal(gets[1].signal.aborted, true); assert.equal(gets[2].signal.aborted, false)
   retryB.resolve(jsonResponse(serverC))
   await page.settle()
@@ -619,11 +624,11 @@ test('partial provision refresh aborts the older GET, applies server state, and 
   const provisionButton = findElement(page.tree, (node) => node.type === 'button' && node.props.children === 'provision')
   await page.setView('summary')
   await page.setView('page')
-  const oldSignal = page.fetchCalls.filter((call) => call.method === 'GET')[1].signal
+  const oldSignal = page.fetchCalls.filter((call) => call.method === 'GET' && call.url === CONFIG_URL)[1].signal
   await provisionButton.props.onClick()
   await page.settle()
   assert.equal(oldSignal.aborted, true)
-  const gets = page.fetchCalls.filter((call) => call.method === 'GET')
+  const gets = page.fetchCalls.filter((call) => call.method === 'GET' && call.url === CONFIG_URL)
   assert.equal(gets.length, 3); assert.notEqual(gets[2].signal, oldSignal)
   oldLoad.resolve(jsonResponse(stale))
   await page.settle()
@@ -704,7 +709,7 @@ for (const scenario of [
     const button = findElement(page.tree, (node) => node.type === 'button' && node.props.children === scenario.button)
     await page.setView('summary')
     await page.setView('page')
-    const oldSignal = page.fetchCalls.filter((call) => call.method === 'GET')[1].signal
+    const oldSignal = page.fetchCalls.filter((call) => call.method === 'GET' && call.url === CONFIG_URL)[1].signal
     assert.equal(oldSignal.aborted, false)
     await button.props.onClick()
     await page.settle()
@@ -733,7 +738,7 @@ test('leaving the page and unmounting abort in-flight loads; late responses are 
   await page.setView('summary')
   assert.equal(initialSignal.aborted, true)
   await page.setView('page')
-  const second = page.fetchCalls.filter((call) => call.method === 'GET')[1]
+  const second = page.fetchCalls.filter((call) => call.method === 'GET' && call.url === CONFIG_URL)[1]
   await page.setView('summary')
   assert.equal(second.signal.aborted, true); assert.equal(page.tree, 'summary')
   assert.equal(page.pendingTimers().length, 0)
@@ -748,7 +753,7 @@ test('leaving the page and unmounting abort in-flight loads; late responses are 
   await resetPage.changeText('cfr-api-token', 'typed-token')
   const resetButton = findElement(resetPage.tree, (node) => node.type === 'button' && node.props.children === 'resetForm')
   await resetPage.setView('summary'); await resetPage.setView('page')
-  const resetSignal = resetPage.fetchCalls.filter((call) => call.method === 'GET')[1].signal
+  const resetSignal = resetPage.fetchCalls.filter((call) => call.method === 'GET' && call.url === CONFIG_URL)[1].signal
   resetButton.props.onClick(); await resetPage.settle()
   assert.equal(resetSignal.aborted, true); assert.equal(hostnameInput(resetPage).props.value, 'a.example.com'); assert.equal(tokenInput(resetPage).props.value, ''); assert.equal(noticeOf(resetPage), undefined)
   resetLoad.resolve(jsonResponse(serverState({ enabled: false, publicHostname: 'stale.example.com' })))
@@ -1035,7 +1040,7 @@ test('a late timed-out provision response cannot touch the UI and its finally ca
   assert.equal(tokenInput(page).props.value, 'pasted-token')
   assert.equal(deleteCheckbox(page).props.checked, true)
   assert.equal(noticeOf(page), undefined)
-  assert.equal(page.fetchCalls.filter((call) => call.method === 'GET').length, 1)
+  assert.equal(page.fetchCalls.filter((call) => call.method === 'GET' && call.url === CONFIG_URL).length, 1)
   const busy = findElement(page.tree, (node) => node.type === 'button' && node.props.children === 'provisioning')
   assert.ok(busy); assert.equal(busy.props.disabled, true)
   assert.equal(page.pendingTimers().length, 1); assert.equal(page.pendingTimers()[0].ms, 310000)
@@ -1123,7 +1128,7 @@ test('leaving the page aborts in-flight provision and cleanup writes; late respo
   assert.equal(hostnameInput(page).props.value, 'new.example.com')
   assert.equal(tokenInput(page).props.value, 'new-token')
   assert.equal(noticeOf(page), undefined)
-  assert.equal(page.fetchCalls.filter((call) => call.method === 'GET').length, 2)
+  assert.equal(page.fetchCalls.filter((call) => call.method === 'GET' && call.url === CONFIG_URL).length, 2)
   const initialClean = serverState({ enabled: true, publicHostname: 'dsh.example.com', teamDomain: 'https://team.cloudflareaccess.com', audience: 'aud-1', apiTokenConfigured: true })
   const pendingCleanup = deferred()
   let cleanGets = 0
@@ -1147,7 +1152,7 @@ test('leaving the page aborts in-flight provision and cleanup writes; late respo
   assert.equal(tokenInput(cleaning).props.value, 'new-token')
   assert.equal(deleteCheckbox(cleaning).props.checked, true)
   assert.equal(noticeOf(cleaning), undefined)
-  assert.equal(cleaning.fetchCalls.filter((call) => call.method === 'GET').length, 2)
+  assert.equal(cleaning.fetchCalls.filter((call) => call.method === 'GET' && call.url === CONFIG_URL).length, 2)
 })
 
 test('unmounting aborts an in-flight save write and clears its timer without a cancel notice', async () => {
@@ -1255,7 +1260,7 @@ test('a config load that never resolves times out after 30s, aborts the GET, and
     },
   })
   assert.ok(findElement(page.tree, (node) => node.props?.className === 'cfr-loading'))
-  const firstCall = page.fetchCalls.filter((call) => call.method === 'GET')[0]
+  const firstCall = page.fetchCalls.filter((call) => call.method === 'GET' && call.url === CONFIG_URL)[0]
   assert.equal(firstCall.signal.aborted, false)
   const pending = page.pendingTimers()
   assert.equal(pending.length, 1)
@@ -1299,4 +1304,51 @@ test('destructive actions fail closed when window.confirm is unavailable or does
   truthyClear.props.onClick()
   await truthy.settle()
   assert.equal(truthy.fetchCalls.filter((call) => call.method === 'POST').length, 0)
+})
+
+test('a newer release shows an update banner without blocking the settings form', async () => {
+  const page = await mountSettings(serverState(), {
+    useDictionary: true,
+    locale: 'zh',
+    updateResponse: async () => jsonResponse({ ok: true, current: '0.10.8', latest: '0.11.0', hasUpdate: true, checkedAt: 1 }),
+  })
+  const banner = findElement(page.tree, (node) => node.type === 'p' && node.props?.className === 'cfr-update')
+  assert.ok(banner, 'the update banner is rendered')
+  assert.equal(banner.props.role, 'status')
+  assert.match(banner.props.children, /0\.11\.0/)
+  assert.match(banner.props.children, /0\.10\.8/)
+  assert.match(banner.props.children, /easydsh-update/)
+  assert.equal(findElement(page.tree, (node) => node.props?.role === 'alert'), undefined)
+  assert.ok(hostnameInput(page)); assert.ok(tokenInput(page))
+  const posts = await page.clickSave()
+  assert.equal(posts.length, 1); assert.equal(posts[0].url, CONFIG_URL)
+})
+
+test('update reminder failures stay silent and leave the configuration form intact', async () => {
+  for (const updateResponse of [
+    async () => jsonResponse({ ok: true, current: '0.10.8', latest: '0.11.0', hasUpdate: false, checkedAt: 1 }),
+    async () => jsonResponse({ ok: true, current: '0.10.8', latest: '0.11.0', hasUpdate: true, checkedAt: 1 }, 500),
+    async () => nonJsonResponse(502),
+    async () => { throw new Error('offline') },
+  ]) {
+    const page = await mountSettings(serverState(), { useDictionary: true, locale: 'zh', updateResponse })
+    assert.equal(findElement(page.tree, (node) => node.props?.className === 'cfr-update'), undefined)
+    assert.equal(findElement(page.tree, (node) => node.props?.role === 'alert'), undefined)
+    assert.ok(hostnameInput(page)); assert.ok(tokenInput(page))
+  }
+})
+
+test('the update reminder is checked once per mount across view switches', async () => {
+  const page = await mountSettings(serverState(), {
+    useDictionary: true,
+    locale: 'zh',
+    updateResponse: async () => jsonResponse({ ok: true, current: '0.10.8', latest: '0.11.0', hasUpdate: true, checkedAt: 1 }),
+  })
+  const updateGets = () => page.fetchCalls.filter((call) => call.method === 'GET' && call.url === UPDATE_URL).length
+  assert.equal(updateGets(), 1)
+  await page.setView('summary')
+  assert.equal(page.tree, page.dictionaries.zh.summary)
+  await page.setView('page')
+  assert.equal(updateGets(), 1)
+  assert.ok(findElement(page.tree, (node) => node.props?.className === 'cfr-update'))
 })

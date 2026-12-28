@@ -10,6 +10,7 @@ window.__ModuleLoader__.load({
     const API = 'easydsh/api/config'
     const PROVISION_API = 'easydsh/api/provision'
     const CLEANUP_API = 'easydsh/api/cleanup'
+    const UPDATE_API = 'easydsh/api/update'
     // plugins.row.config is keyed by "<bundle package name>#<row id>";
     // the row's module specifier (easydsh/main) is not the key.
     const PAGE_KEY = 'easydsh#easydsh'
@@ -89,6 +90,7 @@ window.__ModuleLoader__.load({
       requestTimeout: '请求超时：服务器可能已完成更改，请刷新或重新加载页面确认当前状态。',
       invalidResponse: '服务端响应异常（缺少有效配置），请重新加载确认当前状态。',
       trustedHostsExpressionPreserved: 'trustedHosts 使用表达式配置，插件无法自动移除旧的公网主机名；请在 DSH 配置中手动核对 Host 信任项。',
+      updateAvailable: 'EasyDSH 有新版本 {latest}（当前 {current}）。更新方式不变：在终端运行 dsh plugin --profile desktop exec easydsh-update（profile 名按你的安装 profile 替换）。',
     }
 
     const en = {
@@ -159,6 +161,7 @@ window.__ModuleLoader__.load({
       requestTimeout: 'The request timed out. The server may have completed the change; refresh or reload the page to confirm the current state.',
       invalidResponse: 'The server response is invalid (missing configuration). Reload to confirm the current state.',
       trustedHostsExpressionPreserved: 'trustedHosts is configured as an expression, so the plugin cannot remove the old public hostname automatically; review the trusted hosts in your DSH configuration manually.',
+      updateAvailable: 'EasyDSH {latest} is available (you have {current}). To update, run dsh plugin --profile desktop exec easydsh-update in a terminal (replace desktop with your install profile).',
     }
 
     const STYLE = String.raw`
@@ -187,6 +190,7 @@ window.__ModuleLoader__.load({
 .cfr-notice-error { color: var(--dsw-alias-state-error-primary); }
 .cfr-notice-ok { color: var(--dsw-alias-state-success-primary); }
 .cfr-readonly { margin: 0; padding: 10px 12px; border-radius: var(--dsw-radius-md, 8px); background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-layer-1)); color: var(--dsw-alias-state-warn-primary); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.cfr-update { margin: 0; padding: 10px 12px; border-radius: var(--dsw-radius-md, 8px); background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-layer-1)); color: var(--dsw-alias-state-warn-primary); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
 .cfr-loading { margin: 0; color: var(--dsw-alias-label-secondary); }
 .cfr-guide { padding: 12px 16px; gap: 8px; }
 .cfr-guide-intro { margin: 0; font-size: 12px; line-height: 1.5; color: var(--dsw-alias-label-secondary); }
@@ -355,6 +359,8 @@ window.__ModuleLoader__.load({
       const [cleaningUp, setCleaningUp] = useState(false)
       const [deleteCloudflare, setDeleteCloudflare] = useState(false)
       const [notice, setNotice] = useState(null)
+      const [update, setUpdate] = useState(null)
+      const updateChecked = useRef(false)
       const actionLock = useRef(false)
       const ticketSeq = useRef(0)
       const activeTicket = useRef(0)
@@ -540,6 +546,44 @@ window.__ModuleLoader__.load({
           clearTimer()
         }
       }, [applyServer, beginGet, beginGetTimeout, isCurrentGet, isCurrentWrite])
+
+      // Background update reminder: strictly once per mount, only after the
+      // configuration load has started, and silent on every failure.
+      useEffect(() => {
+        if (view !== 'page' || updateChecked.current) return
+        updateChecked.current = true
+        const controller = new AbortController()
+        let active = true
+        const run = async () => {
+          try {
+            const res = await fetch(UPDATE_API, {
+              method: 'GET',
+              credentials: 'same-origin',
+              cache: 'no-store',
+              headers: { accept: 'application/json' },
+              signal: controller.signal,
+            })
+            if (!res?.ok) return
+            let data = null
+            try {
+              data = await res.json()
+            } catch {
+              data = null
+            }
+            if (!active || data === null || typeof data !== 'object') return
+            if (data.ok === true && data.hasUpdate === true && typeof data.latest === 'string' && data.latest !== '') {
+              setUpdate({ latest: data.latest, current: typeof data.current === 'string' ? data.current : '' })
+            }
+          } catch {
+            // Offline host, abort, network failure: a reminder must never surface as an error.
+          }
+        }
+        void run()
+        return () => {
+          active = false
+          if (typeof controller.abort === 'function') controller.abort()
+        }
+      }, [view])
 
       if (view === 'summary') return t('summary')
 
@@ -839,6 +883,11 @@ window.__ModuleLoader__.load({
             server.localOrigin ? ` ${server.localOrigin}` : '',
           )
           : null,
+        update === null
+          ? null
+          : h('p', { className: 'cfr-update', role: 'status' },
+            t('updateAvailable').replace('{latest}', update.latest).replace('{current}', update.current),
+          ),
         h('section', { className: 'cfr-section', 'aria-labelledby': 'cfr-guide-heading' },
           h('h4', { className: 'cfr-section-title', id: 'cfr-guide-heading' }, t('sectionGuide')),
           h('div', { className: 'cfr-panel cfr-guide' },

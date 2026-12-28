@@ -1204,6 +1204,90 @@ function assertDnsAvailable(hostname, records, target) {
   }
 }
 
+// src/update-check.js
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+var UPDATE_MANIFEST_URL = "https://raw.githubusercontent.com/chenpey/easysuite/main/easydsh/package.json";
+var DEFAULT_TTL_MS = 10 * 60 * 1e3;
+var DEFAULT_TIMEOUT_MS2 = 5e3;
+var VERSION_RE = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/u;
+function parseVersion(value) {
+  const match = typeof value === "string" ? VERSION_RE.exec(value.trim()) : null;
+  if (!match) throw new TypeError(`invalid version: ${String(value)}`);
+  return {
+    parts: [Number(match[1]), Number(match[2]), Number(match[3])],
+    prerelease: match[4] ?? null
+  };
+}
+function compareVersions(a, b) {
+  const left = parseVersion(a);
+  const right = parseVersion(b);
+  for (let index = 0; index < 3; index += 1) {
+    if (left.parts[index] !== right.parts[index]) return left.parts[index] < right.parts[index] ? -1 : 1;
+  }
+  if (left.prerelease === right.prerelease) return 0;
+  if (left.prerelease === null) return 1;
+  if (right.prerelease === null) return -1;
+  return left.prerelease < right.prerelease ? -1 : 1;
+}
+function defaultReadLocalVersion() {
+  const manifest = JSON.parse(readFileSync(fileURLToPath(new URL("../package.json", import.meta.url)), "utf8"));
+  return String(manifest?.version ?? "");
+}
+function shortMessage(error) {
+  const text = error instanceof Error ? error.message : String(error);
+  return text.length > 200 ? `${text.slice(0, 199)}\u2026` : text;
+}
+function createUpdateChecker(internals = {}) {
+  const ttlMs = internals.ttlMs ?? DEFAULT_TTL_MS;
+  const timeoutMs = internals.timeoutMs ?? DEFAULT_TIMEOUT_MS2;
+  const manifestUrl = internals.manifestUrl ?? UPDATE_MANIFEST_URL;
+  const now = internals.now ?? Date.now;
+  const readLocalVersion = internals.readLocalVersion ?? defaultReadLocalVersion;
+  let cached = null;
+  const failed = (checkedAt, current, error) => ({ current, latest: null, hasUpdate: false, checkedAt, error });
+  const probe = async (checkedAt) => {
+    let current;
+    try {
+      current = readLocalVersion();
+    } catch (error) {
+      return failed(checkedAt, "", shortMessage(error));
+    }
+    const fetchImpl = internals.fetch ?? ((url, init) => globalThis.fetch(url, init));
+    try {
+      const response = await fetchImpl(manifestUrl, {
+        signal: AbortSignal.timeout(timeoutMs),
+        headers: { accept: "application/json" }
+      });
+      if (!response?.ok) {
+        return failed(checkedAt, current, `manifest request failed with HTTP ${response?.status ?? "error"}`);
+      }
+      let manifest;
+      try {
+        manifest = await response.json();
+      } catch (error) {
+        return failed(checkedAt, current, `manifest is not valid JSON: ${shortMessage(error)}`);
+      }
+      const latest = typeof manifest?.version === "string" ? manifest.version.trim() : "";
+      if (!VERSION_RE.test(latest)) {
+        return failed(checkedAt, current, "manifest version is missing or not a valid x.y.z version");
+      }
+      return { current, latest, hasUpdate: compareVersions(latest, current) > 0, checkedAt };
+    } catch (error) {
+      return failed(checkedAt, current, shortMessage(error));
+    }
+  };
+  return {
+    async check(options = {}) {
+      const checkedAt = now();
+      if (options?.refresh !== true && cached && checkedAt - cached.checkedAt < ttlMs) return cached;
+      const result = await probe(checkedAt);
+      cached = result;
+      return result;
+    }
+  };
+}
+
 // src/admin.js
 var name = "easydsh-admin";
 var inject = ["webServer", "configEditor", "credentials"];
@@ -1212,6 +1296,7 @@ var MAX_BODY_BYTES = 64 * 1024;
 var MAX_TOKEN_LENGTH2 = 16 * 1024;
 var MAX_API_TOKEN_LENGTH = 4096;
 var FIBER_STATE_ACTIVE = 2;
+var updateChecker = createUpdateChecker();
 var AdminError = class extends Error {
   constructor(message, statusCode = 400, code = "invalid-request", extra = {}) {
     super(message);
@@ -2188,6 +2273,14 @@ async function handleApi(ctx, req, res, peer) {
     const url = new URL(req.url ?? "/", "http://localhost");
     const sub = url.pathname.startsWith(API_PREFIX) ? url.pathname.slice(API_PREFIX.length) : url.pathname;
     if (sub !== "/config") {
+      if (sub === "/update") {
+        if (req.method !== "GET") {
+          sendJson(res, 405, { ok: false, code: "method-not-allowed", error: "\u53EA\u652F\u6301 GET" }, { allow: "GET" });
+          return;
+        }
+        sendJson(res, 200, { ok: true, ...await updateChecker.check() });
+        return;
+      }
       if (sub === "/provision") {
         if (req.method !== "POST") {
           sendJson(res, 405, { ok: false, code: "method-not-allowed", error: "\u53EA\u652F\u6301 POST" }, { allow: "POST" });

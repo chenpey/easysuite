@@ -3,7 +3,8 @@
  *
  * It outlives the main plugin's config reloads and serves the settings page's
  * JSON API: read state, save configuration, store or clear the Tunnel token in
- * DSH Credentials, and add the public hostname to connection.trustedHosts.
+ * DSH Credentials, add the public hostname to connection.trustedHosts, and
+ * report whether a newer EasyDSH exists on GitHub (`/update`, a reminder only).
  * Saving is allowed only on a direct (non-Cloudflare) request because a main
  * plugin reload restarts cloudflared and would cut a request arriving through
  * the tunnel.
@@ -24,6 +25,7 @@ import {
   provisionCloudflare,
 } from './cloudflare.js'
 import { errorMessage } from './errors.js'
+import { createUpdateChecker } from './update-check.js'
 
 export const name = 'easydsh-admin'
 export const inject = ['webServer', 'configEditor', 'credentials']
@@ -35,6 +37,10 @@ const MAX_TOKEN_LENGTH = 16 * 1024
 const MAX_API_TOKEN_LENGTH = 4096
 // Cordis FiberState.ACTIVE; DSH's config-editor uses the same numeric check.
 const FIBER_STATE_ACTIVE = 2
+
+// Instance-level TTL cache must survive across requests, so the checker lives
+// at module scope rather than being created per request.
+const updateChecker = createUpdateChecker()
 
 class AdminError extends Error {
   constructor(message, statusCode = 400, code = 'invalid-request', extra = {}) {
@@ -1192,6 +1198,14 @@ export async function handleApi(ctx, req, res, peer) {
     const url = new URL(req.url ?? '/', 'http://localhost')
     const sub = url.pathname.startsWith(API_PREFIX) ? url.pathname.slice(API_PREFIX.length) : url.pathname
     if (sub !== '/config') {
+      if (sub === '/update') {
+        if (req.method !== 'GET') {
+          sendJson(res, 405, { ok: false, code: 'method-not-allowed', error: '只支持 GET' }, { allow: 'GET' })
+          return
+        }
+        sendJson(res, 200, { ok: true, ...(await updateChecker.check()) })
+        return
+      }
       if (sub === '/provision') {
         if (req.method !== 'POST') {
           sendJson(res, 405, { ok: false, code: 'method-not-allowed', error: '只支持 POST' }, { allow: 'POST' })

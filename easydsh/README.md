@@ -23,6 +23,7 @@
 - **只有你能进**：在 Host 进程内完成 Cloudflare Access JWT / JWKS 校验、允许身份过滤与 `owner` 会话建立；支持完整邮箱、`@域名` 与 `sub:<subject>`。
 - **凭据安全管理**：Cloudflare API Token 与 Tunnel Token 保存在 DSH Credentials（`CLOUDFLARE_API_TOKEN`、`CLOUDFLARE_TUNNEL_TOKEN`），不写入明文配置、不回显、不记日志。
 - **专属设置页**：在 DSH Plugins 中直接打开 EasyDSH 设置页，查看状态、允许身份、端口同步与清理选项；经公网访问时自动启用只读保护。
+- **更新提醒**：打开设置页时后台比对 GitHub 上 `easydsh/package.json` 的版本与已安装版本，有新版本时在设置页顶部显示提醒横幅；只提醒、不自动更新，更新仍用 `easydsh-update`；检查失败或离线时静默。
 - **平滑兼容与可控清理**：支持复用已有 Access 应用、共享 Tunnel 与 DNS 记录；保存与清理内置校验、幂等复用、补偿回滚和精确归属检查，共享 Tunnel 始终保持可用，云端资源按需清理。
 
 完整功能与运维说明见 [远程访问说明](docs/remote-access.md)。

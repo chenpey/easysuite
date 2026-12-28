@@ -162,6 +162,7 @@ test('browser module id, page slot key, locale namespace and API routes use easy
   assert.match(client, /const API = 'easydsh\/api\/config'/)
   assert.match(client, /const PROVISION_API = 'easydsh\/api\/provision'/)
   assert.match(client, /const CLEANUP_API = 'easydsh\/api\/cleanup'/)
+  assert.match(client, /const UPDATE_API = 'easydsh\/api\/update'/)
   assert.match(client, /PREP_URL = 'https:\/\/github\.com\/chenpey\/easysuite\/blob\/main\/easydsh\/README\.md'/)
   assert.doesNotMatch(client, /DSH-Remote|dsh-remote|dshRemote|DSH-Pi|@local\/dsh-pi/)
   assert.doesNotMatch(client, /@local\//)
@@ -243,7 +244,7 @@ test('dist artifacts match src, carry the EasyDSH banner and never contain stale
 })
 
 test('runtime sources remove all old plugin branding and legacy resource names', async () => {
-  for (const file of ['index.js', 'admin.js', 'client.js', 'cloudflare.js', 'cloudflared-env.js', 'cloudflared.js', 'config.js', 'errors.js', 'jwt.js', 'peers.js', 'trust-probe.js', 'access-login-retry.js']) {
+  for (const file of ['index.js', 'admin.js', 'client.js', 'cloudflare.js', 'cloudflared-env.js', 'cloudflared.js', 'config.js', 'errors.js', 'jwt.js', 'peers.js', 'trust-probe.js', 'access-login-retry.js', 'update-check.js']) {
     const source = await read(`src/${file}`)
     for (const stale of ['@local/dsh-pi', 'DSH-Pi', 'dsh-pi', 'DSH-Remote', 'dsh-remote', 'dshRemote', 'LEGACY_DISPLAY_NAMES', 'LEGACY_SHARED_TUNNEL_NAMES']) {
       assert.equal(source.includes(stale), false, `${file} still references ${stale}`)

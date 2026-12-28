@@ -82,7 +82,7 @@ window.__ModuleLoader__.load({
       requestTimeout: '请求超时：服务器可能已完成更改，请刷新或重新加载页面确认当前状态。',
       invalidResponse: '服务端响应异常（缺少有效配置），请重新加载确认当前状态。',
       trustedHostsExpressionPreserved: 'trustedHosts 使用表达式配置，插件无法自动移除旧的公网主机名；请在 DSH 配置中手动核对 Host 信任项。',
-      updateAvailable: 'EasyDSH 有新版本 {latest}（当前 {current}）。更新方式不变：在终端运行 dsh plugin --profile desktop exec easydsh-update',
+      updateAvailable: 'EasyDSH 有新版本 {latest}（当前 {current}）。更新方式不变，在终端运行：\ndsh plugin --profile desktop exec easydsh-update',
     }
 
     const en = {
@@ -144,11 +144,11 @@ window.__ModuleLoader__.load({
       requestTimeout: 'The request timed out. The server may have completed the change; refresh or reload the page to confirm the current state.',
       invalidResponse: 'The server response is invalid (missing configuration). Reload to confirm the current state.',
       trustedHostsExpressionPreserved: 'trustedHosts is configured as an expression, so the plugin cannot remove the old public hostname automatically; review the trusted hosts in your DSH configuration manually.',
-      updateAvailable: 'EasyDSH {latest} is available (you have {current}). To update, run this in a terminal: dsh plugin --profile desktop exec easydsh-update',
+      updateAvailable: 'EasyDSH {latest} is available (you have {current}). To update, run this in a terminal:\ndsh plugin --profile desktop exec easydsh-update',
     }
 
     // Update reminder banner rule, injected through STYLE below.
-    const UPDATE_CSS = '.cfr-update { margin: 0; padding: 10px 12px; border-radius: var(--dsw-radius-md, 8px); background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-layer-1)); color: var(--dsw-alias-state-warn-primary); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }'
+    const UPDATE_CSS = '.cfr-update { margin: 0; padding: 10px 12px; border-radius: var(--dsw-radius-md, 8px); background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-layer-1)); color: var(--dsw-alias-state-warn-primary); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; white-space: pre-line; }'
 
     const STYLE = String.raw`
 .cfr-root { display: flex; flex-direction: column; gap: 24px; max-width: 720px; font-size: 13px; line-height: 1.5; color: var(--dsw-alias-label-primary); }

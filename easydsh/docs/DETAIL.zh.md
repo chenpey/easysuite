@@ -3,9 +3,9 @@
 - **一键配置**：填写公网主机名与 Cloudflare API Token，自动完成 Access、Tunnel、DNS 与信任主机配置并保存启用。
 - **端口自动同步**：DSH 每次启动换用新的本地端口时，自动更新共享 Tunnel 的 ingress 指向。
 - **凭据安全**：Token 保存在 DSH Credentials，不写入明文配置、不回显、不记日志。
-- **开始使用**：按 [前置准备手册](preparation-guide.md) 准备域名、API Token 与本机 `cloudflared`，再从下方入口打开设置页完成配置。
+- **开始使用**：按 [前置准备手册](preparation-guide.md) 准备域名、API Token 与本机 `cloudflared`，再从下方入口打开 EasyDSH 包详情页的「设置」页签完成配置。
 
-![EasyDSH 配置入口：在 DSH 插件详情页的「包含的组件」中点击「EasyDSH 远程访问 >」进入配置页](config-entry.svg)
+![EasyDSH 配置入口：在 EasyDSH 包详情页的「设置」页签中填写公网主机名与 Cloudflare API Token](config-entry.svg)
 
 ## 安装 / 更新 / 卸载
 

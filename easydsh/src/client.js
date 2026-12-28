@@ -11,11 +11,9 @@ window.__ModuleLoader__.load({
     const PROVISION_API = 'easydsh/api/provision'
     const CLEANUP_API = 'easydsh/api/cleanup'
     const UPDATE_API = 'easydsh/api/update'
-    // plugins.row.config is keyed by "<bundle package name>#<row id>";
-    // the row's module specifier (easydsh/main) is not the key.
-    const PAGE_KEY = 'easydsh#easydsh'
     // plugins.bundle.config is keyed by the npm package name of the bundle
-    // itself (no "#<row id>" suffix), unlike the row slot key above.
+    // itself (no "#<row id>" suffix); DSH renders it on the EasyDSH bundle
+    // detail page's Settings tab, which is the plugin's only settings entry.
     const BUNDLE_KEY = 'easydsh'
     const PREP_URL = 'https://github.com/chenpey/easysuite/blob/main/easydsh/README.md'
     const PROTOCOL_ERROR = Symbol('protocol-error')
@@ -30,16 +28,11 @@ window.__ModuleLoader__.load({
       loading: '正在读取配置…',
       loadFailed: '读取配置失败',
       retry: '重试',
-      save: '保存',
-      saving: '保存中…',
-      saved: '已保存，插件已重新加载。',
-      saveHint: '「保存」用于提交后续的手动修改（例如取消勾选「启用远程访问」）；「自动配置并启用」成功后已自动保存，无需再点。',
       tokenCleared: '已清除保存在 DSH Credentials 中的 Tunnel Token。',
       apiTokenCleared: '已清除保存在 DSH Credentials 中的 Cloudflare API Token。',
       clearApiToken: '清除已保存的 API Token',
       clearApiTokenConfirm: '只清除保存在 DSH Credentials 中的 Cloudflare API Token？其它配置不会改变。',
-      clearApiTokenDirty: '先保存或放弃表单修改，才能清除已保存的 API Token。',
-      resetForm: '放弃修改',
+      clearApiTokenDirty: '请先用「自动配置并启用」提交输入修改，或先清空输入框，才能清除已保存的 API Token。',
       clockSkewInvalid: '时钟偏差必须是 0–120 之间的数字。',
       saveFailed: '保存失败',
       sectionGuide: '快速开始',
@@ -49,43 +42,39 @@ window.__ModuleLoader__.load({
       guideStep3: '在手机、平板或另一台电脑打开公网主机名，用 Cloudflare Access 登录后即可进入 DSH。',
       guideLink: '打开使用说明',
       sectionAuto: '一键配置',
-      autoIntro: '只需公网主机名和 Cloudflare API Token。点一下，插件会在 Cloudflare 创建或复用 Access 应用、Tunnel 与 DNS 记录，并自动保存、启用，无需再点底部的「保存」。',
+      autoIntro: '只需公网主机名和 Cloudflare API Token。点一下，插件会在 Cloudflare 创建或复用 Access 应用、Tunnel 与 DNS 记录，并自动保存、启用。',
       apiToken: 'Cloudflare API Token',
-      apiTokenHint: '在 Cloudflare 控制台创建。保存或自动配置时存入 DSH Credentials。',
+      apiTokenHint: '在 Cloudflare 控制台创建。自动配置时存入 DSH Credentials。',
       apiTokenPlaceholderEmpty: '粘贴 Cloudflare API Token',
       apiTokenPlaceholderKeep: '已保存；留空则继续使用',
       provision: '自动配置并启用',
       provisioning: '正在配置 Cloudflare…',
-      provisioned: '已自动配置 Cloudflare，并保存、启用了远程访问，无需再点「保存」。',
-      provisionedReused: '已自动配置 Cloudflare，并保存、启用了远程访问，无需再点「保存」。已有的 Access 应用保留其现有策略；如果登录被拒绝，请在 Cloudflare 确认该应用的 Access policy。',
-      provisionedReusedUpdated: '已自动配置 Cloudflare，并保存、启用了远程访问，无需再点「保存」。已复用已有的 Access 应用，并按当前允许身份更新了 Allow 策略。',
-      provisionedReusedUnknown: '已自动配置 Cloudflare，并保存、启用了远程访问，无需再点「保存」。已复用已有的 Access 应用；如需确认其 Access 策略，请在 Cloudflare 控制台查看。',
+      provisioned: '已自动配置 Cloudflare，并保存、启用了远程访问。',
+      provisionedReused: '已自动配置 Cloudflare，并保存、启用了远程访问。已有的 Access 应用保留其现有策略；如果登录被拒绝，请在 Cloudflare 确认该应用的 Access policy。',
+      provisionedReusedUpdated: '已自动配置 Cloudflare，并保存、启用了远程访问。已复用已有的 Access 应用，并按当前允许身份更新了 Allow 策略。',
+      provisionedReusedUnknown: '已自动配置 Cloudflare，并保存、启用了远程访问。已复用已有的 Access 应用；如需确认其 Access 策略，请在 Cloudflare 控制台查看。',
       provisionedOwnerEmail: 'Allow 策略已放行 Cloudflare 账号邮箱：',
-      provisionTokenFailed: 'Cloudflare 已配置并启用，但 API Token 未能保存到 DSH Credentials。输入框已保留 Token，请直接点「保存」再试一次。',
+      provisionTokenFailed: 'Cloudflare 已配置并启用，但 API Token 未能保存到 DSH Credentials。输入框已保留 Token，请再次点「自动配置并启用」重试。',
       provisionFailed: '自动配置失败',
-      sectionAccess: '远程访问',
-      enabled: '启用远程访问',
-      enabledHint: '勾选后保存即启用；取消勾选并保存可暂停远程访问。',
       publicHostname: '公网主机名（Public hostname）',
       publicHostnameHint: '推荐使用 dsh.你的域名，例如 dsh.example.com。留空时，如果 Token 只可访问一个 Zone，自动配置会使用 dsh.<该 Zone>。与 Access 的 Public hostname 相同；也可以粘贴 https://dsh.example.com。',
       clearToken: '清除已保存的 Token',
       clearTokenConfirm: '只清除保存在 DSH Credentials 中的 Tunnel Token？其它配置不会改变。',
-      clearTokenDirty: '先保存或放弃表单修改，才能清除已保存的 Token。',
-      clearTokenEnabled: '当前已启用 token 模式。请先取消勾选「启用远程访问」并保存，再清除已保存的 Token；清除本身不会修改其它配置。',
+      clearTokenDirty: '请先用「自动配置并启用」提交输入修改，或先清空输入框，才能清除已保存的 Tunnel Token。',
+      clearTokenEnabled: '当前已启用 token 模式。请先点击下方「停用」，再清除已保存的 Token；清除本身不会修改其它配置。',
       hostTrusted: 'DSH 已信任这个主机名。',
-      hostAutoTrust: '保存启用时会自动把该主机名加入 DSH 的 connection.trustedHosts。',
-      readOnlyRemote: '当前页面经 Cloudflare 公网域名访问，配置为只读。请在本机 DSH 页面修改并保存：',
+      hostAutoTrust: '配置并启用时会自动把该主机名加入 DSH 的 connection.trustedHosts。',
+      readOnlyRemote: '当前页面经 Cloudflare 公网域名访问，配置为只读。请在本机 DSH 页面修改并启用：',
       apiTokenNeeded: '请先粘贴 Cloudflare API Token，才能自动配置并启用。',
       sectionCleanup: '停用与清理',
-      cleanupHint: '默认只停用远程访问并清除本地保存的凭据（Tunnel Token 与 API Token），不会改动 Cloudflare 云端资源。',
-      deleteCloudflare: '同时删除 Cloudflare 资源（不可恢复）',
-      deleteCloudflareHint: '勾选后还会删除已保存主机名对应的 Access 应用、匹配的 DNS CNAME 与 ingress 规则（共享 Tunnel 保留）；此操作不可恢复。',
-      deleteCloudflareDirty: '先保存或放弃修改，才能勾选删除云端资源。',
+      disable: '停用',
+      disabling: '正在停用…',
+      disabledDone: '已停用远程访问；已保存的凭据与 Cloudflare 云端资源保持不变。',
+      cleanupNeedsHostname: '当前没有有效的已保存公网主机名，无法删除 Cloudflare 资源；可使用「停用」或单独清除已保存的凭据。',
+      cleanupHint: '「停用」只暂停远程访问，保留已保存的凭据（Tunnel Token 与 API Token）与 Cloudflare 云端资源；「停用并清理」会清除本地保存的凭据，并始终删除已保存主机名对应的 Access 应用、DNS CNAME 与 ingress 规则（共享 Tunnel 保留），此操作不可恢复。',
       cleanup: '停用并清理',
       cleaning: '正在清理…',
-      cleanupConfirm: '停用远程访问并清除本地保存的凭据？云端资源将保留不动。',
-      cleanupDeleteConfirm: '同时删除 {hostname} 对应的 Cloudflare Access 应用、DNS CNAME 与 ingress 规则？此操作不可恢复（共享 Tunnel 保留）。',
-      cleanupDone: '已停用远程访问并清理本地凭据，云端资源已保留。',
+      cleanupDeleteConfirm: '停用远程访问、清除本地保存的凭据，并删除 {hostname} 对应的 Cloudflare Access 应用、DNS CNAME 与 ingress 规则？此操作不可恢复（共享 Tunnel 保留）。',
       cleanupDeleted: '已停用远程访问、清理本地凭据，并删除云端资源。',
       cleanupPartialDelete: '已停用远程访问并清除 Tunnel Token，但部分云端资源未能删除。已保存的 Cloudflare API Token 由服务端保留以便重试；本次粘贴但尚未保存的 Token 仍保留在输入框中，可直接重试：',
       cleanupAccessSkipped: '已停用远程访问并清除本地保存的凭据（Tunnel Token 与已保存的 Cloudflare API Token），但 Access 应用未自动删除（原因：{reason}）。请到 Cloudflare 控制台人工核对并删除该 Access 应用；云端资源尚未全部删除。',
@@ -93,7 +82,7 @@ window.__ModuleLoader__.load({
       requestTimeout: '请求超时：服务器可能已完成更改，请刷新或重新加载页面确认当前状态。',
       invalidResponse: '服务端响应异常（缺少有效配置），请重新加载确认当前状态。',
       trustedHostsExpressionPreserved: 'trustedHosts 使用表达式配置，插件无法自动移除旧的公网主机名；请在 DSH 配置中手动核对 Host 信任项。',
-      updateAvailable: 'EasyDSH 有新版本 {latest}（当前 {current}）。更新方式不变：在终端运行 dsh plugin --profile desktop exec easydsh-update。',
+      updateAvailable: 'EasyDSH 有新版本 {latest}（当前 {current}）。更新方式不变：在终端运行 dsh plugin --profile desktop exec easydsh-update',
     }
 
     const en = {
@@ -101,16 +90,11 @@ window.__ModuleLoader__.load({
       loading: 'Loading configuration…',
       loadFailed: 'Could not load the configuration',
       retry: 'Retry',
-      save: 'Save',
-      saving: 'Saving…',
-      saved: 'Saved. The plugin has reloaded.',
-      saveHint: 'Save submits later manual changes (for example, clearing “Enable remote access”). One-click setup already saves and enables remote access, so no extra Save is needed after it succeeds.',
       tokenCleared: 'Cleared the Tunnel token stored in DSH Credentials.',
       apiTokenCleared: 'Cleared the Cloudflare API Token stored in DSH Credentials.',
       clearApiToken: 'Clear saved API token',
       clearApiTokenConfirm: 'Clear only the Cloudflare API Token stored in DSH Credentials? Other settings will not change.',
-      clearApiTokenDirty: 'Save or discard your edits before clearing the saved API token.',
-      resetForm: 'Discard changes',
+      clearApiTokenDirty: 'Submit your input changes with “Configure and enable”, or clear the inputs first, before clearing the saved API token.',
       clockSkewInvalid: 'Clock skew must be a number between 0 and 120.',
       saveFailed: 'Save failed',
       sectionGuide: 'Quick start',
@@ -120,43 +104,39 @@ window.__ModuleLoader__.load({
       guideStep3: 'Open the public hostname on your phone, tablet or another computer, sign in through Cloudflare Access, and you are in DSH.',
       guideLink: 'Open the usage guide',
       sectionAuto: 'One-click setup',
-      autoIntro: 'Only a public hostname and a Cloudflare API Token are needed. One click finds or creates the Access application, Tunnel and DNS record in Cloudflare, then saves and enables the plugin. No extra Save is needed.',
+      autoIntro: 'Only a public hostname and a Cloudflare API Token are needed. One click finds or creates the Access application, Tunnel and DNS record in Cloudflare, then saves and enables the plugin.',
       apiToken: 'Cloudflare API Token',
-      apiTokenHint: 'Create it in the Cloudflare dashboard. It is stored in DSH Credentials when you save or press “Configure and enable”.',
+      apiTokenHint: 'Create it in the Cloudflare dashboard. It is stored in DSH Credentials when you configure and enable remote access.',
       apiTokenPlaceholderEmpty: 'Paste your Cloudflare API Token',
       apiTokenPlaceholderKeep: 'Saved; leave blank to keep using it',
       provision: 'Configure and enable',
       provisioning: 'Configuring Cloudflare…',
-      provisioned: 'Cloudflare is configured; remote access is saved and enabled. No extra Save is needed.',
-      provisionedReused: 'Cloudflare is configured and remote access is saved and enabled; no extra Save is needed. An existing Access application keeps its current policies; if sign-in is refused, check its Access policy in Cloudflare.',
-      provisionedReusedUpdated: 'Cloudflare is configured and remote access is saved and enabled; no extra Save is needed. An existing Access application was reused and its Allow policy was updated to match the current allowed identities.',
-      provisionedReusedUnknown: 'Cloudflare is configured and remote access is saved and enabled; no extra Save is needed. An existing Access application was reused; check its Access policy in Cloudflare if you need to confirm it.',
+      provisioned: 'Cloudflare is configured; remote access is saved and enabled.',
+      provisionedReused: 'Cloudflare is configured and remote access is saved and enabled. An existing Access application keeps its current policies; if sign-in is refused, check its Access policy in Cloudflare.',
+      provisionedReusedUpdated: 'Cloudflare is configured and remote access is saved and enabled. An existing Access application was reused and its Allow policy was updated to match the current allowed identities.',
+      provisionedReusedUnknown: 'Cloudflare is configured and remote access is saved and enabled. An existing Access application was reused; check its Access policy in Cloudflare if you need to confirm it.',
       provisionedOwnerEmail: 'The Allow policy grants the Cloudflare account email:',
-      provisionTokenFailed: 'Cloudflare is configured and enabled, but the API Token could not be saved to DSH Credentials. The token is still in the input; press “Save” to try storing it again.',
+      provisionTokenFailed: 'Cloudflare is configured and enabled, but the API Token could not be saved to DSH Credentials. The token is still in the input; press “Configure and enable” to retry.',
       provisionFailed: 'Automatic setup failed',
-      sectionAccess: 'Remote access',
-      enabled: 'Enable remote access',
-      enabledHint: 'Save with this checked to enable; clear it and save to pause remote access.',
       publicHostname: 'Public hostname',
       publicHostnameHint: 'We recommend dsh.your-domain, for example dsh.example.com. Leave it empty and, when the token can access exactly one zone, setup uses dsh.<that zone>. It matches the Access Public hostname; a full URL also works.',
       clearToken: 'Clear saved token',
       clearTokenConfirm: 'Clear only the Tunnel token stored in DSH Credentials? Other settings will not change.',
-      clearTokenDirty: 'Save or discard your edits before clearing the saved token.',
-      clearTokenEnabled: 'Remote access is enabled in token mode. Uncheck "Enable remote access", save, then clear the saved token. Clearing the token itself does not change other settings.',
+      clearTokenDirty: 'Submit your input changes with “Configure and enable”, or clear the inputs first, before clearing the saved Tunnel Token.',
+      clearTokenEnabled: 'Remote access is enabled in token mode. Click “Disable” below first, then clear the saved Token. Clearing the token itself does not change other settings.',
       hostTrusted: 'DSH already trusts this hostname.',
-      hostAutoTrust: 'Saving with remote access enabled adds this hostname to DSH connection.trustedHosts.',
-      readOnlyRemote: 'This page is read-only because it is served through the public Cloudflare hostname. Edit and save from a local DSH page:',
+      hostAutoTrust: 'Configuring and enabling remote access adds this hostname to DSH connection.trustedHosts.',
+      readOnlyRemote: 'This page is read-only because it is served through the public Cloudflare hostname. Configure and enable from a local DSH page:',
       apiTokenNeeded: 'Paste a Cloudflare API Token first to configure and enable remote access.',
       sectionCleanup: 'Disable & cleanup',
-      cleanupHint: 'By default this only disables remote access and clears locally stored credentials (Tunnel token and API token); Cloudflare resources stay untouched.',
-      deleteCloudflare: 'Also delete Cloudflare resources (irreversible)',
-      deleteCloudflareHint: 'When checked, this also deletes the Access application, matching DNS CNAME and ingress rule for the saved hostname (the shared Tunnel is kept). This cannot be undone.',
-      deleteCloudflareDirty: 'Save or discard your edits before selecting cloud resource deletion.',
+      disable: 'Disable',
+      disabling: 'Disabling…',
+      disabledDone: 'Remote access is disabled; saved credentials and Cloudflare resources are unchanged.',
+      cleanupNeedsHostname: 'No valid saved public hostname is available to delete Cloudflare resources for; use “Disable” or clear saved credentials separately.',
+      cleanupHint: '“Disable” only pauses remote access and keeps the saved credentials (Tunnel Token and API Token) and Cloudflare resources. “Disable & cleanup” clears locally stored credentials and always deletes the Access application, DNS CNAME and ingress rule for the saved hostname (the shared Tunnel is kept); it cannot be undone.',
       cleanup: 'Disable & cleanup',
       cleaning: 'Cleaning up…',
-      cleanupConfirm: 'Disable remote access and clear locally stored credentials? Cloud resources will be kept.',
-      cleanupDeleteConfirm: 'Also delete the Cloudflare Access application, DNS CNAME and ingress rule for {hostname}? This cannot be undone (the shared Tunnel is kept).',
-      cleanupDone: 'Remote access is disabled and local credentials are cleared; cloud resources were kept.',
+      cleanupDeleteConfirm: 'Disable remote access, clear locally stored credentials and delete the Cloudflare Access application, DNS CNAME and ingress rule for {hostname}? This cannot be undone (the shared Tunnel is kept).',
       cleanupDeleted: 'Remote access is disabled, local credentials are cleared, and cloud resources were deleted.',
       cleanupPartialDelete: 'Remote access is disabled and the Tunnel Token is cleared, but some cloud resources could not be deleted. The stored Cloudflare API Token is kept by the server for retry; the token you pasted but did not save stays in the input so you can retry directly:',
       cleanupAccessSkipped: 'Remote access is disabled and the locally stored credentials (Tunnel Token and saved Cloudflare API Token) are cleared, but the Access application was not deleted automatically (reason: {reason}). Check and delete the Access application manually in the Cloudflare dashboard; not all cloud resources have been deleted.',
@@ -164,11 +144,10 @@ window.__ModuleLoader__.load({
       requestTimeout: 'The request timed out. The server may have completed the change; refresh or reload the page to confirm the current state.',
       invalidResponse: 'The server response is invalid (missing configuration). Reload to confirm the current state.',
       trustedHostsExpressionPreserved: 'trustedHosts is configured as an expression, so the plugin cannot remove the old public hostname automatically; review the trusted hosts in your DSH configuration manually.',
-      updateAvailable: 'EasyDSH {latest} is available (you have {current}). To update, run dsh plugin --profile desktop exec easydsh-update in a terminal.',
+      updateAvailable: 'EasyDSH {latest} is available (you have {current}). To update, run this in a terminal: dsh plugin --profile desktop exec easydsh-update',
     }
 
-    // The update banner rule is shared: the row page emits it inside STYLE, and
-    // the bundle details page has no STYLE, so it injects only this rule.
+    // Update reminder banner rule, injected through STYLE below.
     const UPDATE_CSS = '.cfr-update { margin: 0; padding: 10px 12px; border-radius: var(--dsw-radius-md, 8px); background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-layer-1)); color: var(--dsw-alias-state-warn-primary); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }'
 
     const STYLE = String.raw`
@@ -184,16 +163,12 @@ window.__ModuleLoader__.load({
 .cfr-input:focus-visible { outline: none; border-color: var(--dsw-alias-brand-primary); }
 .cfr-input:disabled { color: var(--dsw-alias-label-secondary); cursor: default; opacity: 0.8; }
 .cfr-hint { margin: 0; font-size: 12px; line-height: 1.5; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
-.cfr-check { display: inline-flex; align-items: center; gap: 8px; align-self: flex-start; cursor: pointer; font-size: 13px; font-weight: 500; color: var(--dsw-alias-label-primary); }
-.cfr-check input { width: 16px; height: 16px; margin: 0; accent-color: var(--dsw-alias-brand-primary); }
-.cfr-check:has(input:disabled) { cursor: default; color: var(--dsw-alias-label-secondary); }
 .cfr-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding-top: 4px; }
 .cfr-button { appearance: none; border: 1px solid transparent; border-radius: var(--dsw-radius-md, 8px); padding: 5px 14px; font: inherit; font-size: 13px; line-height: 1.5; cursor: pointer; background: var(--dsw-alias-label-primary); color: var(--dsw-alias-bg-layer-1); }
 .cfr-button:disabled { opacity: 0.4; cursor: default; }
 .cfr-button:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px; }
 .cfr-button-secondary { background: transparent; border-color: var(--dsw-alias-border-l2); color: var(--dsw-alias-label-primary); }
 .cfr-notice { margin: 0; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
-.cfr-save-block { display: flex; flex-direction: column; gap: 8px; }
 .cfr-notice-error { color: var(--dsw-alias-state-error-primary); }
 .cfr-notice-ok { color: var(--dsw-alias-state-success-primary); }
 .cfr-readonly { margin: 0; padding: 10px 12px; border-radius: var(--dsw-radius-md, 8px); background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-layer-1)); color: var(--dsw-alias-state-warn-primary); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
@@ -350,9 +325,8 @@ ${UPDATE_CSS}
       )
     }
 
-    // Background update reminder: strictly once per mount, only on a full page
-    // view, and silent on every failure. Shared by the row settings page and the
-    // EasyDSH bundle details page so both show the same banner.
+    // Background update reminder for the EasyDSH bundle Settings tab: strictly
+    // once per mount, only on a full page view, and silent on every failure.
     function useUpdateReminder(view) {
       const [update, setUpdate] = useState(null)
       const updateChecked = useRef(false)
@@ -401,22 +375,8 @@ ${UPDATE_CSS}
       )
     }
 
-    // Rendered in the EasyDSH bundle details page "Settings" tab by DSH's
-    // plugins.bundle.config slot. It stays invisible (null) unless a newer
-    // release exists, and injects the banner rule itself because the row page's
-    // STYLE never loads here.
-    function BundleUpdateNotice(props) {
-      const view = props.view
-      const t = props.t
-      const update = useUpdateReminder(view)
-      const banner = updateBanner(t, update)
-      if (banner === null) return null
-      return h('div', { className: 'cfr-root' },
-        h('style', null, UPDATE_CSS),
-        banner,
-      )
-    }
-
+    // Rendered in the EasyDSH bundle detail page's "Settings" tab by DSH's
+    // plugins.bundle.config slot, which is the plugin's only settings entry.
     function CloudflareRemoteSettings(props) {
       const t = props.t
       const view = props.view
@@ -427,11 +387,10 @@ ${UPDATE_CSS}
       const [clockSkewText, setClockSkewText] = useState('30')
       const [apiTokenInput, setApiTokenInput] = useState('')
       const [loadError, setLoadError] = useState('')
-      const [saving, setSaving] = useState(false)
+      const [disabling, setDisabling] = useState(false)
       const [provisioning, setProvisioning] = useState(false)
       const [clearing, setClearing] = useState(false)
       const [cleaningUp, setCleaningUp] = useState(false)
-      const [deleteCloudflare, setDeleteCloudflare] = useState(false)
       const [notice, setNotice] = useState(null)
       const actionLock = useRef(false)
       const ticketSeq = useRef(0)
@@ -464,7 +423,7 @@ ${UPDATE_CSS}
         writeTimer.current = null
         if (timer !== null) window.clearTimeout(timer)
         actionLock.current = false
-        setSaving(false)
+        setDisabling(false)
         setProvisioning(false)
         setClearing(false)
         setCleaningUp(false)
@@ -579,7 +538,6 @@ ${UPDATE_CSS}
             return
           }
           setApiTokenInput('')
-          setDeleteCloudflare(false)
           applyServer(data)
         } catch (error) {
           if (!isCurrentGet(ticket)) return
@@ -610,7 +568,7 @@ ${UPDATE_CSS}
           if (!isCurrentGet(ticket)) return
           if (writeSeqGuard !== undefined && !isCurrentWrite(writeSeqGuard)) return
           if (!validServerData(data)) return
-          // Keep typed token inputs and the delete selection: a partial save may have rolled them back.
+          // Keep typed token inputs: a partial write may have rolled them back.
           applyServer(data)
         } catch {
           // Keep showing the partial-save error with the previous view when the refresh fails.
@@ -641,16 +599,14 @@ ${UPDATE_CSS}
       const dirty = configDirty || apiTokenInput.trim() !== ''
       const savedHostname = comparableHostname(server.config.publicHostname)
       const cleanupTarget = isUsableSavedHostname(savedHostname) ? savedHostname : ''
-      const canDeleteCloudflare = !readOnly && !configDirty && cleanupTarget !== ''
       const apiTokenConfigured = server.apiTokenConfigured === true
       const apiTokenStored = server.apiTokenSource === 'stored'
       const apiTokenMissing = !apiTokenConfigured && apiTokenInput.trim() === ''
-      const disabled = readOnly || saving || provisioning || clearing || cleaningUp
+      const disabled = readOnly || disabling || provisioning || clearing || cleaningUp
       const tokenClearBlocked = server.config.enabled === true
       const clearTokenHint = dirty ? 'clearTokenDirty' : tokenClearBlocked ? 'clearTokenEnabled' : undefined
       const patchForm = (field, value) => {
         setForm((prev) => ({ ...prev, [field]: value }))
-        setDeleteCloudflare(false)
       }
       const noticeNode = notice === null
         ? null
@@ -660,10 +616,9 @@ ${UPDATE_CSS}
           'aria-live': notice.kind === 'error' ? 'assertive' : 'polite',
         }, notice.text)
 
-      const submit = async (body, { quietSaving = false } = {}) => {
+      const submit = async (body, { setBusy, successText }) => {
         if (actionLock.current) return
-        const markBusy = quietSaving ? setClearing : setSaving
-        const write = beginWrite('config', markBusy)
+        const write = beginWrite('config', setBusy)
         const { seq, signal } = write
         setNotice(null)
         try {
@@ -698,41 +653,14 @@ ${UPDATE_CSS}
           invalidateGet()
           setApiTokenInput('')
           applyServer(data)
-          const okText = body.clearTunnelToken === true
-            ? t('tokenCleared')
-            : body.clearApiToken === true ? t('apiTokenCleared') : t('saved')
           const trustedWarning = data.trustedHostsCleanup === 'expression-preserved' ? ` ${t('trustedHostsExpressionPreserved')}` : ''
-          setNotice({ kind: trustedWarning === '' ? 'ok' : 'error', text: `${okText}${trustedWarning}` })
+          setNotice({ kind: trustedWarning === '' ? 'ok' : 'error', text: `${successText}${trustedWarning}` })
         } catch (error) {
           if (!isCurrentWrite(seq)) return
           setNotice({ kind: 'error', text: `${t('saveFailed')}: ${errorText(error)}` })
         } finally {
           write.finish()
         }
-      }
-
-      const save = () => {
-        if (disabled || saving || actionLock.current) return
-        if (!clockSkewValid(clockSkewText)) {
-          setNotice({ kind: 'error', text: t('clockSkewInvalid') })
-          return
-        }
-        const hostnameChanged = comparableHostname(form.publicHostname) !== comparableHostname(server.config.publicHostname)
-        const cloudflareConfigMissing = trimOrEmpty(form.teamDomain) === '' || trimOrEmpty(form.audience) === ''
-        if (form.enabled === true && (cloudflareConfigMissing || hostnameChanged)) {
-          // Team domain and AUD are hidden and only filled by one-click setup.
-          // Saving an enabled config before that would fail validation on
-          // fields the page no longer exposes, so run the same setup instead.
-          if (apiTokenMissing) {
-            setNotice({ kind: 'error', text: t('apiTokenNeeded') })
-            return
-          }
-          void autoProvision()
-          return
-        }
-        const body = { config: configFromForm(form, identitiesText, clockSkewText) }
-        if (apiTokenInput.trim() !== '') body.apiToken = apiTokenInput.trim()
-        void submit(body)
       }
 
       const autoProvision = async () => {
@@ -810,22 +738,34 @@ ${UPDATE_CSS}
       const clearSavedToken = () => {
         if (disabled || clearing || dirty || tokenClearBlocked || actionLock.current) return
         if (!confirmDestructive(t('clearTokenConfirm'))) return
-        void submit({ config: snapshotFromServer(server.config), clearTunnelToken: true }, { quietSaving: true })
+        void submit(
+          { config: snapshotFromServer(server.config), clearTunnelToken: true },
+          { setBusy: setClearing, successText: t('tokenCleared') },
+        )
       }
 
       const clearSavedApiToken = () => {
         if (disabled || clearing || dirty || actionLock.current) return
         if (!confirmDestructive(t('clearApiTokenConfirm'))) return
-        void submit({ config: snapshotFromServer(server.config), clearApiToken: true }, { quietSaving: true })
+        void submit(
+          { config: snapshotFromServer(server.config), clearApiToken: true },
+          { setBusy: setClearing, successText: t('apiTokenCleared') },
+        )
+      }
+
+      const disableRemote = () => {
+        if (disabled || actionLock.current || server.config.enabled !== true) return
+        void submit(
+          { config: { ...snapshotFromServer(server.config), enabled: false } },
+          { setBusy: setDisabling, successText: t('disabledDone') },
+        )
       }
 
       const cleanup = async () => {
         if (disabled || actionLock.current) return
-        const deleteResources = deleteCloudflare === true && canDeleteCloudflare
         const target = cleanupTarget
-        const confirmKey = deleteResources ? 'cleanupDeleteConfirm' : 'cleanupConfirm'
-        const confirmText = deleteResources ? t(confirmKey).replace('{hostname}', target) : t(confirmKey)
-        if (!confirmDestructive(confirmText)) return
+        if (target === '') return
+        if (!confirmDestructive(t('cleanupDeleteConfirm').replace('{hostname}', target))) return
         const write = beginWrite('cleanup', setCleaningUp)
         const { seq, signal } = write
         setNotice(null)
@@ -835,8 +775,9 @@ ${UPDATE_CSS}
             credentials: 'same-origin',
             headers: { 'content-type': 'application/json', accept: 'application/json' },
             body: JSON.stringify({
-              deleteCloudflareResources: deleteResources,
-              ...(deleteResources ? { hostname: target, apiToken: apiTokenInput.trim() } : {}),
+              deleteCloudflareResources: true,
+              hostname: target,
+              apiToken: apiTokenInput.trim(),
             }),
             signal,
           })
@@ -873,21 +814,18 @@ ${UPDATE_CSS}
             ? cleanupResult.accessAppSkipped
             : ''
           const trustedWarning = data.trustedHostsCleanup === 'expression-preserved' ? ` ${t('trustedHostsExpressionPreserved')}` : ''
-          if (deleteResources && cleanupErrors.length > 0) {
-            // Keep the pasted token and delete selection so the user can retry directly.
+          if (cleanupErrors.length > 0) {
+            // Keep the pasted token so the user can retry directly.
             setNotice({ kind: 'error', text: `${t('cleanupPartialDelete')} ${cleanupErrors.join('; ')}${trustedWarning}` })
-          } else if (deleteResources && accessAppSkipped !== '') {
+          } else if (accessAppSkipped !== '') {
             setApiTokenInput('')
-            setDeleteCloudflare(false)
             setNotice({ kind: 'error', text: `${t('cleanupAccessSkipped').replace('{reason}', accessAppSkipped)}${trustedWarning}` })
-          } else if (deleteResources && cleanupResult.cloudResourcesDeleted === true) {
+          } else if (cleanupResult.cloudResourcesDeleted === true) {
             setApiTokenInput('')
-            setDeleteCloudflare(false)
             setNotice({ kind: trustedWarning === '' ? 'ok' : 'error', text: `${t('cleanupDeleted')}${trustedWarning}` })
           } else {
-            setApiTokenInput('')
-            setDeleteCloudflare(false)
-            setNotice({ kind: trustedWarning === '' ? 'ok' : 'error', text: `${t('cleanupDone')}${trustedWarning}` })
+            // Never claim success when the server did not confirm the deletion.
+            setNotice({ kind: 'error', text: `${t('cleanupFailed')}${trustedWarning}` })
           }
         } catch (error) {
           if (!isCurrentWrite(seq)) return
@@ -895,15 +833,6 @@ ${UPDATE_CSS}
         } finally {
           write.finish()
         }
-      }
-
-      const resetForm = () => {
-        if (actionLock.current) return
-        invalidateGet()
-        applyServer(server)
-        setApiTokenInput('')
-        setDeleteCloudflare(false)
-        setNotice(null)
       }
 
       const currentHostname = comparableHostname(form.publicHostname)
@@ -966,7 +895,7 @@ ${UPDATE_CSS}
               h('button', {
                 type: 'button',
                 className: 'cfr-button',
-                disabled: disabled || saving || apiTokenMissing,
+                disabled: disabled || apiTokenMissing,
                 'aria-describedby': apiTokenMissing ? 'cfr-api-token-needed' : undefined,
                 onClick: () => { void autoProvision() },
               }, provisioning ? t('provisioning') : t('provision')),
@@ -974,24 +903,6 @@ ${UPDATE_CSS}
             apiTokenMissing
               ? h('p', { className: 'cfr-hint', id: 'cfr-api-token-needed', style: { paddingBottom: '12px' } }, t('apiTokenNeeded'))
               : null,
-          ),
-        ),
-        h('section', { className: 'cfr-section', 'aria-labelledby': 'cfr-access-heading' },
-          h('h4', { className: 'cfr-section-title', id: 'cfr-access-heading' }, t('sectionAccess')),
-          h('div', { className: 'cfr-panel' },
-            h(Field, { hint: t('enabledHint'), hintId: 'cfr-enabled-hint' },
-              h('label', { className: 'cfr-check' },
-                h('input', {
-                  type: 'checkbox',
-                  id: 'cfr-enabled',
-                  checked: form.enabled === true,
-                  disabled,
-                  'aria-describedby': 'cfr-enabled-hint',
-                  onChange: (event) => { patchForm('enabled', event.target.checked) },
-                }),
-                h('span', null, t('enabled')),
-              ),
-            ),
           ),
         ),
         server.tokenSource === 'stored'
@@ -1022,57 +933,25 @@ ${UPDATE_CSS}
             dirty ? h('p', { className: 'cfr-hint', id: 'cfr-clear-api-token-hint' }, t('clearApiTokenDirty')) : null,
           )
           : null,
-        h('div', { className: 'cfr-save-block' },
-          h('div', { className: 'cfr-actions' },
-            dirty && !readOnly
-              ? h('button', {
-                type: 'button',
-                className: 'cfr-button cfr-button-secondary',
-                disabled: disabled || saving,
-                onClick: resetForm,
-              }, t('resetForm'))
-              : null,
-            h('button', {
-              type: 'button',
-              className: 'cfr-button',
-              disabled: disabled || saving,
-              'aria-describedby': 'cfr-save-hint',
-              onClick: save,
-            }, saving ? t('saving') : t('save')),
-          ),
-          h('p', { className: 'cfr-hint', id: 'cfr-save-hint' }, t('saveHint')),
-        ),
         h('section', { className: 'cfr-section', 'aria-labelledby': 'cfr-cleanup-heading' },
           h('h4', { className: 'cfr-section-title', id: 'cfr-cleanup-heading' }, t('sectionCleanup')),
           h('div', { className: 'cfr-panel' },
             h('p', { className: 'cfr-hint', style: { paddingTop: '12px' } }, t('cleanupHint')),
-            h(Field, { hint: t('deleteCloudflareHint'), hintId: 'cfr-delete-cloudflare-hint' },
-              h('label', { className: 'cfr-check' },
-                h('input', {
-                  type: 'checkbox',
-                  id: 'cfr-delete-cloudflare',
-                  checked: canDeleteCloudflare && deleteCloudflare === true,
-                  disabled: disabled || !canDeleteCloudflare,
-                  'aria-describedby': configDirty ? 'cfr-delete-cloudflare-hint cfr-delete-cloudflare-dirty' : 'cfr-delete-cloudflare-hint',
-                  onChange: (event) => {
-                    if (!canDeleteCloudflare) {
-                      setDeleteCloudflare(false)
-                      return
-                    }
-                    setDeleteCloudflare(event.target.checked === true)
-                  },
-                }),
-                h('span', null, t('deleteCloudflare')),
-              ),
-            ),
-            configDirty
-              ? h('p', { className: 'cfr-hint', id: 'cfr-delete-cloudflare-dirty', style: { paddingBottom: '12px' } }, t('deleteCloudflareDirty'))
+            cleanupTarget === ''
+              ? h('p', { className: 'cfr-hint', id: 'cfr-cleanup-hostname-hint', style: { paddingBottom: '12px' } }, t('cleanupNeedsHostname'))
               : null,
             h('div', { className: 'cfr-actions', style: { paddingBottom: '12px' } },
               h('button', {
                 type: 'button',
                 className: 'cfr-button cfr-button-secondary',
-                disabled: disabled || cleaningUp,
+                disabled: disabled || disabling || server.config.enabled !== true,
+                onClick: () => { void disableRemote() },
+              }, disabling ? t('disabling') : t('disable')),
+              h('button', {
+                type: 'button',
+                className: 'cfr-button cfr-button-secondary',
+                disabled: disabled || cleaningUp || cleanupTarget === '',
+                'aria-describedby': cleanupTarget === '' ? 'cfr-cleanup-hostname-hint' : undefined,
                 onClick: () => { void cleanup() },
               }, cleaningUp ? t('cleaning') : t('cleanup')),
             ),
@@ -1086,16 +965,11 @@ ${UPDATE_CSS}
       inject: ['slots', 'locale'],
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'easydsh: locale')
-        ctx.slots.inject('plugins.row.config', () => ctx.slots.register({
-          name: 'plugins.row.config',
-          key: PAGE_KEY,
-          locale: NS,
-        }, CloudflareRemoteSettings))
         ctx.slots.inject('plugins.bundle.config', () => ctx.slots.register({
           name: 'plugins.bundle.config',
           key: BUNDLE_KEY,
           locale: NS,
-        }, BundleUpdateNotice))
+        }, CloudflareRemoteSettings))
       },
     }
   },

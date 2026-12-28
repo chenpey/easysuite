@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "EasyDSH 远程访问",
-    "description": "从手机、平板或另一台电脑远程连接你的 DSH：通过 Cloudflare Tunnel + Access 发布固定 HTTPS 域名，自动完成配置与端口同步，并在 DSH 内校验登录身份。打开本组件即可配置并启用远程访问。"
+    "description": "从手机、平板或另一台电脑远程连接你的 DSH：通过 Cloudflare Tunnel + Access 发布固定 HTTPS 域名，自动完成配置与端口同步，并在 DSH 内校验登录身份。在 EasyDSH 包详情页的「设置」页签配置并启用远程访问。"
   }
 }

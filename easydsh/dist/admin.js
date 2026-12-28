@@ -1621,7 +1621,7 @@ async function prepareSavePlan(ctx, headers, body, { remoteAddress = "", forceCr
   if (normalized !== void 0) {
     const available = tokenAction === "set" ? true : tokenAction === "clear" ? false : tokenState.tokenConfigured;
     if (!available) {
-      const message = tokenAction === "clear" ? "\u5F53\u524D\u5DF2\u542F\u7528\u8FDC\u7A0B\u8BBF\u95EE\uFF0C\u4E0D\u80FD\u6E05\u9664 Tunnel Token\u3002\u8BF7\u5148\u53D6\u6D88\u52FE\u9009\u300C\u542F\u7528\u8FDC\u7A0B\u8BBF\u95EE\u300D\u5E76\u4FDD\u5B58\uFF0C\u518D\u6E05\u9664\u5DF2\u4FDD\u5B58\u7684 Tunnel Token\uFF1B\u6E05\u9664\u4E0D\u4F1A\u4FEE\u6539\u5176\u5B83\u914D\u7F6E\u3002" : "Tunnel Token \u4E0D\u53EF\u7528\uFF1A\u8BF7\u5728\u8BBE\u7F6E\u9875\u586B\u5199\u5E76\u4FDD\u5B58 Tunnel Token\u3002";
+      const message = tokenAction === "clear" ? "\u5F53\u524D\u5DF2\u542F\u7528\u8FDC\u7A0B\u8BBF\u95EE\uFF0C\u4E0D\u80FD\u6E05\u9664 Tunnel Token\u3002\u8BF7\u5148\u70B9\u51FB\u300C\u505C\u7528\u300D\u5173\u95ED\u8FDC\u7A0B\u8BBF\u95EE\uFF0C\u518D\u6E05\u9664\u5DF2\u4FDD\u5B58\u7684 Tunnel Token\uFF1B\u6E05\u9664\u4E0D\u4F1A\u4FEE\u6539\u5176\u5B83\u914D\u7F6E\u3002" : "Tunnel Token \u4E0D\u53EF\u7528\uFF1A\u8BF7\u5728\u8BBE\u7F6E\u9875\u586B\u5199\u5E76\u4FDD\u5B58 Tunnel Token\u3002";
       throw new AdminError(message, 400, "token-missing");
     }
   }

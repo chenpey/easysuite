@@ -13,7 +13,7 @@ EasyDSH 是一个用来远程连接 DSH 的插件：把本机 DSH Web UI 发布�
 
 ## 一键配置
 
-在 EasyDSH 设置页填入公网主机名与 Cloudflare API Token，点击 **自动配置并启用**，插件会自动完成全部云端与本地配置：
+在 EasyDSH 包详情页的「设置」页签填入公网主机名与 Cloudflare API Token，点击 **自动配置并启用**，插件会自动完成全部云端与本地配置：
 
 1. 校验 Token 并解析目标 Zone、Account 与 Zero Trust 团队域。
 2. 查找或创建单主机 `self_hosted` Access 应用与 Allow 策略。
@@ -32,13 +32,13 @@ EasyDSH 是一个用来远程连接 DSH 的插件：把本机 DSH Web UI 发布�
 
 ## 日常管理
 
-- **暂停与恢复**：在设置页取消勾选「启用远程访问」并保存即可暂停；重新勾选并保存即可恢复。
+- **暂停与恢复**：在设置页点击「停用」即可暂停远程访问（已保存的凭据与 Cloudflare 资源保持不动）；需要恢复时重新点击 **自动配置并启用** 即可。
 - **更新凭据**：在「一键配置」粘贴新的 Cloudflare API Token 或重新填写公网主机名，再次点击 **自动配置并启用** 即可完成更新。
-- **清除单个凭据**：在表单无未保存修改时，可以分别清除保存在 DSH Credentials 中的 Tunnel Token 与 Cloudflare API Token；清除操作只影响所选凭据。
-- **停用并清理**：点击「停用并清理」默认会停用远程访问、清除本地保存的 Tunnel Token 与 API Token，并保留 Cloudflare 资源。勾选「同时删除 Cloudflare 资源」后，会额外清理已保存主机名对应的受管单主机 Access 应用、指向当前共享 Tunnel 的同名 CNAME 以及该主机名的无路径 ingress 规则；共享 Tunnel 持续保留，其他主机名、路径规则与 catch-all 规则原样保留。
+- **清除单个凭据**：先用「自动配置并启用」提交输入修改或清空输入框后，可以分别清除保存在 DSH Credentials 中的 Tunnel Token 与 Cloudflare API Token；清除操作只影响所选凭据。
+- **停用并清理**：点击「停用并清理」会停用远程访问、清除本地保存的 Tunnel Token 与 API Token，并始终删除已保存主机名对应的受管单主机 Access 应用、指向当前共享 Tunnel 的同名 CNAME 以及该主机名的无路径 ingress 规则；共享 Tunnel 持续保留，其他主机名、路径规则与 catch-all 规则原样保留，此操作不可恢复。
 - **精确的归属管理**：插件在 `managedAccessAppId` 中记录自己创建或接管的 Access 应用，在 `managedTrustedHosts` 中记录自动加入的 `connection.trustedHosts` 条目。停用、清理或更换主机名时，只释放自己管理的条目，外部配置保持原样。
-- **设置页生命周期**：保存、清除凭据或一键配置会自动重载主插件并应用最新配置。
-- **更新提醒**：EasyDSH 包详情页「设置」页签顶部与「EasyDSH 远程访问」设置页顶部都会显示更新横幅，数据由 `GET /easydsh/api/update` 提供（owner-only）；Host 进程内把已安装版本与 GitHub 上 `easydsh/package.json` 的版本比对，结果缓存 1 分钟（成功与失败一致），有新版本时提示在终端运行 `easydsh-update`。只提醒、不自动更新，检查失败或离线时静默。
+- **设置页生命周期**：停用、清除凭据或一键配置会自动重载主插件并应用最新配置。
+- **更新提醒**：EasyDSH 包详情页「设置」页签顶部显示更新横幅，数据由 `GET /easydsh/api/update` 提供（owner-only）；Host 进程内把已安装版本与 GitHub 上 `easydsh/package.json` 的版本比对，结果缓存 1 分钟（成功与失败一致），有新版本时提示在终端运行 `easydsh-update`。只提醒、不自动更新，检查失败或离线时静默。
 
 ## 内部配置字段
 

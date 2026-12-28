@@ -3,9 +3,9 @@
 - **One-click setup**: enter a public hostname and a Cloudflare API Token; the plugin configures Access, the Tunnel, DNS and trusted hosts, then saves and enables remote access.
 - **Automatic port sync**: whenever DSH starts on a new local port, the shared Tunnel ingress is updated to match.
 - **Secure credentials**: tokens are kept in DSH Credentials and are never written to plaintext config, echoed back or logged.
-- **Get started**: prepare a Cloudflare-hosted domain, an API Token and the local `cloudflared`, then open the settings page from the entry below.
+- **Get started**: prepare a Cloudflare-hosted domain, an API Token and the local `cloudflared`, then configure remote access in the Settings tab of the EasyDSH bundle page, as shown below.
 
-![EasyDSH configuration entry: on the DSH plugin detail page, click “EasyDSH remote access >” under Components to open its settings](config-entry.en.svg)
+![EasyDSH configuration entry: the Settings tab of the EasyDSH bundle page, where the public hostname and Cloudflare API Token are entered](config-entry.en.svg)
 
 ## Install / update / uninstall
 

@@ -22,7 +22,7 @@ dsh plugin --profile desktop exec easydsh-uninstall --apply
 ```
 
 - **升级旧版本**：从 0.9.1 及更早版本升级时，先重新执行一次安装命令装好 `easydsh-update` 与 `easydsh-uninstall`，再使用它们更新或卸载。
-- **更新提醒**：打开 EasyDSH 包详情页的「设置」页签，或「EasyDSH 远程访问」设置页时，后台比对 GitHub 上 `easydsh/package.json` 的版本，有新版本时在页面顶部显示横幅；只提醒、不自动更新，检查失败或离线时静默。
+- **更新提醒**：打开 EasyDSH 包详情页的「设置」页签时，后台比对 GitHub 上 `easydsh/package.json` 的版本，有新版本时在该页签顶部显示横幅；只提醒、不自动更新，检查失败或离线时静默。
 - **干净卸载**：`easydsh-uninstall` 默认只打印清理计划（`--check`，不发网络请求、不改文件），加 `--apply` 才执行，一次清理：已保存主机名对应的受管 Access 应用、DNS CNAME 与 ingress 规则（共享 Tunnel 保留），`cordis.patch.yml` 配置行与插件记录的 `connection.trustedHosts`，两个 DSH Credentials Token，构建许可与状态记录，依赖副本与 `dsh.profile.bundles` 条目。
 - **卸载边界**：其它配置行与注释、本机 `cloudflared`、pnpm 共享缓存均不动；云端清理需 `CLOUDFLARE_API_TOKEN`（缺失时可加 `--skip-cloud` 仅清本地），失败时不改动任何本地文件与凭据；Access 应用无法确认归属时会保留并提示到 Cloudflare Zero Trust 手动处理。
 - 建议先退出 DSH Desktop 再卸载（或卸载后立即重启），避免运行中的配置写入与卸载同时发生。
@@ -34,7 +34,7 @@ dsh plugin --profile desktop exec easydsh-uninstall --apply
 - **端口自动同步**：DSH Desktop 每次启动绑定新的回环端口时，自动把共享 Tunnel 对应主机名的 ingress 指向当前 DSH 地址，重启后也能直接访问。
 - **只有你能进**：在 Host 进程内完成 Cloudflare Access JWT / JWKS 校验、允许身份过滤（完整邮箱、`@域名`、`sub:<subject>`）与 `owner` 会话建立。
 - **凭据安全管理**：Cloudflare API Token 与 Tunnel Token 保存在 DSH Credentials（`CLOUDFLARE_API_TOKEN`、`CLOUDFLARE_TUNNEL_TOKEN`），不写入明文配置、不回显、不记日志。
-- **专属设置页**：在 DSH Plugins 中直接打开 EasyDSH 设置页，查看状态、允许身份、端口同步与清理选项；经公网访问时自动启用只读保护。
+- **专属设置页**：在 DSH Plugins 里打开 EasyDSH 包详情页的「设置」页签，查看状态、允许身份、端口同步与清理选项；经公网访问时自动启用只读保护。
 - **平滑兼容与可控清理**：支持复用已有 Access 应用、共享 Tunnel 与 DNS 记录；保存与清理内置校验、幂等复用、补偿回滚与精确归属检查，共享 Tunnel 始终保持可用。
 
 完整功能与运维说明见 [远程访问说明](docs/remote-access.md)。
@@ -47,9 +47,9 @@ dsh plugin --profile desktop exec easydsh-uninstall --apply
 
 ### 2. 启用与一键配置
 
-在 **Plugins → EasyDSH → 包含的组件** 中点击 **EasyDSH 远程访问 >** 打开设置页，填写公网主机名与 Cloudflare API Token，点击 **自动配置并启用**（云端资源与 `connection.trustedHosts` 一并配好），然后打开 `https://<你的公网主机名>`，经 Cloudflare Access 登录即可进入 DSH。
+在 **Plugins → EasyDSH** 的包详情页打开 **「设置」** 页签，填写公网主机名与 Cloudflare API Token，点击 **自动配置并启用**（云端资源与 `connection.trustedHosts` 一并配好），然后打开 `https://<你的公网主机名>`，经 Cloudflare Access 登录即可进入 DSH。
 
-![EasyDSH 配置入口：在 EasyDSH 插件详情页的「包含的组件」中点击 EasyDSH 远程访问 > 进入设置页](docs/config-entry.svg)
+![EasyDSH 配置入口：在 EasyDSH 包详情页的「设置」页签中填写公网主机名与 Cloudflare API Token](docs/config-entry.svg)
 
 - 允许身份留空时，新建策略默认放行 Cloudflare 账号邮箱，也可以在设置页填入完整邮箱、`@域名` 或 `sub:<subject>`。
 - 公网主机名留空时，Token 可访问唯一 Zone 的情况下自动使用 `dsh.<该 Zone>`。
@@ -57,9 +57,9 @@ dsh plugin --profile desktop exec easydsh-uninstall --apply
 
 ### 3. 日常管理
 
-- **暂停访问**：在设置页取消勾选「启用远程访问」并保存。
-- **清除凭据**：在表单无未保存修改时，可以分别清除保存在 DSH Credentials 中的 Tunnel Token 与 Cloudflare API Token。
-- **停用并清理**：默认停用远程访问、清除本地保存的凭据并保留 Cloudflare 资源；勾选「同时删除 Cloudflare 资源」后，精确清理已保存主机名对应的受管 Access 应用、匹配的 DNS CNAME 与 ingress 规则，共享 Tunnel 持续保留。
+- **暂停访问**：在设置页点击「停用」暂停远程访问（已保存的凭据与 Cloudflare 资源保持不动）；需要恢复时再次点击「自动配置并启用」。
+- **清除凭据**：先用「自动配置并启用」提交输入修改或清空输入框后，可以分别清除保存在 DSH Credentials 中的 Tunnel Token 与 Cloudflare API Token。
+- **停用并清理**：停用远程访问、清除本地保存的凭据，并精确删除已保存主机名对应的受管 Access 应用、匹配的 DNS CNAME 与 ingress 规则（共享 Tunnel 持续保留）；此操作不可恢复。
 
 ## 本地开发与验证
 

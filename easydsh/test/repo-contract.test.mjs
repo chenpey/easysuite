@@ -154,12 +154,13 @@ test('root entry is an inert bare-package carrier and the patch keeps main/admin
   }
 })
 
-test('browser module id, page slot key, locale namespace and API routes use easydsh identities', async () => {
+test('browser module id, bundle settings slot key, locale namespace and API routes use easydsh identities', async () => {
   const client = await read('src/client.js')
   assert.match(client, /__ModuleLoader__\.load\(\{\s*id: 'easydsh'/)
-  assert.match(client, new RegExp(`PAGE_KEY = '${escapeRegExp(`${pkg.name}#easydsh`)}'`))
   assert.match(client, /const BUNDLE_KEY = 'easydsh'/)
   assert.match(client, /slots\.inject\('plugins\.bundle\.config'/)
+  assert.doesNotMatch(client, /PAGE_KEY/, 'the row settings page is gone')
+  assert.doesNotMatch(client, /plugins\.row\.config/, 'only the bundle Settings tab is registered')
   assert.match(client, /const NS = 'easydsh'/)
   assert.match(client, /const API = 'easydsh\/api\/config'/)
   assert.match(client, /const PROVISION_API = 'easydsh\/api\/provision'/)

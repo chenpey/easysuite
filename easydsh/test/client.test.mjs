@@ -76,9 +76,6 @@ function serverState({ enabled = false, publicHostname = 'dsh.example.com', team
     localOrigin: 'http://127.0.0.1:3080',
   }
 }
-function deleteCheckbox(page) {
-  return findElement(page.tree, (node) => node.type === 'input' && node.props.id === 'cfr-delete-cloudflare')
-}
 function tokenInput(page) { return findElement(page.tree, (node) => node.type === 'input' && node.props.id === 'cfr-api-token') }
 function hostnameInput(page) { return findElement(page.tree, (node) => node.type === 'input' && node.props.id === 'cfr-public-hostname') }
 function noticeOf(page) {
@@ -86,16 +83,17 @@ function noticeOf(page) {
 }
 async function mountSettings(server, options = {}) {
   let component
-  let bundleComponent
   let latestTree
   let dictionaries
   const fetchCalls = []
   const confirmCalls = []
+  const injectedSlots = []
+  const registeredSlots = []
   const slots = []
   let hookIndex = 0
   let dirty = false
   let pendingEffects = []
-  let currentView = 'page'
+  let currentView = 'view' in options ? options.view : 'page'
   let unmounted = false
   const timers = new Map()
   let timerSeq = 0
@@ -171,31 +169,26 @@ async function mountSettings(server, options = {}) {
     },
     slots: {
       inject(name, callback) {
-        assert.ok(name === 'plugins.row.config' || name === 'plugins.bundle.config', `unexpected slot inject: ${name}`)
+        injectedSlots.push(name)
         callback()
       },
       register(slotOptions, render) {
-        if (slotOptions.name === 'plugins.row.config') {
-          assert.deepEqual({ ...slotOptions }, {
-            name: 'plugins.row.config',
-            key: 'easydsh#easydsh',
-            locale: 'easydsh',
-          })
-          component = render
-          return () => {}
-        }
+        registeredSlots.push({ ...slotOptions })
         assert.deepEqual({ ...slotOptions }, {
           name: 'plugins.bundle.config',
           key: 'easydsh',
           locale: 'easydsh',
         })
-        bundleComponent = render
+        component = render
         return () => {}
       },
     },
   })
+  assert.deepEqual(injectedSlots, ['plugins.bundle.config'], 'only the bundle Settings tab slot is injected')
+  assert.deepEqual(registeredSlots, [{ name: 'plugins.bundle.config', key: 'easydsh', locale: 'easydsh' }])
+  assert.equal(injectedSlots.includes('plugins.row.config'), false, 'plugins.row.config is never injected')
+  assert.equal(registeredSlots.some((slot) => slot.name === 'plugins.row.config'), false, 'plugins.row.config is never registered')
   assert.equal(typeof component, 'function')
-  assert.equal(typeof bundleComponent, 'function')
   const translate = (key) => {
     if (options.useDictionary) { const language = options.locale === 'en' ? 'en' : 'zh' ; return dictionaries?.[language]?.[key] ?? key }
     return options.t === undefined ? key : options.t(key)
@@ -231,12 +224,6 @@ async function mountSettings(server, options = {}) {
     node.props.onChange({ target: { value } })
     await settle()
   }
-  const setEnabled = async (checked) => {
-    const node = input('cfr-enabled')
-    assert.ok(node, 'missing enabled checkbox')
-    node.props.onChange({ target: { checked } })
-    await settle()
-  }
   const buttonByText = (text) => findElement(latestTree, (node) => node.type === 'button' && (node.props.children === text || node.props.children === translate(text)))
   const clickButton = async (text) => {
     const button = buttonByText(text)
@@ -245,15 +232,9 @@ async function mountSettings(server, options = {}) {
     await settle()
     return fetchCalls.filter((call) => call.method === 'POST')
   }
-  const clickSave = () => clickButton('save')
   const clickProvision = () => clickButton('provision')
+  const clickDisable = () => clickButton('disable')
   const clickCleanup = () => clickButton('cleanup')
-  const toggleDeleteCloudflare = async (checked) => {
-    const node = input('cfr-delete-cloudflare')
-    assert.ok(node, 'missing delete checkbox')
-    node.props.onChange({ target: { checked } })
-    await settle()
-  }
   const setView = async (view) => { currentView = view ; await settle() }
   const unmount = () => {
     unmounted = true
@@ -270,187 +251,71 @@ async function mountSettings(server, options = {}) {
     await settle()
   }
   await settle()
-  return { get tree() { return latestTree }, get dictionaries() { return dictionaries }, fetchCalls, confirmCalls, changeText, setEnabled, clickSave, clickProvision, clickCleanup, toggleDeleteCloudflare, setView, unmount, settle, pendingTimers, fireTimer }
-}
-
-async function mountBundleNotice(options = {}) {
-  let bundleComponent
-  let latestTree
-  let dictionaries
-  const fetchCalls = []
-  const slots = []
-  let hookIndex = 0
-  let dirty = false
-  let pendingEffects = []
-  let currentView = 'view' in options ? options.view : 'page'
-  let unmounted = false
-  const React = {
-    createElement,
-    useEffect(effect, deps) {
-      const index = hookIndex++
-      const slot = slots[index]
-      if (slot?.kind === 'effect' && sameDeps(slot.deps, deps)) return
-      const previousCleanup = slot?.kind === 'effect' ? slot.cleanup : undefined
-      const nextSlot = { kind: 'effect', deps, cleanup: undefined }
-      slots[index] = nextSlot
-      pendingEffects.push({ slot: nextSlot, effect, previousCleanup })
-    },
-    useRef(initial) {
-      const index = hookIndex++
-      if (slots[index] === undefined) slots[index] = { kind: 'ref', current: initial }
-      return slots[index]
-    },
-    useState(initial) {
-      const index = hookIndex++
-      if (slots[index] === undefined) slots[index] = { kind: 'state', value: initial }
-      const slot = slots[index]
-      return [slot.value, (next) => {
-        const value = typeof next === 'function' ? next(slot.value) : next
-        if (!Object.is(value, slot.value)) { slot.value = value ; dirty = true }
-      }]
-    },
-  }
-  const fetchImpl = async (url, init = {}) => {
-    const method = init.method ?? 'GET'
-    fetchCalls.push({ url, method, signal: init.signal })
-    if (method === 'GET' && url === UPDATE_URL) {
-      if (options.updateResponse !== undefined) return options.updateResponse(url, init)
-      return jsonResponse({ ok: false, error: 'test stop' }, 400)
-    }
-    return jsonResponse({ ok: false, error: 'test stop' }, 400)
-  }
-  const { plugin } = await loadClient(React, fetchImpl, { AbortController: options.AbortController })
-  plugin.apply({
-    effect(callback) { callback() },
-    locale: {
-      register(namespace, value) {
-        assert.equal(namespace, 'easydsh')
-        dictionaries = value
-      },
-    },
-    slots: {
-      inject(name, callback) {
-        assert.ok(name === 'plugins.row.config' || name === 'plugins.bundle.config', `unexpected slot inject: ${name}`)
-        callback()
-      },
-      register(slotOptions, render) {
-        if (slotOptions.name === 'plugins.bundle.config') {
-          assert.deepEqual({ ...slotOptions }, {
-            name: 'plugins.bundle.config',
-            key: 'easydsh',
-            locale: 'easydsh',
-          })
-          bundleComponent = render
-        }
-        return () => {}
-      },
-    },
-  })
-  assert.equal(typeof bundleComponent, 'function')
-  const translate = (key) => {
-    if (options.useDictionary) { const language = options.locale === 'en' ? 'en' : 'zh' ; return dictionaries?.[language]?.[key] ?? key }
-    return options.t === undefined ? key : options.t(key)
-  }
-  function runEffects() {
-    const queue = pendingEffects
-    pendingEffects = []
-    for (const entry of queue) {
-      if (typeof entry.previousCleanup === 'function') entry.previousCleanup()
-      if (unmounted) continue
-      const cleanup = entry.effect()
-      if (typeof cleanup === 'function') entry.slot.cleanup = cleanup
-    }
-  }
-  async function settle() {
-    if (unmounted) return latestTree
-    for (let pass = 0; pass < 50; pass += 1) {
-      hookIndex = 0
-      dirty = false
-      pendingEffects = []
-      latestTree = bundleComponent({ view: currentView, t: translate })
-      runEffects()
-      await new Promise((resolve) => setTimeout(resolve, 0))
-      await Promise.resolve()
-      if (!dirty) return latestTree
-    }
-    throw new Error('bundle notice did not settle')
-  }
-  const setView = async (view) => { currentView = view ; await settle() }
-  const unmount = () => {
-    unmounted = true
-    for (const slot of slots) {
-      if (slot?.kind === 'effect' && typeof slot.cleanup === 'function') { const cleanup = slot.cleanup ; slot.cleanup = undefined ; cleanup() }
-    }
-  }
-  await settle()
-  return { get tree() { return latestTree }, get dictionaries() { return dictionaries }, fetchCalls, setView, unmount, settle }
+  return { get tree() { return latestTree }, get dictionaries() { return dictionaries }, fetchCalls, confirmCalls, changeText, clickProvision, clickDisable, clickCleanup, setView, unmount, settle, pendingTimers, fireTimer }
 }
 
 function sameDeps(a, b) {
   return a !== undefined && b !== undefined && a.length === b.length && a.every((value, index) => Object.is(value, b[index]))
 }
 
-test('save runs one-click setup when enabled but unconfigured, and keeps normal saves local', async () => {
-  const page = await mountSettings(serverState())
-  await page.setEnabled(true)
-  await page.changeText('cfr-api-token', ['ui', 'token'].join('-'))
-  const calls = await page.clickSave()
-  assert.equal(calls.length, 1); assert.equal(calls[0].url, PROVISION_URL); assert.equal(calls[0].body.apiToken, 'ui-token'); assert.equal(calls[0].body.config.enabled, true)
-  const disabled = await mountSettings(serverState({ enabled: false, teamDomain: '', audience: '' }))
-  const disabledCalls = await disabled.clickSave()
-  assert.equal(disabledCalls.length, 1); assert.equal(disabledCalls[0].url, CONFIG_URL); assert.equal(disabledCalls[0].body.config.enabled, false)
+test('one-click setup is the only save and enable path: it posts the draft hostname, token and config', async () => {
+  const page = await mountSettings(serverState({ enabled: false, publicHostname: '' }))
+  const provision = () => findElement(page.tree, (node) => node.type === 'button' && node.props.children === 'provision')
+  assert.equal(provision().props.disabled, true)
+  assert.equal(provision().props['aria-describedby'], 'cfr-api-token-needed')
+  const neededHint = findElement(page.tree, (node) => node.props?.id === 'cfr-api-token-needed')
+  assert.ok(neededHint); assert.equal(neededHint.props.children, 'apiTokenNeeded')
+  await page.changeText('cfr-api-token', '   ')
+  assert.equal(provision().props.disabled, true)
+  await page.changeText('cfr-api-token', ' ui-token ')
+  assert.equal(provision().props.disabled, false)
+  assert.equal(findElement(page.tree, (node) => node.props?.id === 'cfr-api-token-needed'), undefined)
+  await page.changeText('cfr-public-hostname', 'dsh.example.com')
+  const posts = await page.clickProvision()
+  assert.equal(posts.length, 1); assert.equal(posts[0].url, PROVISION_URL); assert.equal(posts[0].body.apiToken, 'ui-token')
+  assert.deepEqual(posts[0].body.config, {
+    enabled: false,
+    publicHostname: 'dsh.example.com',
+    teamDomain: '',
+    audience: '',
+    allowedIdentities: [],
+    clockSkewSeconds: 30,
+  })
   const configured = await mountSettings(serverState({
     enabled: true,
-    teamDomain: 'https://team.cloudflareaccess.com',
-    audience: 'aud-1',
-  }))
-  const configuredCalls = await configured.clickSave()
-  assert.equal(configuredCalls.length, 1); assert.equal(configuredCalls[0].url, CONFIG_URL); assert.equal(configuredCalls[0].body.config.teamDomain, 'https://team.cloudflareaccess.com')
-})
-
-test('equivalent hostname spellings stay local; changed or invalid hostnames re-provision', async () => {
-  for (const equivalent of ['  https://DSH.Example.com/  ', 'DSH.EXAMPLE.COM', 'dsh.example.com']) {
-    const page = await mountSettings(serverState({
-      enabled: true,
-      teamDomain: 'https://team.cloudflareaccess.com',
-      audience: 'aud-1',
-    }))
-    await page.changeText('cfr-public-hostname', equivalent)
-    const calls = await page.clickSave()
-    assert.equal(calls.length, 1, equivalent); assert.equal(calls[0].url, CONFIG_URL, equivalent); assert.equal(calls[0].body.config.publicHostname, equivalent.trim(), equivalent)
-  }
-  const changed = await mountSettings(serverState({
-    enabled: true,
+    publicHostname: 'dsh.example.com',
     teamDomain: 'https://team.cloudflareaccess.com',
     audience: 'aud-1',
     apiTokenConfigured: true,
   }))
-  await changed.changeText('cfr-public-hostname', 'new.dsh.example.com')
-  const changedCalls = await changed.clickSave()
-  assert.equal(changedCalls[0].url, PROVISION_URL); assert.equal(changedCalls[0].body.config.publicHostname, 'new.dsh.example.com')
-  for (const invalid of ['https://dsh.example.com/foo', 'https://dsh.example.com:443', 'dsh.example.com.']) {
-    const page = await mountSettings(serverState({
-      enabled: true,
-      teamDomain: 'https://team.cloudflareaccess.com',
-      audience: 'aud-1',
-      hostTrusted: true,
-      apiTokenConfigured: true,
-    }))
-    await page.changeText('cfr-public-hostname', invalid)
-    const hint = findElement(page.tree, (node) => node.props?.id === 'cfr-hostname-hint')
-    assert.match(String(hint?.props.children), /hostAutoTrust/, invalid); assert.doesNotMatch(String(hint?.props.children), /hostTrusted/, invalid)
-    const calls = await page.clickSave()
-    assert.equal(calls[0].url, PROVISION_URL, invalid)
-  }
+  const configuredProvision = findElement(configured.tree, (node) => node.type === 'button' && node.props.children === 'provision')
+  assert.equal(configuredProvision.props.disabled, false)
+  assert.equal(findElement(configured.tree, (node) => node.props?.id === 'cfr-api-token-needed'), undefined)
 })
 
-test('save with an empty token stays local and reports that an API token is needed', async () => {
-  const page = await mountSettings(serverState())
-  await page.setEnabled(true)
-  const calls = await page.clickSave()
-  assert.equal(calls.length, 0)
-  const alert = findElement(page.tree, (node) => node.props?.role === 'alert')
-  assert.ok(alert); assert.equal(alert.props.children, 'apiTokenNeeded')
+test('the hostname hint follows the edited hostname: equivalent spellings stay trusted, changed or invalid ones fall back', async () => {
+  const page = await mountSettings(serverState({
+    enabled: true,
+    publicHostname: 'dsh.example.com',
+    teamDomain: 'https://team.cloudflareaccess.com',
+    audience: 'aud-1',
+    hostTrusted: true,
+  }))
+  const hintText = () => String(findElement(page.tree, (node) => node.props?.id === 'cfr-hostname-hint')?.props.children)
+  assert.match(hintText(), /publicHostnameHint/); assert.match(hintText(), /hostTrusted/)
+  for (const equivalent of ['  https://DSH.Example.com/  ', 'DSH.EXAMPLE.COM', 'dsh.example.com']) {
+    await page.changeText('cfr-public-hostname', equivalent)
+    assert.match(hintText(), /publicHostnameHint/, equivalent)
+    assert.match(hintText(), /hostTrusted/, equivalent)
+    assert.doesNotMatch(hintText(), /hostAutoTrust/, equivalent)
+  }
+  for (const other of ['new.dsh.example.com', 'https://dsh.example.com/foo', 'https://dsh.example.com:443', 'dsh.example.com.']) {
+    await page.changeText('cfr-public-hostname', other)
+    assert.match(hintText(), /hostAutoTrust/, other)
+    assert.doesNotMatch(hintText(), /hostTrusted/, other)
+  }
+  await page.changeText('cfr-public-hostname', '')
+  assert.equal(hintText(), 'publicHostnameHint')
 })
 
 test('clearing a stored tunnel token is disabled while enabled and available otherwise', async () => {
@@ -479,6 +344,105 @@ test('clearing a stored tunnel token is disabled while enabled and available oth
   await local.settle()
   const posts = local.fetchCalls.filter((call) => call.method === 'POST')
   assert.equal(posts.length, 1); assert.equal(posts[0].url, CONFIG_URL); assert.equal(posts[0].body.clearTunnelToken, true); assert.equal(posts[0].body.config.enabled, false)
+  assert.equal(posts[0].body.config.publicHostname, 'dsh.example.com')
+  assert.equal(Object.hasOwn(posts[0].body, 'apiToken'), false)
+  const probe = await mountSettings(serverState({ enabled: true, tokenSource: 'stored' }), { useDictionary: true, locale: 'zh' })
+  assert.match(probe.dictionaries.zh.clearTokenEnabled, /「停用」/)
+  assert.doesNotMatch(probe.dictionaries.zh.clearTokenEnabled, /「保存」|放弃修改|启用远程访问|取消勾选/)
+  assert.match(probe.dictionaries.en.clearTokenEnabled, /“Disable”/)
+  assert.doesNotMatch(probe.dictionaries.en.clearTokenEnabled, /Enable remote access|Discard|\bSave\b/)
+  assert.match(probe.dictionaries.zh.clearTokenDirty, /自动配置并启用/)
+  assert.doesNotMatch(probe.dictionaries.zh.clearTokenDirty, /「保存」|放弃/)
+  assert.match(probe.dictionaries.en.clearTokenDirty, /Configure and enable/)
+  assert.doesNotMatch(probe.dictionaries.en.clearTokenDirty, /Discard|\bSave\b/)
+})
+
+test('停用 posts the saved server snapshot with enabled:false and never the draft inputs', async () => {
+  const initial = serverState({
+    enabled: true,
+    publicHostname: 'dsh.example.com',
+    teamDomain: 'https://team.cloudflareaccess.com',
+    audience: 'aud-1',
+    apiTokenConfigured: true,
+  })
+  const after = serverState({ enabled: false, publicHostname: 'dsh.example.com', teamDomain: 'https://team.cloudflareaccess.com', audience: 'aud-1', apiTokenConfigured: true })
+  const page = await mountSettings(initial, { useDictionary: true, locale: 'zh', postResponse: async () => jsonResponse(after) })
+  await page.changeText('cfr-public-hostname', 'draft.example.com')
+  await page.changeText('cfr-api-token', ' draft-token ')
+  const disableButton = () => findElement(page.tree, (node) => node.type === 'button' && node.props.children === page.dictionaries.zh.disable)
+  assert.equal(disableButton().props.disabled, false)
+  const posts = await page.clickDisable()
+  assert.equal(page.confirmCalls.length, 0, 'disabling is a reversible pause and asks nothing')
+  assert.equal(posts.length, 1); assert.equal(posts[0].url, CONFIG_URL)
+  assert.deepEqual(posts[0].body, {
+    config: {
+      enabled: false,
+      publicHostname: 'dsh.example.com',
+      teamDomain: 'https://team.cloudflareaccess.com',
+      audience: 'aud-1',
+      allowedIdentities: [],
+      clockSkewSeconds: 30,
+    },
+  })
+  for (const absent of ['apiToken', 'clearTunnelToken', 'clearApiToken']) assert.equal(Object.hasOwn(posts[0].body, absent), false, absent)
+  assert.equal(noticeOf(page).props.children, page.dictionaries.zh.disabledDone)
+  assert.equal(noticeOf(page).props.role, 'status')
+  assert.equal(hostnameInput(page).props.value, 'dsh.example.com')
+  assert.equal(disableButton().props.disabled, true, 'already disabled after the write succeeded')
+  const idle = await mountSettings(serverState({ enabled: false, publicHostname: 'dsh.example.com' }), { useDictionary: true, locale: 'zh' })
+  assert.equal(findElement(idle.tree, (node) => node.type === 'button' && node.props.children === idle.dictionaries.zh.disable).props.disabled, true)
+  const idlePosts = await idle.clickDisable()
+  assert.equal(idlePosts.length, 0)
+  assert.equal(idle.confirmCalls.length, 0)
+})
+
+test('停用 failures reuse the shared error, partial-refresh and invalid-response handling', async () => {
+  const initial = serverState({ enabled: true, publicHostname: 'dsh.example.com', teamDomain: 'https://team.cloudflareaccess.com', audience: 'aud-1', apiTokenConfigured: true })
+  const serverError = await mountSettings(initial, { postResponse: async () => jsonResponse({ ok: false, error: '禁用失败' }, 500) })
+  await serverError.clickDisable()
+  assert.equal(noticeOf(serverError).props.children, '禁用失败'); assert.equal(noticeOf(serverError).props.role, 'alert')
+  const nonJson = await mountSettings(initial, { postResponse: async () => nonJsonResponse(502) })
+  await nonJson.clickDisable()
+  assert.equal(noticeOf(nonJson).props.children, 'saveFailed (HTTP 502)'); assert.equal(noticeOf(nonJson).props.role, 'alert')
+  const thrown = await mountSettings(initial, { postResponse: async () => { throw new Error('network down') } })
+  await thrown.clickDisable()
+  assert.equal(noticeOf(thrown).props.children, 'saveFailed: Error: network down'); assert.equal(noticeOf(thrown).props.role, 'alert')
+  const refreshed = serverState({ enabled: false, publicHostname: 'dsh.example.com', teamDomain: 'https://team.cloudflareaccess.com', audience: 'aud-1', apiTokenConfigured: true })
+  let getCount = 0
+  const partial = await mountSettings(initial, {
+    getResponse: () => ++getCount === 1 ? jsonResponse(initial) : jsonResponse(refreshed),
+    postResponse: async () => jsonResponse({ ok: false, code: 'state-read-failed', error: 'partial disable failed', partial: true, partialDetails: ['state: down'] }, 500),
+  })
+  await partial.changeText('cfr-api-token', 'kept-token')
+  await partial.clickDisable()
+  assert.equal(noticeOf(partial).props.children, 'partial disable failed state: down'); assert.equal(noticeOf(partial).props.role, 'alert')
+  assert.equal(tokenInput(partial).props.value, 'kept-token')
+  assert.equal(partial.fetchCalls.filter((call) => call.method === 'GET' && call.url === CONFIG_URL).length, 2)
+  assert.equal(hostnameInput(partial).props.value, 'dsh.example.com')
+})
+
+test('read-only pages disable the bottom actions and keep the local-origin hint', async () => {
+  const page = await mountSettings(serverState({
+    enabled: true,
+    publicHostname: 'dsh.example.com',
+    apiTokenConfigured: true,
+    tokenSource: 'stored',
+    canSave: false,
+  }), { useDictionary: true, locale: 'zh', postResponse: async () => jsonResponse(serverState({ enabled: false })) })
+  const zh = page.dictionaries.zh
+  for (const label of [zh.provision, zh.disable, zh.cleanup, zh.clearToken, zh.clearApiToken]) {
+    const button = findElement(page.tree, (node) => node.type === 'button' && node.props.children === label)
+    assert.ok(button, label)
+    assert.equal(button.props.disabled, true, label)
+  }
+  const readOnlyNotice = findElement(page.tree, (node) => node.props?.className === 'cfr-readonly')
+  assert.ok(readOnlyNotice)
+  assert.match(readOnlyNotice.props.children.join(''), /只读/)
+  const posts = await page.clickDisable()
+  assert.equal(posts.length, 0)
+  const cleanupPosts = await page.clickCleanup()
+  assert.equal(cleanupPosts.length, 0)
+  assert.equal(page.confirmCalls.length, 0)
 })
 
 test('a partial auto-provision state-read failure shows server text, refreshes, and keeps the token input', async () => {
@@ -522,7 +486,7 @@ test('non-JSON config load and provision failures use fixed error prefixes', asy
   assert.equal(findElement(provision.tree, (node) => node.props?.role === 'alert').props.children, 'provisionFailed: HTTP 502')
 })
 
-test('destructive cleanup is only offered for the clean saved target; edits clear it and paste token keeps it', async () => {
+test('停用并清理 always deletes the saved hostname resources with the pasted token, even with unsaved hostname edits', async () => {
   const initial = serverState({
     enabled: true,
     publicHostname: 'https://DSH.Example.com/',
@@ -539,54 +503,44 @@ test('destructive cleanup is only offered for the clean saved target; edits clea
       return jsonResponse({ ...cleaned, cleanup: { cloudResourcesDeleted: true, errors: [] } })
     },
   })
-  const box = deleteCheckbox(page)
-  assert.equal(box.props.disabled, false)
-  await page.toggleDeleteCloudflare(true)
-  assert.equal(deleteCheckbox(page).props.checked, true)
-  await page.setEnabled(false)
-  assert.equal(deleteCheckbox(page).props.checked, false); assert.equal(deleteCheckbox(page).props.disabled, true)
-  const dirtyHint = findElement(page.tree, (node) => node.props?.id === 'cfr-delete-cloudflare-dirty')
-  assert.ok(dirtyHint)
-  await page.toggleDeleteCloudflare(true)
-  assert.equal(deleteCheckbox(page).props.checked, false)
-  await page.setEnabled(true)
-  assert.equal(deleteCheckbox(page).props.disabled, false); assert.equal(deleteCheckbox(page).props.checked, false)
-  await page.toggleDeleteCloudflare(true)
-  await page.changeText('cfr-public-hostname', 'other.dsh.example.com')
-  assert.equal(deleteCheckbox(page).props.checked, false); assert.equal(deleteCheckbox(page).props.disabled, true)
-  await page.changeText('cfr-public-hostname', 'https://DSH.Example.com/')
-  assert.equal(deleteCheckbox(page).props.disabled, false); assert.equal(deleteCheckbox(page).props.checked, false)
-  await page.toggleDeleteCloudflare(true)
+  const cleanupButton = () => findElement(page.tree, (node) => node.type === 'button' && node.props.children === page.dictionaries.zh.cleanup)
+  assert.equal(cleanupButton().props.disabled, false)
+  assert.equal(findElement(page.tree, (node) => node.props?.id === 'cfr-cleanup-hostname-hint'), undefined)
+  await page.changeText('cfr-public-hostname', 'unsaved.example.com')
   await page.changeText('cfr-api-token', ' new-token ')
-  assert.equal(deleteCheckbox(page).props.disabled, false); assert.equal(deleteCheckbox(page).props.checked, true)
+  assert.equal(cleanupButton().props.disabled, false)
   const posts = await page.clickCleanup()
-  assert.equal(page.confirmCalls.length, 1); assert.ok(page.confirmCalls[0].includes('dsh.example.com')); assert.equal(page.confirmCalls[0].includes('https://'), false)
+  assert.equal(page.confirmCalls.length, 1)
+  assert.equal(page.confirmCalls[0], page.dictionaries.zh.cleanupDeleteConfirm.replace('{hostname}', 'dsh.example.com'))
+  assert.ok(page.confirmCalls[0].includes('dsh.example.com')); assert.equal(page.confirmCalls[0].includes('unsaved.example.com'), false); assert.equal(page.confirmCalls[0].includes('https://'), false)
   const cleanupCalls = posts.filter((call) => call.url === CLEANUP_URL)
-  assert.equal(cleanupCalls.length, 1); assert.equal(cleanupCalls[0].body.deleteCloudflareResources, true); assert.equal(cleanupCalls[0].body.hostname, 'dsh.example.com'); assert.equal(cleanupCalls[0].body.apiToken, 'new-token')
-  assert.equal(tokenInput(page).props.value, ''); assert.equal(deleteCheckbox(page).props.checked, false); assert.equal(noticeOf(page).props.children, page.dictionaries.zh.cleanupDeleted)
-  for (const bad of ['', 'bad host', 'https://dsh.example.com/path']) {
-    const invalid = await mountSettings(serverState({ enabled: false, publicHostname: bad }))
-    assert.equal(deleteCheckbox(invalid).props.disabled, true, bad)
-    await invalid.toggleDeleteCloudflare(true)
-    assert.equal(deleteCheckbox(invalid).props.checked, false, bad)
-  }
+  assert.equal(cleanupCalls.length, 1)
+  assert.deepEqual(cleanupCalls[0].body, { deleteCloudflareResources: true, hostname: 'dsh.example.com', apiToken: 'new-token' })
+  assert.equal(tokenInput(page).props.value, '')
+  assert.equal(noticeOf(page).props.children, page.dictionaries.zh.cleanupDeleted)
+  assert.equal(findElement(page.tree, (node) => node.props?.id === 'cfr-delete-cloudflare'), undefined)
 })
 
-test('local non-destructive cleanup runs on a dirty form and never carries deletion fields', async () => {
-  const initial = serverState({
-    enabled: true,
-    teamDomain: 'https://team.cloudflareaccess.com',
-    audience: 'aud-1',
-    apiTokenConfigured: true,
-  })
-  const after = serverState({ enabled: false })
-  const page = await mountSettings(initial, { useDictionary: true, locale: 'zh', postResponse: async () => jsonResponse(after), })
-  await page.changeText('cfr-public-hostname', 'unsaved.example.com')
-  assert.equal(deleteCheckbox(page).props.disabled, true)
-  const posts = await page.clickCleanup()
-  const cleanupCalls = posts.filter((call) => call.url === CLEANUP_URL)
-  assert.equal(cleanupCalls.length, 1); assert.equal(cleanupCalls[0].body.deleteCloudflareResources, false); assert.equal(Object.hasOwn(cleanupCalls[0].body, 'hostname'), false); assert.equal(Object.hasOwn(cleanupCalls[0].body, 'apiToken'), false)
-  assert.equal(page.confirmCalls.length, 1); assert.equal(page.confirmCalls[0], page.dictionaries.zh.cleanupConfirm); assert.equal(page.confirmCalls[0].includes('unsaved.example.com'), false)
+test('停用并清理 is disabled with an explanatory hint for an empty or invalid saved hostname, and clicking neither confirms nor posts', async () => {
+  for (const bad of ['', 'bad host', 'https://dsh.example.com/path', 'localhost']) {
+    const page = await mountSettings(serverState({ enabled: true, publicHostname: bad, apiTokenConfigured: true }), {
+      useDictionary: true,
+      locale: 'zh',
+      postResponse: async () => jsonResponse(serverState({ enabled: false, publicHostname: 'x.example.com' })),
+    })
+    const cleanupButton = findElement(page.tree, (node) => node.type === 'button' && node.props.children === page.dictionaries.zh.cleanup)
+    assert.ok(cleanupButton, bad)
+    assert.equal(cleanupButton.props.disabled, true, bad)
+    assert.equal(cleanupButton.props['aria-describedby'], 'cfr-cleanup-hostname-hint', bad)
+    const hint = findElement(page.tree, (node) => node.props?.id === 'cfr-cleanup-hostname-hint')
+    assert.ok(hint, bad); assert.equal(hint.props.children, page.dictionaries.zh.cleanupNeedsHostname, bad)
+    assert.match(page.dictionaries.zh.cleanupNeedsHostname, /「停用」/)
+    assert.match(page.dictionaries.en.cleanupNeedsHostname, /“Disable”/)
+    const posts = await page.clickCleanup()
+    assert.equal(posts.length, 0, bad)
+    assert.equal(page.confirmCalls.length, 0, bad)
+    assert.equal(noticeOf(page), undefined, bad)
+  }
 })
 
 test('partial destructive cleanup notice explains the stored API Token is kept for retry', async () => {
@@ -600,7 +554,6 @@ test('partial destructive cleanup notice explains the stored API Token is kept f
       return jsonResponse({ ...cleaned, cleanup: { cloudResourcesDeleted: false, errors: ['DNS 删除失败'] } })
     },
   })
-  await page.toggleDeleteCloudflare(true)
   await page.clickCleanup()
   const notice = noticeOf(page)
   assert.equal(notice.props.children, `${page.dictionaries.zh.cleanupPartialDelete} DNS 删除失败`)
@@ -610,10 +563,9 @@ test('partial destructive cleanup notice explains the stored API Token is kept f
   assert.match(page.dictionaries.en.cleanupPartialDelete, /Tunnel Token is cleared/)
   assert.match(page.dictionaries.en.cleanupPartialDelete, /stored Cloudflare API Token is kept by the server for retry/)
   assert.match(page.dictionaries.en.cleanupPartialDelete, /stays in the input/)
-  assert.equal(deleteCheckbox(page).props.checked, true)
 })
 
-test('destructive cleanup is re-validated before confirm after a partial provision refresh', async () => {
+test('停用并清理 is re-validated against the refreshed server state after a partial provision refresh', async () => {
   const initial = serverState({ enabled: false, publicHostname: 'dsh.example.com', teamDomain: 'https://team.cloudflareaccess.com', audience: 'aud-1', apiTokenConfigured: true })
   const brokenTarget = serverState({ enabled: false, publicHostname: '', apiTokenConfigured: true })
   let getCount = 0
@@ -621,21 +573,22 @@ test('destructive cleanup is re-validated before confirm after a partial provisi
     getResponse: () => jsonResponse(++getCount === 1 ? initial : brokenTarget),
     postResponse: async (url) => {
       if (url === PROVISION_URL) return jsonResponse({ ok: false, error: 'partial boom', partial: true, partialDetails: ['detail'] }, 500)
-      if (url === CLEANUP_URL) return jsonResponse({ ...brokenTarget, cleanup: { cloudResourcesDeleted: false, errors: [] } })
+      if (url === CLEANUP_URL) return jsonResponse({ ...brokenTarget, cleanup: { cloudResourcesDeleted: true, errors: [] } })
       return jsonResponse({ ok: false, error: 'stop' }, 400)
     },
   })
+  const cleanupButton = () => findElement(page.tree, (node) => node.type === 'button' && node.props.children === 'cleanup')
+  assert.equal(cleanupButton().props.disabled, false)
   await page.changeText('cfr-api-token', 'tok')
-  await page.toggleDeleteCloudflare(true)
-  assert.equal(deleteCheckbox(page).props.checked, true)
   await page.clickProvision()
-  const box = deleteCheckbox(page)
-  assert.equal(box.props.checked, false); assert.equal(box.props.disabled, true)
+  assert.equal(cleanupButton().props.disabled, true)
+  assert.equal(findElement(page.tree, (node) => node.props?.id === 'cfr-cleanup-hostname-hint').props.children, 'cleanupNeedsHostname')
   const beforeConfirm = page.confirmCalls.length
   const posts = await page.clickCleanup()
-  const cleanupCalls = posts.filter((call) => call.url === CLEANUP_URL)
-  assert.deepEqual(cleanupCalls[0].body, { deleteCloudflareResources: false }); assert.equal(page.confirmCalls.length, beforeConfirm + 1); assert.equal(page.confirmCalls.at(-1), 'cleanupConfirm'); assert.equal(tokenInput(page).props.value, '')
-  assert.equal(deleteCheckbox(page).props.checked, false); assert.equal(noticeOf(page).props.children, 'cleanupDone')
+  assert.equal(page.confirmCalls.length, beforeConfirm)
+  assert.equal(posts.filter((call) => call.url === CLEANUP_URL).length, 0)
+  assert.equal(tokenInput(page).props.value, 'tok')
+  assert.equal(noticeOf(page).props.children, 'partial boom detail')
 })
 
 test('overlapping config loads only apply the latest ticket and late old success or failure is ignored', async () => {
@@ -662,10 +615,9 @@ test('overlapping config loads only apply the latest ticket and late old success
   await page.settle()
   assert.equal(hostnameInput(page).props.value, 'b.example.com')
   await page.changeText('cfr-api-token', 'keep-token')
-  await page.toggleDeleteCloudflare(true)
   first.resolve(jsonResponse({ ...serverA, config: { ...serverA.config, publicHostname: 'stale.example.com' } }))
   await page.settle()
-  assert.equal(hostnameInput(page).props.value, 'b.example.com'); assert.equal(tokenInput(page).props.value, 'keep-token'); assert.equal(deleteCheckbox(page).props.checked, true); assert.equal(noticeOf(page), undefined)
+  assert.equal(hostnameInput(page).props.value, 'b.example.com'); assert.equal(tokenInput(page).props.value, 'keep-token'); assert.equal(noticeOf(page), undefined)
   const failFirst = deferred()
   const failSecond = deferred()
   let failGets = 0
@@ -682,10 +634,9 @@ test('overlapping config loads only apply the latest ticket and late old success
   failSecond.resolve(jsonResponse(serverB))
   await failing.settle()
   await failing.changeText('cfr-api-token', 'keep-token')
-  await failing.toggleDeleteCloudflare(true)
   failFirst.resolve(jsonResponse({ ok: false, error: 'old failure' }, 500))
   await failing.settle()
-  assert.equal(hostnameInput(failing).props.value, 'b.example.com'); assert.equal(tokenInput(failing).props.value, 'keep-token'); assert.equal(deleteCheckbox(failing).props.checked, true); assert.equal(findElement(failing.tree, (node) => node.props?.role === 'alert'), undefined)
+  assert.equal(hostnameInput(failing).props.value, 'b.example.com'); assert.equal(tokenInput(failing).props.value, 'keep-token'); assert.equal(findElement(failing.tree, (node) => node.props?.role === 'alert'), undefined)
 })
 
 test('retry after a failed load only allows the newest attempt to succeed', async () => {
@@ -720,7 +671,7 @@ test('retry after a failed load only allows the newest attempt to succeed', asyn
   assert.equal(hostnameInput(page).props.value, 'c.example.com'); assert.equal(tokenInput(page).props.value, 'keep-token')
 })
 
-test('partial provision refresh aborts the older GET, applies server state, and keeps token and delete selection', async () => {
+test('partial provision refresh aborts the older GET, applies server state, and keeps the typed token', async () => {
   const initial = serverState({ enabled: false, publicHostname: 'dsh.example.com', teamDomain: 'https://team.cloudflareaccess.com', audience: 'aud-1', apiTokenConfigured: true })
   const refreshed = serverState({ enabled: true, publicHostname: 'dsh.example.com', teamDomain: 'https://team.cloudflareaccess.com', audience: 'aud-1', apiTokenConfigured: true })
   const stale = serverState({ enabled: false, publicHostname: 'stale.example.com' })
@@ -744,7 +695,6 @@ test('partial provision refresh aborts the older GET, applies server state, and 
     }, 500),
   })
   await page.changeText('cfr-api-token', 'kept-token')
-  await page.toggleDeleteCloudflare(true)
   const provisionButton = findElement(page.tree, (node) => node.type === 'button' && node.props.children === 'provision')
   await page.setView('summary')
   await page.setView('page')
@@ -758,7 +708,7 @@ test('partial provision refresh aborts the older GET, applies server state, and 
   await page.settle()
   refresh.resolve(jsonResponse(refreshed))
   await page.settle()
-  assert.equal(hostnameInput(page).props.value, 'dsh.example.com'); assert.equal(tokenInput(page).props.value, 'kept-token'); assert.equal(deleteCheckbox(page).props.checked, true); assert.equal(noticeOf(page).props.children, 'partial save failed state: failed')
+  assert.equal(hostnameInput(page).props.value, 'dsh.example.com'); assert.equal(tokenInput(page).props.value, 'kept-token'); assert.equal(noticeOf(page).props.children, 'partial save failed state: failed')
   assert.equal(noticeOf(page).props.role, 'alert')
   assert.equal(page.pendingTimers().length, 0)
 })
@@ -776,23 +726,21 @@ test('partial refresh failure or non-JSON keeps the partial error notice, inputs
       postResponse: async () => jsonResponse({ ok: false, code: 'state-read-failed', error: 'partial save failed', partial: true, partialDetails: ['state: down'] }, 500),
     })
     await page.changeText('cfr-api-token', 'kept-token')
-    await page.toggleDeleteCloudflare(true)
     await page.clickProvision()
-    assert.equal(noticeOf(page).props.children, 'partial save failed state: down'); assert.equal(hostnameInput(page).props.value, 'dsh.example.com'); assert.equal(tokenInput(page).props.value, 'kept-token'); assert.equal(deleteCheckbox(page).props.checked, true)
+    assert.equal(noticeOf(page).props.children, 'partial save failed state: down'); assert.equal(hostnameInput(page).props.value, 'dsh.example.com'); assert.equal(tokenInput(page).props.value, 'kept-token')
     assert.equal(findElement(page.tree, (node) => node.props?.className === 'cfr-loading'), undefined)
   }
 })
 
 for (const scenario of [
   {
-    name: 'save',
-    button: 'save',
-    initial: serverState({ enabled: false, publicHostname: 'a.example.com', apiTokenConfigured: true }),
-    response: serverState({ enabled: false, publicHostname: 'b.example.com', apiTokenConfigured: true }),
+    name: 'disable',
+    button: 'disable',
+    initial: serverState({ enabled: true, publicHostname: 'a.example.com', apiTokenConfigured: true }),
+    response: serverState({ enabled: false, publicHostname: 'a.example.com', apiTokenConfigured: true }),
     url: CONFIG_URL,
-    notice: 'saved',
-    host: 'b.example.com',
-    checked: true,
+    notice: 'disabledDone',
+    host: 'a.example.com',
   },
   {
     name: 'provision',
@@ -802,7 +750,6 @@ for (const scenario of [
     url: PROVISION_URL,
     notice: 'provisioned',
     host: 'new.example.com',
-    checked: true,
   },
   {
     name: 'cleanup',
@@ -812,7 +759,6 @@ for (const scenario of [
     url: CLEANUP_URL,
     notice: 'cleanupDeleted',
     host: 'a.example.com',
-    checked: false,
   },
 ]) {
   test(`a successful ${scenario.name} aborts an older GET and its late response cannot roll back state`, async () => {
@@ -828,8 +774,7 @@ for (const scenario of [
       },
       postResponse: async (url) => { assert.equal(url, scenario.url) ; return jsonResponse(scenario.response) },
     })
-    await page.changeText('cfr-api-token', 'save-token')
-    await page.toggleDeleteCloudflare(true)
+    await page.changeText('cfr-api-token', 'posted-token')
     const button = findElement(page.tree, (node) => node.type === 'button' && node.props.children === scenario.button)
     await page.setView('summary')
     await page.setView('page')
@@ -837,11 +782,11 @@ for (const scenario of [
     assert.equal(oldSignal.aborted, false)
     await button.props.onClick()
     await page.settle()
-    assert.equal(oldSignal.aborted, true); assert.equal(hostnameInput(page).props.value, scenario.host); assert.equal(tokenInput(page).props.value, ''); assert.equal(deleteCheckbox(page).props.checked, scenario.checked)
+    assert.equal(oldSignal.aborted, true); assert.equal(hostnameInput(page).props.value, scenario.host); assert.equal(tokenInput(page).props.value, '')
     assert.ok(String(noticeOf(page).props.children).startsWith(scenario.notice))
     oldLoad.resolve(jsonResponse(stale))
     await page.settle()
-    assert.equal(hostnameInput(page).props.value, scenario.host); assert.equal(deleteCheckbox(page).props.checked, scenario.checked); assert.ok(String(noticeOf(page).props.children).startsWith(scenario.notice))
+    assert.equal(hostnameInput(page).props.value, scenario.host); assert.ok(String(noticeOf(page).props.children).startsWith(scenario.notice))
   })
 }
 
@@ -871,18 +816,6 @@ test('leaving the page and unmounting abort in-flight loads; late responses are 
   assert.equal(page.tree, 'summary')
   await page.setView('page')
   assert.equal(hostnameInput(page).props.value, 'c.example.com')
-  const resetLoad = deferred(); let resetGets = 0
-  const resetPage = await mountSettings(serverA, { getResponse: () => (++resetGets === 1 ? jsonResponse(serverA) : resetLoad.promise) })
-  await resetPage.changeText('cfr-public-hostname', 'edited.example.com')
-  await resetPage.changeText('cfr-api-token', 'typed-token')
-  const resetButton = findElement(resetPage.tree, (node) => node.type === 'button' && node.props.children === 'resetForm')
-  await resetPage.setView('summary'); await resetPage.setView('page')
-  const resetSignal = resetPage.fetchCalls.filter((call) => call.method === 'GET' && call.url === CONFIG_URL)[1].signal
-  resetButton.props.onClick(); await resetPage.settle()
-  assert.equal(resetSignal.aborted, true); assert.equal(hostnameInput(resetPage).props.value, 'a.example.com'); assert.equal(tokenInput(resetPage).props.value, ''); assert.equal(noticeOf(resetPage), undefined)
-  resetLoad.resolve(jsonResponse(serverState({ enabled: false, publicHostname: 'stale.example.com' })))
-  await resetPage.settle()
-  assert.equal(hostnameInput(resetPage).props.value, 'a.example.com'); assert.equal(tokenInput(resetPage).props.value, '')
   let abortSeen = 0
   const mounted = await mountSettings(serverA, {
     getResponse: (url, init) => {
@@ -915,27 +848,24 @@ test('ok:true responses without a plain-object config are protocol errors and ne
     const page = await mountSettings(serverState(), { getResponse: async () => jsonResponse(payload) })
     assert.equal(noticeOf(page).props.children, 'loadFailed: invalidResponse', String(badConfig)); assert.ok(findElement(page.tree, (node) => node.type === 'button' && node.props.children === 'retry')); assert.equal(hostnameInput(page), undefined)
   }
-  const initial = serverState({ enabled: false, publicHostname: 'a.example.com', apiTokenConfigured: true })
+  const initial = serverState({ enabled: true, publicHostname: 'a.example.com', apiTokenConfigured: true })
   const page = await mountSettings(initial, { postResponse: async () => jsonResponse({ ok: true, config: null }) })
   await page.changeText('cfr-api-token', 'keep-token')
-  await page.toggleDeleteCloudflare(true)
-  const posts = await page.clickSave()
+  const posts = await page.clickDisable()
   assert.equal(posts.filter((call) => call.url === CONFIG_URL).length, 1); assert.equal(noticeOf(page).props.children, 'invalidResponse'); assert.equal(noticeOf(page).props.role, 'alert'); assert.equal(tokenInput(page).props.value, 'keep-token')
-  assert.equal(deleteCheckbox(page).props.checked, true); assert.equal(hostnameInput(page).props.value, 'a.example.com')
+  assert.equal(hostnameInput(page).props.value, 'a.example.com')
   const provision = await mountSettings(serverState({ enabled: false, publicHostname: 'a.example.com' }), {
     postResponse: async () => jsonResponse({ ok: true, config: 'nope', provision: { accessAppReused: false, apiTokenSaved: true } }),
   })
   await provision.changeText('cfr-api-token', 'keep-token')
-  await provision.toggleDeleteCloudflare(true)
   await provision.clickProvision()
-  assert.equal(noticeOf(provision).props.children, 'invalidResponse'); assert.equal(tokenInput(provision).props.value, 'keep-token'); assert.equal(deleteCheckbox(provision).props.checked, true)
+  assert.equal(noticeOf(provision).props.children, 'invalidResponse'); assert.equal(tokenInput(provision).props.value, 'keep-token')
   const cleanup = await mountSettings(initial, {
     postResponse: async () => jsonResponse({ ok: true, cleanup: { cloudResourcesDeleted: true, errors: [] } }),
   })
   await cleanup.changeText('cfr-api-token', 'keep-token')
-  await cleanup.toggleDeleteCloudflare(true)
   await cleanup.clickCleanup()
-  assert.equal(noticeOf(cleanup).props.children, 'invalidResponse'); assert.equal(tokenInput(cleanup).props.value, 'keep-token'); assert.equal(deleteCheckbox(cleanup).props.checked, true)
+  assert.equal(noticeOf(cleanup).props.children, 'invalidResponse'); assert.equal(tokenInput(cleanup).props.value, 'keep-token')
   const partialInitial = serverState({ enabled: false, publicHostname: 'dsh.example.com', teamDomain: 'https://team.cloudflareaccess.com', audience: 'aud-1', apiTokenConfigured: true })
   let getCount = 0
   const partial = await mountSettings(partialInitial, {
@@ -945,9 +875,8 @@ test('ok:true responses without a plain-object config are protocol errors and ne
     postResponse: async () => jsonResponse({ ok: false, error: 'partial save failed', partial: true, partialDetails: ['state: failed'] }, 500),
   })
   await partial.changeText('cfr-api-token', 'kept-token')
-  await partial.toggleDeleteCloudflare(true)
   await partial.clickProvision()
-  assert.equal(noticeOf(partial).props.children, 'partial save failed state: failed'); assert.equal(tokenInput(partial).props.value, 'kept-token'); assert.equal(deleteCheckbox(partial).props.checked, true); assert.equal(hostnameInput(partial).props.value, 'dsh.example.com')
+  assert.equal(noticeOf(partial).props.children, 'partial save failed state: failed'); assert.equal(tokenInput(partial).props.value, 'kept-token'); assert.equal(hostnameInput(partial).props.value, 'dsh.example.com')
 })
 
 test('reused Access application notices follow policy facts and never claim policies were kept when updated or unknown', async () => {
@@ -1009,11 +938,9 @@ test('partial destructive cleanup without a stored token keeps the pasted token 
     },
   })
   await page.changeText('cfr-api-token', 'pasted-unsaved-token')
-  await page.toggleDeleteCloudflare(true)
   const firstPosts = await page.clickCleanup()
   assert.equal(firstPosts[0].body.apiToken, 'pasted-unsaved-token', 'first cleanup carries the pasted token')
   assert.equal(tokenInput(page).props.value, 'pasted-unsaved-token')
-  assert.equal(deleteCheckbox(page).props.checked, true)
   const notice = noticeOf(page)
   assert.equal(notice.props.role, 'alert')
   assert.equal(notice.props.children, `${page.dictionaries.zh.cleanupPartialDelete} DNS 删除失败; ingress 删除失败`)
@@ -1026,7 +953,6 @@ test('partial destructive cleanup without a stored token keeps the pasted token 
   assert.equal(retryPosts[1].body.apiToken, 'pasted-unsaved-token', 'retry carries the retained input token')
   assert.equal(retryPosts[1].body.deleteCloudflareResources, true)
   assert.equal(tokenInput(page).props.value, '')
-  assert.equal(deleteCheckbox(page).props.checked, false)
   assert.equal(noticeOf(page).props.children, page.dictionaries.zh.cleanupDeleted)
 })
 
@@ -1039,7 +965,6 @@ test('cleanup with only an Access application skipped clears inputs and warns wi
     postResponse: async () => jsonResponse({ ...cleaned, cleanup: { cloudResourcesDeleted: false, errors: [], accessAppSkipped: 'multi-destination' } }),
   })
   await page.changeText('cfr-api-token', 'new-token')
-  await page.toggleDeleteCloudflare(true)
   await page.clickCleanup()
   const notice = noticeOf(page)
   assert.equal(notice.props.role, 'alert')
@@ -1056,29 +981,45 @@ test('cleanup with only an Access application skipped clears inputs and warns wi
   assert.doesNotMatch(page.dictionaries.en.cleanupAccessSkipped, /cloud resources were deleted/)
   assert.equal(notice.props.children.includes(page.dictionaries.zh.cleanupDeleted), false)
   assert.equal(tokenInput(page).props.value, '')
-  assert.equal(deleteCheckbox(page).props.checked, false)
   for (const nonSkip of [42, null, '', ['multi-destination']]) {
     const other = await mountSettings(initial, {
       useDictionary: true,
       locale: 'zh',
       postResponse: async () => jsonResponse({ ...cleaned, cleanup: { cloudResourcesDeleted: true, errors: [], accessAppSkipped: nonSkip } }),
     })
-    await other.toggleDeleteCloudflare(true)
     await other.clickCleanup()
     assert.equal(noticeOf(other).props.children, other.dictionaries.zh.cleanupDeleted, String(nonSkip))
-    assert.equal(deleteCheckbox(other).props.checked, false)
+  }
+})
+
+test('cleanup never claims success when the server did not confirm the deletion', async () => {
+  const initial = serverState({ enabled: true, publicHostname: 'dsh.example.com', teamDomain: 'https://team.cloudflareaccess.com', audience: 'aud-1', apiTokenConfigured: true })
+  const cleaned = serverState({ enabled: false, publicHostname: 'dsh.example.com', apiTokenConfigured: false })
+  for (const cleanup of [undefined, {}, { cloudResourcesDeleted: false, errors: [] }, { cloudResourcesDeleted: 'true', errors: [] }]) {
+    const page = await mountSettings(initial, {
+      useDictionary: true,
+      locale: 'zh',
+      postResponse: async () => jsonResponse(cleanup === undefined ? cleaned : { ...cleaned, cleanup }),
+    })
+    await page.changeText('cfr-api-token', 'pasted-token')
+    await page.clickCleanup()
+    const notice = noticeOf(page)
+    assert.equal(notice.props.role, 'alert', JSON.stringify(cleanup))
+    assert.equal(notice.props.children, page.dictionaries.zh.cleanupFailed, JSON.stringify(cleanup))
+    assert.equal(notice.props.children.includes(page.dictionaries.zh.cleanupDeleted), false, JSON.stringify(cleanup))
+    assert.equal(tokenInput(page).props.value, 'pasted-token', JSON.stringify(cleanup))
   }
 })
 
 for (const scenario of [
   {
-    name: 'save',
-    initial: serverState({ enabled: false, publicHostname: 'a.example.com', apiTokenConfigured: true }),
-    button: 'save',
+    name: 'disable',
+    initial: serverState({ enabled: true, publicHostname: 'a.example.com', apiTokenConfigured: true }),
+    button: 'disable',
     timeoutMs: 30000,
-    busyLabel: 'saving',
-    success: serverState({ enabled: false, publicHostname: 'b.example.com', apiTokenConfigured: true }),
-    expected: 'saved',
+    busyLabel: 'disabling',
+    success: serverState({ enabled: false, publicHostname: 'a.example.com', apiTokenConfigured: true }),
+    expected: 'disabledDone',
   },
   {
     name: 'provision',
@@ -1095,7 +1036,6 @@ for (const scenario of [
     button: 'cleanup',
     timeoutMs: 190000,
     busyLabel: 'cleaning',
-    before: (page) => page.toggleDeleteCloudflare(true),
     success: { ...serverState({ enabled: false, publicHostname: 'dsh.example.com', apiTokenConfigured: false }), cleanup: { cloudResourcesDeleted: true, errors: [] } },
     expected: 'cleanupDeleted',
   },
@@ -1111,7 +1051,7 @@ for (const scenario of [
       },
     })
     if (scenario.before !== undefined) await scenario.before(page)
-    const click = () => scenario.button === 'save' ? page.clickSave() : scenario.button === 'provision' ? page.clickProvision() : page.clickCleanup()
+    const click = () => scenario.button === 'disable' ? page.clickDisable() : scenario.button === 'provision' ? page.clickProvision() : page.clickCleanup()
     await click()
     assert.equal(postCount, 1)
     const firstSignal = page.fetchCalls.filter((call) => call.method === 'POST')[0].signal
@@ -1148,13 +1088,12 @@ test('a late timed-out provision response cannot touch the UI and its finally ca
     },
   })
   await page.changeText('cfr-api-token', 'pasted-token')
-  await page.toggleDeleteCloudflare(true)
   await page.clickProvision()
   const firstTimer = page.pendingTimers()[0]
   assert.equal(firstTimer.ms, 310000)
   await page.fireTimer(firstTimer.id)
   assert.equal(noticeOf(page).props.children, 'requestTimeout')
-  assert.equal(tokenInput(page).props.value, 'pasted-token'); assert.equal(deleteCheckbox(page).props.checked, true)
+  assert.equal(tokenInput(page).props.value, 'pasted-token')
   await page.clickProvision()
   assert.equal(postCount, 2)
   assert.equal(page.pendingTimers().length, 1); assert.equal(page.pendingTimers()[0].ms, 310000)
@@ -1162,7 +1101,6 @@ test('a late timed-out provision response cannot touch the UI and its finally ca
   await page.settle()
   assert.equal(hostnameInput(page).props.value, 'a.example.com')
   assert.equal(tokenInput(page).props.value, 'pasted-token')
-  assert.equal(deleteCheckbox(page).props.checked, true)
   assert.equal(noticeOf(page), undefined)
   assert.equal(page.fetchCalls.filter((call) => call.method === 'GET' && call.url === CONFIG_URL).length, 1)
   const busy = findElement(page.tree, (node) => node.type === 'button' && node.props.children === 'provisioning')
@@ -1179,7 +1117,7 @@ test('a late timed-out provision response cannot touch the UI and its finally ca
   assert.ok(idle); assert.equal(idle.props.disabled, false)
 })
 
-test('a late timed-out cleanup response cannot clear new input or selection and its finally cannot release the newer write lock', async () => {
+test('a late timed-out cleanup response cannot clear new input and its finally cannot release the newer write lock', async () => {
   const initial = serverState({ enabled: true, publicHostname: 'dsh.example.com', teamDomain: 'https://team.cloudflareaccess.com', audience: 'aud-1', apiTokenConfigured: true })
   const stale = { ...serverState({ enabled: false, publicHostname: 'stale.example.com', apiTokenConfigured: false }), cleanup: { cloudResourcesDeleted: true, errors: [] } }
   const fresh = { ...serverState({ enabled: false, publicHostname: 'dsh.example.com', apiTokenConfigured: false }), cleanup: { cloudResourcesDeleted: true, errors: [] } }
@@ -1192,14 +1130,13 @@ test('a late timed-out cleanup response cannot clear new input or selection and 
       return postCount === 1 ? first.promise : second.promise
     },
   })
-  await page.toggleDeleteCloudflare(true)
   await page.changeText('cfr-api-token', 'pasted-token')
   await page.clickCleanup()
   const firstTimer = page.pendingTimers()[0]
   assert.equal(firstTimer.ms, 190000)
   await page.fireTimer(firstTimer.id)
   assert.equal(noticeOf(page).props.children, 'requestTimeout')
-  assert.equal(tokenInput(page).props.value, 'pasted-token'); assert.equal(deleteCheckbox(page).props.checked, true)
+  assert.equal(tokenInput(page).props.value, 'pasted-token')
   await page.clickCleanup()
   assert.equal(postCount, 2)
   assert.equal(page.pendingTimers().length, 1); assert.equal(page.pendingTimers()[0].ms, 190000)
@@ -1207,7 +1144,6 @@ test('a late timed-out cleanup response cannot clear new input or selection and 
   await page.settle()
   assert.equal(hostnameInput(page).props.value, 'dsh.example.com')
   assert.equal(tokenInput(page).props.value, 'pasted-token')
-  assert.equal(deleteCheckbox(page).props.checked, true)
   assert.equal(noticeOf(page), undefined)
   const busy = findElement(page.tree, (node) => node.type === 'button' && node.props.children === 'cleaning')
   assert.ok(busy); assert.equal(busy.props.disabled, true)
@@ -1215,7 +1151,6 @@ test('a late timed-out cleanup response cannot clear new input or selection and 
   second.resolve(jsonResponse(fresh))
   await page.settle()
   assert.equal(tokenInput(page).props.value, '')
-  assert.equal(deleteCheckbox(page).props.checked, false)
   assert.equal(noticeOf(page).props.children, 'cleanupDeleted')
   assert.equal(page.pendingTimers().length, 0)
 })
@@ -1230,7 +1165,6 @@ test('leaving the page aborts in-flight provision and cleanup writes; late respo
     postResponse: async (url) => { assert.equal(url, PROVISION_URL); return pendingProvision.promise },
   })
   await page.changeText('cfr-api-token', 'old-token')
-  await page.toggleDeleteCloudflare(true)
   await page.clickProvision()
   const provisionSignal = page.fetchCalls.filter((call) => call.method === 'POST')[0].signal
   assert.equal(provisionSignal.aborted, false)
@@ -1242,7 +1176,6 @@ test('leaving the page aborts in-flight provision and cleanup writes; late respo
   await page.setView('page')
   assert.equal(hostnameInput(page).props.value, 'fresh.example.com')
   assert.equal(tokenInput(page).props.value, '')
-  assert.equal(deleteCheckbox(page).props.checked, false)
   const provisionButton = findElement(page.tree, (node) => node.type === 'button' && node.props.children === 'provision')
   assert.equal(provisionButton.props.disabled, false)
   await page.changeText('cfr-public-hostname', 'new.example.com')
@@ -1268,20 +1201,18 @@ test('leaving the page aborts in-flight provision and cleanup writes; late respo
   assert.equal(cleaning.pendingTimers().length, 0)
   await cleaning.setView('page')
   assert.equal(cleanGets, 2)
-  await cleaning.toggleDeleteCloudflare(true)
   await cleaning.changeText('cfr-api-token', 'new-token')
   pendingCleanup.resolve(jsonResponse({ ...serverState({ enabled: false, publicHostname: 'stale.example.com', apiTokenConfigured: false }), cleanup: { cloudResourcesDeleted: true, errors: [] } }))
   await cleaning.settle()
   assert.equal(hostnameInput(cleaning).props.value, 'dsh.example.com')
   assert.equal(tokenInput(cleaning).props.value, 'new-token')
-  assert.equal(deleteCheckbox(cleaning).props.checked, true)
   assert.equal(noticeOf(cleaning), undefined)
   assert.equal(cleaning.fetchCalls.filter((call) => call.method === 'GET' && call.url === CONFIG_URL).length, 2)
 })
 
-test('unmounting aborts an in-flight save write and clears its timer without a cancel notice', async () => {
+test('unmounting aborts an in-flight disable write and clears its timer without a cancel notice', async () => {
   let abortSeen = 0
-  const page = await mountSettings(serverState({ enabled: false, publicHostname: 'a.example.com', apiTokenConfigured: true }), {
+  const page = await mountSettings(serverState({ enabled: true, publicHostname: 'a.example.com', apiTokenConfigured: true }), {
     postResponse: (url, init) => new Promise((resolve, reject) => {
       init.signal.addEventListener('abort', () => {
         abortSeen += 1
@@ -1290,7 +1221,7 @@ test('unmounting aborts an in-flight save write and clears its timer without a c
       })
     }),
   })
-  await page.clickSave()
+  await page.clickDisable()
   const signal = page.fetchCalls.filter((call) => call.method === 'POST')[0].signal
   assert.equal(signal.aborted, false)
   assert.equal(page.pendingTimers().length, 1); assert.equal(page.pendingTimers()[0].ms, 30000)
@@ -1308,20 +1239,18 @@ test('protocol defense rejects non-array allowedIdentities and filters non-strin
     assert.equal(noticeOf(load).props.children, 'loadFailed: invalidResponse', String(badIdentities))
     assert.equal(hostnameInput(load), undefined)
   }
-  const initial = serverState({ enabled: false, publicHostname: 'a.example.com', apiTokenConfigured: true })
+  const initial = serverState({ enabled: true, publicHostname: 'a.example.com', apiTokenConfigured: true })
   const badPayload = { ...serverState({ enabled: true, publicHostname: 'bad.example.com', teamDomain: 'https://team.cloudflareaccess.com', audience: 'aud-1', apiTokenConfigured: true }), config: { ...serverState().config, allowedIdentities: 'all' } }
-  for (const kind of ['save', 'provision', 'cleanup']) {
+  for (const kind of ['disable', 'provision', 'cleanup']) {
     const page = await mountSettings(initial, { postResponse: async () => jsonResponse(badPayload) })
     await page.changeText('cfr-api-token', 'keep-token')
-    await page.toggleDeleteCloudflare(true)
-    if (kind === 'save') await page.clickSave()
+    if (kind === 'disable') await page.clickDisable()
     else if (kind === 'provision') await page.clickProvision()
     else await page.clickCleanup()
     assert.equal(noticeOf(page).props.children, 'invalidResponse', kind)
     assert.equal(noticeOf(page).props.role, 'alert')
     assert.equal(tokenInput(page).props.value, 'keep-token', kind)
     assert.equal(hostnameInput(page).props.value, 'a.example.com', kind)
-    assert.equal(deleteCheckbox(page).props.checked, true, kind)
   }
   const partialInitial = serverState({ enabled: false, publicHostname: 'dsh.example.com', teamDomain: 'https://team.cloudflareaccess.com', audience: 'aud-1', apiTokenConfigured: true })
   let getCount = 0
@@ -1330,18 +1259,16 @@ test('protocol defense rejects non-array allowedIdentities and filters non-strin
     postResponse: async () => jsonResponse({ ok: false, error: 'partial save failed', partial: true, partialDetails: ['state: failed', 42, { detail: 'x' }, '', null, Symbol('x')] }, 500),
   })
   await partial.changeText('cfr-api-token', 'kept-token')
-  await partial.toggleDeleteCloudflare(true)
   await partial.clickProvision()
   assert.equal(noticeOf(partial).props.children, 'partial save failed state: failed')
   assert.equal(tokenInput(partial).props.value, 'kept-token')
-  assert.equal(deleteCheckbox(partial).props.checked, true)
 })
 
-test('save notice warns manually about expression-preserved trustedHosts', async () => {
-  const initial = serverState({ enabled: false, publicHostname: 'dsh.example.com', teamDomain: 'https://team.cloudflareaccess.com', audience: 'aud-1' })
-  const saved = { ...serverState({ enabled: true, publicHostname: 'dsh.example.com', teamDomain: 'https://team.cloudflareaccess.com', audience: 'aud-1' }), trustedHostsCleanup: 'expression-preserved' }
+test('disable notice warns manually about expression-preserved trustedHosts', async () => {
+  const initial = serverState({ enabled: true, publicHostname: 'dsh.example.com', teamDomain: 'https://team.cloudflareaccess.com', audience: 'aud-1' })
+  const saved = { ...serverState({ enabled: false, publicHostname: 'dsh.example.com', teamDomain: 'https://team.cloudflareaccess.com', audience: 'aud-1' }), trustedHostsCleanup: 'expression-preserved' }
   const page = await mountSettings(initial, { useDictionary: true, locale: 'zh', postResponse: async () => jsonResponse(saved) })
-  await page.clickSave()
+  await page.clickDisable()
   assert.equal(noticeOf(page).props.role, 'alert')
   assert.ok(noticeOf(page).props.children.includes(page.dictionaries.zh.trustedHostsExpressionPreserved))
   assert.ok(page.dictionaries.en.trustedHostsExpressionPreserved.length > 0)
@@ -1368,6 +1295,21 @@ test('the clear API token button points to a distinct dirty hint when the form i
   assert.notEqual(page.dictionaries.en.clearApiTokenDirty, page.dictionaries.en.clearTokenDirty)
   assert.match(page.dictionaries.zh.clearApiTokenDirty, /API Token/)
   assert.match(page.dictionaries.en.clearApiTokenDirty, /API token/i)
+  assert.match(page.dictionaries.zh.clearTokenDirty, /Tunnel Token/)
+  assert.match(page.dictionaries.en.clearTokenDirty, /Tunnel Token/)
+  const fresh = await mountSettings(serverState({ enabled: false, publicHostname: 'a.example.com', apiTokenConfigured: true }), { useDictionary: true, locale: 'zh' })
+  const clear = findElement(fresh.tree, (node) => node.type === 'button' && node.props.children === fresh.dictionaries.zh.clearApiToken)
+  assert.equal(clear.props.disabled, false)
+  clear.props.onClick()
+  await fresh.settle()
+  const posts = fresh.fetchCalls.filter((call) => call.method === 'POST')
+  assert.equal(posts.length, 1); assert.equal(posts[0].url, CONFIG_URL)
+  assert.equal(posts[0].body.clearApiToken, true)
+  assert.equal(Object.hasOwn(posts[0].body, 'clearTunnelToken'), false)
+  assert.equal(Object.hasOwn(posts[0].body, 'apiToken'), false)
+  assert.equal(posts[0].body.config.enabled, false)
+  assert.equal(posts[0].body.config.publicHostname, 'a.example.com')
+  assert.equal(fresh.confirmCalls.length, 1); assert.equal(fresh.confirmCalls[0], fresh.dictionaries.zh.clearApiTokenConfirm)
 })
 
 test('a config load that never resolves times out after 30s, aborts the GET, and can be retried', async () => {
@@ -1430,21 +1372,26 @@ test('destructive actions fail closed when window.confirm is unavailable or does
   assert.equal(truthy.fetchCalls.filter((call) => call.method === 'POST').length, 0)
 })
 
-test('a newer release shows an update banner without blocking the settings form', async () => {
-  const page = await mountSettings(serverState(), {
+test('the single bundle Settings registration renders the update banner with the full style and one check', async () => {
+  const page = await mountSettings(serverState({ enabled: true, publicHostname: 'dsh.example.com' }), {
     useDictionary: true,
     locale: 'zh',
     updateResponse: async () => jsonResponse({ ok: true, current: '0.10.8', latest: '0.11.0', hasUpdate: true, checkedAt: 1 }),
+    postResponse: async () => jsonResponse(serverState({ enabled: false, publicHostname: 'dsh.example.com' })),
   })
   const banner = findElement(page.tree, (node) => node.type === 'p' && node.props?.className === 'cfr-update')
-  assert.ok(banner, 'the update banner is rendered')
+  assert.ok(banner, 'the update banner is rendered inside the bundle Settings tab')
   assert.equal(banner.props.role, 'status')
   assert.match(banner.props.children, /0\.11\.0/)
   assert.match(banner.props.children, /0\.10\.8/)
   assert.match(banner.props.children, /easydsh-update/)
   assert.equal(findElement(page.tree, (node) => node.props?.role === 'alert'), undefined)
+  const style = findElement(page.tree, (node) => node.type === 'style')
+  assert.ok(style, 'the settings view injects the style that carries the banner rule')
+  assert.match(String(style.props.children), /\.cfr-update \{/)
   assert.ok(hostnameInput(page)); assert.ok(tokenInput(page))
-  const posts = await page.clickSave()
+  assert.equal(page.fetchCalls.filter((call) => call.method === 'GET' && call.url === UPDATE_URL).length, 1)
+  const posts = await page.clickDisable()
   assert.equal(posts.length, 1); assert.equal(posts[0].url, CONFIG_URL)
 })
 
@@ -1458,6 +1405,7 @@ test('update reminder failures stay silent and leave the configuration form inta
     const page = await mountSettings(serverState(), { useDictionary: true, locale: 'zh', updateResponse })
     assert.equal(findElement(page.tree, (node) => node.props?.className === 'cfr-update'), undefined)
     assert.equal(findElement(page.tree, (node) => node.props?.role === 'alert'), undefined)
+    assert.equal(page.fetchCalls.filter((call) => call.method === 'GET' && call.url === UPDATE_URL).length, 1)
     assert.ok(hostnameInput(page)); assert.ok(tokenInput(page))
   }
 })
@@ -1477,52 +1425,98 @@ test('the update reminder is checked once per mount across view switches', async
   assert.ok(findElement(page.tree, (node) => node.props?.className === 'cfr-update'))
 })
 
-test('the bundle details page shows the update banner with its own style and one check', async () => {
-  const page = await mountBundleNotice({
-    useDictionary: true,
-    locale: 'zh',
-    updateResponse: async () => jsonResponse({ ok: true, current: '0.10.8', latest: '0.11.0', hasUpdate: true, checkedAt: 1 }),
-  })
-  const banner = findElement(page.tree, (node) => node.type === 'p' && node.props?.className === 'cfr-update')
-  assert.ok(banner, 'the bundle details page renders the update banner')
-  assert.equal(banner.props.role, 'status')
-  assert.match(banner.props.children, /0\.11\.0/)
-  assert.match(banner.props.children, /0\.10\.8/)
-  assert.match(banner.props.children, /easydsh-update/)
-  assert.equal(findElement(page.tree, (node) => node.props?.role === 'alert'), undefined)
-  const style = findElement(page.tree, (node) => node.type === 'style')
-  assert.ok(style, 'the bundle notice injects the banner rule itself')
-  assert.match(String(style.props.children), /\.cfr-update \{/)
-  const updateGets = () => page.fetchCalls.filter((call) => call.method === 'GET' && call.url === UPDATE_URL)
-  assert.equal(updateGets().length, 1)
-  await page.setView('summary')
-  await page.setView('page')
-  assert.equal(updateGets().length, 1, 'the bundle notice checks once per mount across view switches')
-})
-
-test('bundle update reminder failures render nothing and still check only once', async () => {
-  for (const updateResponse of [
-    async () => jsonResponse({ ok: true, current: '0.10.8', latest: '0.11.0', hasUpdate: false, checkedAt: 1 }),
-    async () => jsonResponse({ ok: true, current: '0.10.8', latest: '0.11.0', hasUpdate: true, checkedAt: 1 }, 500),
-    async () => nonJsonResponse(502),
-    async () => { throw new Error('offline') },
-  ]) {
-    const page = await mountBundleNotice({ useDictionary: true, locale: 'zh', updateResponse })
-    assert.equal(page.tree, null)
-    assert.equal(findElement(page.tree, (node) => node.props?.role === 'alert'), undefined)
-    assert.equal(page.fetchCalls.filter((call) => call.method === 'GET' && call.url === UPDATE_URL).length, 1)
-  }
-})
-
-test('the bundle update reminder never checks outside the full page view', async () => {
+test('the update reminder never checks outside the full page view', async () => {
   for (const view of ['summary', undefined]) {
-    const page = await mountBundleNotice({
+    const page = await mountSettings(serverState(), {
       view,
       useDictionary: true,
       locale: 'zh',
       updateResponse: async () => jsonResponse({ ok: true, current: '0.10.8', latest: '0.11.0', hasUpdate: true, checkedAt: 1 }),
     })
     assert.equal(page.fetchCalls.filter((call) => call.method === 'GET' && call.url === UPDATE_URL).length, 0, String(view))
-    assert.equal(page.tree, null, String(view))
+    assert.equal(findElement(page.tree, (node) => node.props?.className === 'cfr-update'), undefined, String(view))
   }
+})
+
+test('the single registration renders the simplified settings form in the bundle Settings tab and the summary view stays short', async () => {
+  const page = await mountSettings(serverState({ enabled: false, publicHostname: 'dsh.example.com' }), { useDictionary: true, locale: 'zh' })
+  const zh = page.dictionaries.zh
+  assert.ok(hostnameInput(page), 'the public hostname input is rendered')
+  assert.ok(tokenInput(page), 'the Cloudflare API token input is rendered')
+  assert.equal(findElement(page.tree, (node) => node.type === 'input' && node.props.type === 'checkbox'), undefined, 'no checkbox survives')
+  assert.equal(findElement(page.tree, (node) => node.props?.id === 'cfr-enabled'), undefined, 'the enable checkbox is gone')
+  assert.equal(findElement(page.tree, (node) => node.props?.id === 'cfr-delete-cloudflare'), undefined, 'the cloud delete checkbox is gone')
+  assert.equal(findElement(page.tree, (node) => node.props?.className === 'cfr-save-block'), undefined, 'the save block is gone')
+  const rendered = []
+  const walk = (node) => {
+    if (node === null || node === undefined || typeof node !== 'object') return
+    if (typeof node.type === 'function') return walk(node.type(node.props))
+    if (node.type === 'h4' && node.props?.className === 'cfr-section-title') rendered.push(node.props.children)
+    const children = node.props?.children
+    for (const child of Array.isArray(children) ? children : [children]) walk(child)
+  }
+  walk(page.tree)
+  assert.deepEqual(rendered, [zh.sectionGuide, zh.sectionAuto, zh.sectionCleanup])
+  const buttons = []
+  const collectButtons = (node) => {
+    if (node === null || node === undefined || typeof node !== 'object') return
+    if (typeof node.type === 'function') return collectButtons(node.type(node.props))
+    if (node.type === 'button') buttons.push(node.props.children)
+    const children = node.props?.children
+    for (const child of Array.isArray(children) ? children : [children]) collectButtons(child)
+  }
+  collectButtons(page.tree)
+  assert.deepEqual(buttons, [zh.provision, zh.disable, zh.cleanup])
+  assert.equal(findElement(page.tree, (node) => node.type === 'button' && node.props.children === zh.save), undefined)
+  assert.equal(findElement(page.tree, (node) => node.type === 'button' && node.props.children === zh.resetForm), undefined)
+  await page.setView('summary')
+  assert.equal(page.tree, zh.summary)
+})
+
+test('the dictionaries drop the removed controls and never reference them again', async () => {
+  const page = await mountSettings(serverState(), { useDictionary: true, locale: 'zh' })
+  const { zh, en } = page.dictionaries
+  for (const key of ['save', 'saving', 'saved', 'saveHint', 'resetForm', 'sectionAccess', 'enabled', 'enabledHint', 'deleteCloudflare', 'deleteCloudflareHint', 'deleteCloudflareDirty', 'cleanupConfirm', 'cleanupDone']) {
+    assert.equal(Object.hasOwn(zh, key), false, `zh still ships ${key}`)
+    assert.equal(Object.hasOwn(en, key), false, `en still ships ${key}`)
+  }
+  for (const key of ['disable', 'disabling', 'disabledDone', 'cleanupNeedsHostname']) {
+    assert.ok(zh[key]?.length > 0, `zh is missing ${key}`)
+    assert.ok(en[key]?.length > 0, `en is missing ${key}`)
+  }
+  assert.equal(zh.disable, '停用')
+  assert.equal(en.disable, 'Disable')
+  assert.equal(zh.disabledDone, '已停用远程访问；已保存的凭据与 Cloudflare 云端资源保持不变。')
+  assert.equal(en.disabledDone, 'Remote access is disabled; saved credentials and Cloudflare resources are unchanged.')
+  for (const [key, text] of Object.entries(zh)) {
+    if (key === 'saveFailed') continue
+    assert.doesNotMatch(text, /「保存」|放弃修改|启用远程访问|取消勾选|同时删除 Cloudflare 资源|删除云端资源？/, `zh.${key} still references a removed control`)
+  }
+  for (const [key, text] of Object.entries(en)) {
+    if (key === 'saveFailed') continue
+    assert.doesNotMatch(text, /“Save”|\bSave\b|Discard|Enable remote access|Uncheck|Also delete Cloudflare/, `en.${key} still references a removed control`)
+  }
+  assert.match(zh.cleanupHint, /停用/)
+  assert.match(zh.cleanupHint, /已保存的凭据/)
+  assert.match(zh.cleanupHint, /共享 Tunnel 保留/)
+  assert.match(zh.cleanupHint, /不可恢复/)
+  assert.match(en.cleanupHint, /Disable/)
+  assert.match(en.cleanupHint, /shared Tunnel is kept/)
+  assert.match(en.cleanupHint, /cannot be undone/)
+  assert.match(zh.cleanupDeleteConfirm, /\{hostname\}/)
+  assert.match(zh.cleanupDeleteConfirm, /清除本地保存的凭据/)
+  assert.match(zh.cleanupDeleteConfirm, /不可恢复/)
+  assert.match(en.cleanupDeleteConfirm, /\{hostname\}/)
+  assert.match(en.cleanupDeleteConfirm, /clear locally stored credentials/)
+  assert.match(en.cleanupDeleteConfirm, /cannot be undone/)
+  assert.match(zh.autoIntro, /自动保存、启用/)
+  assert.match(en.autoIntro, /saves and enables/)
+  assert.match(zh.provisionTokenFailed, /自动配置并启用/)
+  assert.doesNotMatch(zh.provisionTokenFailed, /「保存」/)
+  assert.match(en.provisionTokenFailed, /Configure and enable/)
+  assert.doesNotMatch(en.provisionTokenFailed, /Save/)
+  assert.match(zh.apiTokenHint, /自动配置时存入 DSH Credentials/)
+  assert.match(en.apiTokenHint, /configure and enable remote access/)
+  assert.match(zh.updateAvailable, /dsh plugin --profile desktop exec easydsh-update$/)
+  assert.match(en.updateAvailable, /dsh plugin --profile desktop exec easydsh-update$/)
 })

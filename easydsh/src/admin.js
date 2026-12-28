@@ -454,7 +454,7 @@ async function prepareSavePlan(ctx, headers, body, { remoteAddress = '', forceCr
     const available = tokenAction === 'set' ? true : tokenAction === 'clear' ? false : tokenState.tokenConfigured
     if (!available) {
       const message = tokenAction === 'clear'
-        ? '当前已启用远程访问，不能清除 Tunnel Token。请先取消勾选「启用远程访问」并保存，再清除已保存的 Tunnel Token；清除不会修改其它配置。'
+        ? '当前已启用远程访问，不能清除 Tunnel Token。请先点击「停用」关闭远程访问，再清除已保存的 Tunnel Token；清除不会修改其它配置。'
         : 'Tunnel Token 不可用：请在设置页填写并保存 Tunnel Token。'
       throw new AdminError(message, 400, 'token-missing')
     }

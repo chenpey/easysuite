@@ -28,7 +28,7 @@
 
 创建后复制 Token（仅显示一次），粘贴到 EasyDSH 设置页的 **Cloudflare API Token** 输入框即可。请使用 `cfut_` 开头的 User API Token，并从 Cloudflare 控制台完整复制（不含 `Bearer` 前缀、引号、反引号或换行）。
 
-Token 由 DSH Credentials 统一托管，不写入明文配置、不回显、不进入日志；后续自动复用，需要时可在设置页底部点击「清除已保存的 API Token」更新或移除。
+Token 由 DSH Credentials 统一托管，不写入明文配置、不回显、不进入日志；后续自动复用，需要时可在设置页中点击「清除已保存的 API Token」更新或移除。
 
 ## 3. 本机环境
 
@@ -55,4 +55,4 @@ cloudflared --version
 
 EasyDSH 会按 `PATH` → `/opt/homebrew/bin/cloudflared` → `/usr/local/bin/cloudflared` 的顺序定位可执行文件。
 
-准备就绪后，回到 [README 安装](../README.md#安装--更新--卸载) 按步骤安装插件。安装完成后，在插件详情页的 **包含的组件** 中点击 **EasyDSH 远程访问 >** 进入设置页，填写公网主机名与 API Token，再点击 **自动配置并启用**。随后打开公网主机名，通过 Cloudflare Access 登录即可进入 DSH。
+准备就绪后，回到 [README 安装](../README.md#安装--更新--卸载) 按步骤安装插件。安装完成后，在 DSH Plugins 里打开 EasyDSH 包详情页的 **「设置」** 页签，填写公网主机名与 API Token，再点击 **自动配置并启用**。随后打开公网主机名，通过 Cloudflare Access 登录即可进入 DSH。

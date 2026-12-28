@@ -29,10 +29,6 @@ window.__ModuleLoader__.load({
       loadFailed: '读取配置失败',
       retry: '重试',
       tokenCleared: '已清除保存在 DSH Credentials 中的 Tunnel Token。',
-      apiTokenCleared: '已清除保存在 DSH Credentials 中的 Cloudflare API Token。',
-      clearApiToken: '清除已保存的 API Token',
-      clearApiTokenConfirm: '只清除保存在 DSH Credentials 中的 Cloudflare API Token？其它配置不会改变。',
-      clearApiTokenDirty: '请先用「自动配置并启用」提交输入修改，或先清空输入框，才能清除已保存的 API Token。',
       clockSkewInvalid: '时钟偏差必须是 0–120 之间的数字。',
       saveFailed: '保存失败',
       sectionGuide: '快速开始',
@@ -44,7 +40,7 @@ window.__ModuleLoader__.load({
       sectionAuto: '一键配置',
       autoIntro: '只需公网主机名和 Cloudflare API Token。点一下，插件会在 Cloudflare 创建或复用 Access 应用、Tunnel 与 DNS 记录，并自动保存、启用。',
       apiToken: 'Cloudflare API Token',
-      apiTokenHint: '在 Cloudflare 控制台创建。自动配置时存入 DSH Credentials。',
+      apiTokenHint: '在 Cloudflare 控制台创建。自动配置时存入 DSH Credentials。轮换或更换 Token 时直接填写新的 Token，再点击「自动配置并启用」。',
       apiTokenPlaceholderEmpty: '粘贴 Cloudflare API Token',
       apiTokenPlaceholderKeep: '已保存；留空则继续使用',
       provision: '自动配置并启用',
@@ -70,7 +66,7 @@ window.__ModuleLoader__.load({
       disable: '停用',
       disabling: '正在停用…',
       disabledDone: '已停用远程访问；已保存的凭据与 Cloudflare 云端资源保持不变。',
-      cleanupNeedsHostname: '当前没有有效的已保存公网主机名，无法删除 Cloudflare 资源；可使用「停用」或单独清除已保存的凭据。',
+      cleanupNeedsHostname: '当前没有有效的已保存公网主机名，无法删除 Cloudflare 资源；可使用「停用」；已保存在 DSH Credentials 中的 Tunnel Token 也可单独清除。',
       cleanupHint: '「停用」只暂停远程访问，保留已保存的凭据（Tunnel Token 与 API Token）与 Cloudflare 云端资源；「停用并清理」会清除本地保存的凭据，并始终删除已保存主机名对应的 Access 应用、DNS CNAME 与 ingress 规则（共享 Tunnel 保留），此操作不可恢复。',
       cleanup: '停用并清理',
       cleaning: '正在清理…',
@@ -91,10 +87,6 @@ window.__ModuleLoader__.load({
       loadFailed: 'Could not load the configuration',
       retry: 'Retry',
       tokenCleared: 'Cleared the Tunnel token stored in DSH Credentials.',
-      apiTokenCleared: 'Cleared the Cloudflare API Token stored in DSH Credentials.',
-      clearApiToken: 'Clear saved API token',
-      clearApiTokenConfirm: 'Clear only the Cloudflare API Token stored in DSH Credentials? Other settings will not change.',
-      clearApiTokenDirty: 'Submit your input changes with “Configure and enable”, or clear the inputs first, before clearing the saved API token.',
       clockSkewInvalid: 'Clock skew must be a number between 0 and 120.',
       saveFailed: 'Save failed',
       sectionGuide: 'Quick start',
@@ -106,7 +98,7 @@ window.__ModuleLoader__.load({
       sectionAuto: 'One-click setup',
       autoIntro: 'Only a public hostname and a Cloudflare API Token are needed. One click finds or creates the Access application, Tunnel and DNS record in Cloudflare, then saves and enables the plugin.',
       apiToken: 'Cloudflare API Token',
-      apiTokenHint: 'Create it in the Cloudflare dashboard. It is stored in DSH Credentials when you configure and enable remote access.',
+      apiTokenHint: 'Create it in the Cloudflare dashboard. It is stored in DSH Credentials when you configure and enable remote access. To rotate or replace the token, enter the new token here and press “Configure and enable”.',
       apiTokenPlaceholderEmpty: 'Paste your Cloudflare API Token',
       apiTokenPlaceholderKeep: 'Saved; leave blank to keep using it',
       provision: 'Configure and enable',
@@ -132,7 +124,7 @@ window.__ModuleLoader__.load({
       disable: 'Disable',
       disabling: 'Disabling…',
       disabledDone: 'Remote access is disabled; saved credentials and Cloudflare resources are unchanged.',
-      cleanupNeedsHostname: 'No valid saved public hostname is available to delete Cloudflare resources for; use “Disable” or clear saved credentials separately.',
+      cleanupNeedsHostname: 'No valid saved public hostname is available to delete Cloudflare resources for; use “Disable”. A Tunnel Token stored in DSH Credentials can also be cleared on its own.',
       cleanupHint: '“Disable” only pauses remote access and keeps the saved credentials (Tunnel Token and API Token) and Cloudflare resources. “Disable & cleanup” clears locally stored credentials and always deletes the Access application, DNS CNAME and ingress rule for the saved hostname (the shared Tunnel is kept); it cannot be undone.',
       cleanup: 'Disable & cleanup',
       cleaning: 'Cleaning up…',
@@ -600,7 +592,6 @@ ${UPDATE_CSS}
       const savedHostname = comparableHostname(server.config.publicHostname)
       const cleanupTarget = isUsableSavedHostname(savedHostname) ? savedHostname : ''
       const apiTokenConfigured = server.apiTokenConfigured === true
-      const apiTokenStored = server.apiTokenSource === 'stored'
       const apiTokenMissing = !apiTokenConfigured && apiTokenInput.trim() === ''
       const disabled = readOnly || disabling || provisioning || clearing || cleaningUp
       const tokenClearBlocked = server.config.enabled === true
@@ -741,15 +732,6 @@ ${UPDATE_CSS}
         void submit(
           { config: snapshotFromServer(server.config), clearTunnelToken: true },
           { setBusy: setClearing, successText: t('tokenCleared') },
-        )
-      }
-
-      const clearSavedApiToken = () => {
-        if (disabled || clearing || dirty || actionLock.current) return
-        if (!confirmDestructive(t('clearApiTokenConfirm'))) return
-        void submit(
-          { config: snapshotFromServer(server.config), clearApiToken: true },
-          { setBusy: setClearing, successText: t('apiTokenCleared') },
         )
       }
 
@@ -918,19 +900,6 @@ ${UPDATE_CSS}
             clearTokenHint === undefined
               ? null
               : h('p', { className: 'cfr-hint', id: 'cfr-clear-token-hint' }, t(clearTokenHint)),
-          )
-          : null,
-        apiTokenStored
-          ? h('div', { className: 'cfr-actions' },
-            h('button', {
-              type: 'button',
-              className: 'cfr-button cfr-button-secondary',
-              disabled: disabled || clearing || dirty,
-              title: dirty ? t('clearApiTokenDirty') : undefined,
-              'aria-describedby': dirty ? 'cfr-clear-api-token-hint' : undefined,
-              onClick: clearSavedApiToken,
-            }, t('clearApiToken')),
-            dirty ? h('p', { className: 'cfr-hint', id: 'cfr-clear-api-token-hint' }, t('clearApiTokenDirty')) : null,
           )
           : null,
         h('section', { className: 'cfr-section', 'aria-labelledby': 'cfr-cleanup-heading' },

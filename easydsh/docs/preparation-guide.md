@@ -28,7 +28,7 @@
 
 创建后复制 Token（仅显示一次），粘贴到 EasyDSH 设置页的 **Cloudflare API Token** 输入框即可。请使用 `cfut_` 开头的 User API Token，并从 Cloudflare 控制台完整复制（不含 `Bearer` 前缀、引号、反引号或换行）。
 
-Token 由 DSH Credentials 统一托管，不写入明文配置、不回显、不进入日志；后续自动复用，需要时可在设置页中点击「清除已保存的 API Token」更新或移除。
+Token 由 DSH Credentials 统一托管，不写入明文配置、不回显、不进入日志；后续自动复用，需要轮换或更换时直接在设置页填写新的 API Token，再点击「自动配置并启用」覆盖。
 
 ## 3. 本机环境
 

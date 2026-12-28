@@ -58,7 +58,8 @@ dsh plugin --profile desktop exec easydsh-uninstall --apply
 ### 3. 日常管理
 
 - **暂停访问**：在设置页点击「停用」暂停远程访问（已保存的凭据与 Cloudflare 资源保持不动）；需要恢复时再次点击「自动配置并启用」。
-- **清除凭据**：先用「自动配置并启用」提交输入修改或清空输入框后，可以分别清除保存在 DSH Credentials 中的 Tunnel Token 与 Cloudflare API Token。
+- **清除凭据**：先用「自动配置并启用」提交输入修改或清空输入框后，可以清除保存在 DSH Credentials 中的 Tunnel Token。
+- **轮换 API Token**：在设置页直接填写新的 Cloudflare API Token，再点击「自动配置并启用」覆盖已保存的凭据。
 - **停用并清理**：停用远程访问、清除本地保存的凭据，并精确删除已保存主机名对应的受管 Access 应用、匹配的 DNS CNAME 与 ingress 规则（共享 Tunnel 持续保留）；此操作不可恢复。
 
 ## 本地开发与验证

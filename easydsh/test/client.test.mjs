@@ -430,7 +430,7 @@ test('read-only pages disable the bottom actions and keep the local-origin hint'
     canSave: false,
   }), { useDictionary: true, locale: 'zh', postResponse: async () => jsonResponse(serverState({ enabled: false })) })
   const zh = page.dictionaries.zh
-  for (const label of [zh.provision, zh.disable, zh.cleanup, zh.clearToken, zh.clearApiToken]) {
+  for (const label of [zh.provision, zh.disable, zh.cleanup, zh.clearToken]) {
     const button = findElement(page.tree, (node) => node.type === 'button' && node.props.children === label)
     assert.ok(button, label)
     assert.equal(button.props.disabled, true, label)
@@ -1274,42 +1274,25 @@ test('disable notice warns manually about expression-preserved trustedHosts', as
   assert.ok(page.dictionaries.en.trustedHostsExpressionPreserved.length > 0)
 })
 
-test('the clear API token button points to a distinct dirty hint when the form is edited', async () => {
+test('the saved API token has no clear action; rotating it means pasting a new token and running Configure and enable', async () => {
   const page = await mountSettings(serverState({ enabled: false, publicHostname: 'a.example.com', apiTokenConfigured: true }), { useDictionary: true, locale: 'zh' })
-  const apiButton = () => findElement(page.tree, (node) => node.type === 'button' && node.props.children === page.dictionaries.zh.clearApiToken)
-  let button = apiButton()
-  assert.ok(button)
-  assert.equal(button.props.disabled, false)
-  assert.equal(button.props['aria-describedby'], undefined)
-  assert.equal(button.props.title, undefined)
+  assert.equal(findElement(page.tree, (node) => node.type === 'button' && node.props.children === '清除已保存的 API Token'), undefined)
   assert.equal(findElement(page.tree, (node) => node.props?.id === 'cfr-clear-api-token-hint'), undefined)
-  await page.changeText('cfr-public-hostname', 'other.example.com')
-  button = apiButton()
-  assert.equal(button.props.disabled, true)
-  assert.equal(button.props['aria-describedby'], 'cfr-clear-api-token-hint')
-  assert.equal(button.props.title, page.dictionaries.zh.clearApiTokenDirty)
-  const hint = findElement(page.tree, (node) => node.props?.id === 'cfr-clear-api-token-hint')
+  const hint = findElement(page.tree, (node) => node.props?.id === 'cfr-api-token-hint')
   assert.ok(hint)
-  assert.equal(hint.props.children, page.dictionaries.zh.clearApiTokenDirty)
-  assert.notEqual(page.dictionaries.zh.clearApiTokenDirty, page.dictionaries.zh.clearTokenDirty)
-  assert.notEqual(page.dictionaries.en.clearApiTokenDirty, page.dictionaries.en.clearTokenDirty)
-  assert.match(page.dictionaries.zh.clearApiTokenDirty, /API Token/)
-  assert.match(page.dictionaries.en.clearApiTokenDirty, /API token/i)
-  assert.match(page.dictionaries.zh.clearTokenDirty, /Tunnel Token/)
-  assert.match(page.dictionaries.en.clearTokenDirty, /Tunnel Token/)
-  const fresh = await mountSettings(serverState({ enabled: false, publicHostname: 'a.example.com', apiTokenConfigured: true }), { useDictionary: true, locale: 'zh' })
-  const clear = findElement(fresh.tree, (node) => node.type === 'button' && node.props.children === fresh.dictionaries.zh.clearApiToken)
-  assert.equal(clear.props.disabled, false)
-  clear.props.onClick()
-  await fresh.settle()
-  const posts = fresh.fetchCalls.filter((call) => call.method === 'POST')
-  assert.equal(posts.length, 1); assert.equal(posts[0].url, CONFIG_URL)
-  assert.equal(posts[0].body.clearApiToken, true)
-  assert.equal(Object.hasOwn(posts[0].body, 'clearTunnelToken'), false)
-  assert.equal(Object.hasOwn(posts[0].body, 'apiToken'), false)
-  assert.equal(posts[0].body.config.enabled, false)
-  assert.equal(posts[0].body.config.publicHostname, 'a.example.com')
-  assert.equal(fresh.confirmCalls.length, 1); assert.equal(fresh.confirmCalls[0], fresh.dictionaries.zh.clearApiTokenConfirm)
+  assert.equal(hint.props.children, page.dictionaries.zh.apiTokenHint)
+  assert.match(page.dictionaries.zh.apiTokenHint, /轮换或更换 Token 时直接填写新的 Token/)
+  assert.match(page.dictionaries.zh.apiTokenHint, /「自动配置并启用」/)
+  assert.match(page.dictionaries.en.apiTokenHint, /rotate or replace the token/i)
+  assert.match(page.dictionaries.en.apiTokenHint, /“Configure and enable”/)
+  assert.match(page.dictionaries.zh.apiTokenHint, /DSH Credentials/)
+  assert.match(page.dictionaries.en.apiTokenHint, /DSH Credentials/)
+  await page.changeText('cfr-api-token', ' rotated-token ')
+  const posts = await page.clickProvision()
+  assert.equal(posts.length, 1); assert.equal(posts[0].url, PROVISION_URL)
+  assert.equal(posts[0].body.apiToken, 'rotated-token')
+  assert.equal(Object.hasOwn(posts[0].body, 'clearApiToken'), false)
+  assert.equal(page.confirmCalls.length, 0)
 })
 
 test('a config load that never resolves times out after 30s, aborts the GET, and can be retried', async () => {
@@ -1356,11 +1339,9 @@ test('destructive actions fail closed when window.confirm is unavailable or does
   const stored = serverState({ enabled: false, publicHostname: 'dsh.example.com', apiTokenConfigured: true, tokenSource: 'stored' })
   const page = await mountSettings(stored, { noConfirm: true })
   const clearToken = findElement(page.tree, (node) => node.type === 'button' && node.props.children === 'clearToken')
-  const clearApiToken = findElement(page.tree, (node) => node.type === 'button' && node.props.children === 'clearApiToken')
-  assert.ok(clearToken); assert.ok(clearApiToken)
+  assert.ok(clearToken)
+  assert.equal(findElement(page.tree, (node) => node.type === 'button' && node.props.children === '清除已保存的 API Token'), undefined)
   clearToken.props.onClick()
-  await page.settle()
-  clearApiToken.props.onClick()
   await page.settle()
   await page.clickCleanup()
   assert.equal(page.confirmCalls.length, 0)
@@ -1480,7 +1461,7 @@ test('the single registration renders the simplified settings form in the bundle
 test('the dictionaries drop the removed controls and never reference them again', async () => {
   const page = await mountSettings(serverState(), { useDictionary: true, locale: 'zh' })
   const { zh, en } = page.dictionaries
-  for (const key of ['save', 'saving', 'saved', 'saveHint', 'resetForm', 'sectionAccess', 'enabled', 'enabledHint', 'deleteCloudflare', 'deleteCloudflareHint', 'deleteCloudflareDirty', 'cleanupConfirm', 'cleanupDone']) {
+  for (const key of ['save', 'saving', 'saved', 'saveHint', 'resetForm', 'sectionAccess', 'enabled', 'enabledHint', 'deleteCloudflare', 'deleteCloudflareHint', 'deleteCloudflareDirty', 'cleanupConfirm', 'cleanupDone', 'clearApiToken', 'clearApiTokenConfirm', 'clearApiTokenDirty', 'apiTokenCleared']) {
     assert.equal(Object.hasOwn(zh, key), false, `zh still ships ${key}`)
     assert.equal(Object.hasOwn(en, key), false, `en still ships ${key}`)
   }

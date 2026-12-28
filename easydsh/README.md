@@ -22,7 +22,7 @@ dsh plugin --profile desktop exec easydsh-uninstall --apply
 ```
 
 - **升级旧版本**：从 0.9.1 及更早版本升级时，先重新执行一次安装命令装好 `easydsh-update` 与 `easydsh-uninstall`，再使用它们更新或卸载。
-- **更新提醒**：打开 EasyDSH 包详情页的「设置」页签时，后台比对 GitHub 上 `easydsh/package.json` 的版本，有新版本时在该页签顶部显示横幅；只提醒、不自动更新，检查失败或离线时静默。
+- **更新提醒**：打开 EasyDSH 包详情页的「设置」页签时，后台比对 GitHub 上 `easydsh/package.json` 的版本，有新版本时在该页签顶部显示横幅（页签内容滚动时固定在 DSH 顶栏下方）；只提醒、不自动更新，检查失败或离线时静默。
 - **干净卸载**：`easydsh-uninstall` 默认只打印清理计划（`--check`，不发网络请求、不改文件），加 `--apply` 才执行，一次清理：已保存主机名对应的受管 Access 应用、DNS CNAME 与 ingress 规则（共享 Tunnel 保留），`cordis.patch.yml` 配置行与插件记录的 `connection.trustedHosts`，两个 DSH Credentials Token，构建许可与状态记录，依赖副本与 `dsh.profile.bundles` 条目。
 - **卸载边界**：其它配置行与注释、本机 `cloudflared`、pnpm 共享缓存均不动；云端清理需 `CLOUDFLARE_API_TOKEN`（缺失时可加 `--skip-cloud` 仅清本地），失败时不改动任何本地文件与凭据；Access 应用无法确认归属时会保留并提示到 Cloudflare Zero Trust 手动处理。
 - 建议先退出 DSH Desktop 再卸载（或卸载后立即重启），避免运行中的配置写入与卸载同时发生。

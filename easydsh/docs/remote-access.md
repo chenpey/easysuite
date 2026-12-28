@@ -38,7 +38,7 @@ EasyDSH 是一个用来远程连接 DSH 的插件：把本机 DSH Web UI 发布�
 - **停用并清理**：点击「停用并清理」会停用远程访问、清除本地保存的 Tunnel Token 与 API Token，并始终删除已保存主机名对应的受管单主机 Access 应用、指向当前共享 Tunnel 的同名 CNAME 以及该主机名的无路径 ingress 规则；共享 Tunnel 持续保留，其他主机名、路径规则与 catch-all 规则原样保留，此操作不可恢复。
 - **精确的归属管理**：插件在 `managedAccessAppId` 中记录自己创建或接管的 Access 应用，在 `managedTrustedHosts` 中记录自动加入的 `connection.trustedHosts` 条目。停用、清理或更换主机名时，只释放自己管理的条目，外部配置保持原样。
 - **设置页生命周期**：停用、停用并清理或一键配置会自动重载主插件并应用最新配置。
-- **更新提醒**：EasyDSH 包详情页「设置」页签顶部显示更新横幅，数据由 `GET /easydsh/api/update` 提供（owner-only）；Host 进程内把已安装版本与 GitHub 上 `easydsh/package.json` 的版本比对，结果缓存 1 分钟（成功与失败一致），有新版本时提示在终端运行 `easydsh-update`。只提醒、不自动更新，检查失败或离线时静默。
+- **更新提醒**：EasyDSH 包详情页「设置」页签顶部显示更新横幅（页签内容滚动时固定在 DSH 顶栏下方；窄屏紧凑布局下随内容滚动），数据由 `GET /easydsh/api/update` 提供（owner-only）；Host 进程内把已安装版本与 GitHub 上 `easydsh/package.json` 的版本比对，结果缓存 1 分钟（成功与失败一致），有新版本时提示在终端运行 `easydsh-update`。只提醒、不自动更新，检查失败或离线时静默。
 
 ## 内部配置字段
 

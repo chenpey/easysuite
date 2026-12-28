@@ -1363,6 +1363,13 @@ test('the single bundle Settings registration renders the update banner with the
   assert.ok(style, 'the settings view injects the style that carries the banner rule')
   assert.match(String(style.props.children), /\.cfr-update \{/)
   assert.match(String(style.props.children), /white-space: pre-line/)
+  // The banner is pinned under DSH's sticky page bar while the Settings tab scrolls,
+  // stays below that bar (z-index 5), and falls back to normal flow on compact widths.
+  const bannerRule = String(style.props.children).match(/\.cfr-update \{[^}]*\}/)?.[0] ?? ''
+  assert.match(bannerRule, /position: sticky/)
+  assert.match(bannerRule, /top: var\(--plugin-header-compact-height, 52px\)/)
+  assert.match(bannerRule, /z-index: 4/)
+  assert.match(String(style.props.children), /@media \(max-width: 767px\) \{ \.cfr-update \{ position: static; \} \}/)
   assert.ok(hostnameInput(page)); assert.ok(tokenInput(page))
   assert.equal(page.fetchCalls.filter((call) => call.method === 'GET' && call.url === UPDATE_URL).length, 1)
   const posts = await page.clickDisable()

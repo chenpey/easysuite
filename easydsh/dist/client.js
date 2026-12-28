@@ -129,8 +129,14 @@ window.__ModuleLoader__.load({
       updateAvailable: 'EasyDSH {latest} is available (you have {current}). To update, run this in a terminal:\ndsh plugin --profile desktop exec easydsh-update',
     }
 
-    // Update reminder banner rule, injected through STYLE below.
-    const UPDATE_CSS = '.cfr-update { margin: 0; padding: 10px 12px; border-radius: var(--dsw-radius-md, 8px); background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-layer-1)); color: var(--dsw-alias-state-warn-primary); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; white-space: pre-line; }'
+    // Update reminder banner rule, injected through STYLE below. Inside the
+    // plugin detail page the banner sticks under DSH's own sticky page bar
+    // (--plugin-header-compact-height is that bar's height in the workspace
+    // layout, and z-index 4 keeps the banner below the bar's z-index 5) so it
+    // stays readable while the Settings tab scrolls. The <=767px compact layout
+    // keeps it in flow: there DSH paints a sticky "back to list" bar in the
+    // same top slot, and the banner must not cover its back button.
+    const UPDATE_CSS = '.cfr-update { position: sticky; top: var(--plugin-header-compact-height, 52px); z-index: 4; margin: 0; padding: 10px 12px; border-radius: var(--dsw-radius-md, 8px); background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-layer-1)); color: var(--dsw-alias-state-warn-primary); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; white-space: pre-line; } @media (max-width: 767px) { .cfr-update { position: static; } }'
 
     const STYLE = String.raw`
 .cfr-root { display: flex; flex-direction: column; gap: 24px; max-width: 720px; font-size: 13px; line-height: 1.5; color: var(--dsw-alias-label-primary); }

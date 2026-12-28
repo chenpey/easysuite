@@ -212,7 +212,8 @@ async function exportHtml(source: HTMLElement, options: PdfExportOptions): Promi
   }));
 
   clone.querySelectorAll<HTMLInputElement>('input[type="checkbox"]').forEach((checkbox) => {
-    checkbox.replaceWith(document.createTextNode(checkbox.checked ? '☒ ' : '☐ '));
+    // NotoSansSC 缺少 ☐(U+2610)/☒(U+2612) 字形，两者都会画成同一个缺字框；改用字体自带的 □/■ 区分未完成与已完成。
+    checkbox.replaceWith(document.createTextNode(checkbox.checked ? '■ ' : '□ '));
   });
   clone.querySelectorAll('button').forEach((button) => button.remove());
   // ponytail: 目录在 PDF 中只保留文字；pdfmake 需要为每个标题建立 dest 才能页内跳转，需要时再补。

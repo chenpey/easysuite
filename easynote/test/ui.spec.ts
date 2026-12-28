@@ -2979,6 +2979,29 @@ test('desktop export configures and downloads a structured PDF', async ({ page }
   await expect(page.getByRole('status')).toHaveText('PDF 已下载');
 });
 
+test('exported PDF keeps todo checkbox state distinguishable', async ({ page }) => {
+  await page.goto('/');
+  await newNote(page, `PDF待办-${randomUUID().slice(0, 6)}`, '- [ ] 未完成待办\n- [x] 已完成待办');
+  await page.getByRole('button', { name: '导出当前笔记为 PDF' }).click();
+  const exportDialog = page.getByRole('dialog');
+  const preview = exportDialog.getByRole('region', { name: 'PDF 分页预览' });
+  await expect(preview.getByRole('img', { name: 'PDF 第 1 页' })).toBeVisible({ timeout: 20_000 });
+  const downloadPromise = page.waitForEvent('download');
+  await exportDialog.getByRole('button', { name: '导出 PDF', exact: true }).click();
+  const pdf = await readFile((await (await downloadPromise).path())!);
+  const { getDocument } = await import('pdfjs-dist/legacy/build/pdf.mjs');
+  const pdfDocument = await getDocument({ data: new Uint8Array(pdf) }).promise;
+  let pdfText = '';
+  for (let pageNumber = 1; pageNumber <= pdfDocument.numPages; pageNumber++) {
+    const textContent = await (await pdfDocument.getPage(pageNumber)).getTextContent();
+    pdfText += textContent.items.map((item) => 'str' in item ? item.str : '').join('');
+  }
+  await pdfDocument.destroy();
+  // NotoSansSC 不含 ☐/☒，缺字框会让两种状态在 PDF 里长得一样；□/■ 必须在导出文本里能区分。
+  expect(pdfText).toMatch(/□\s*未完成待办/u);
+  expect(pdfText).toMatch(/■\s*已完成待办/u);
+});
+
 test('mobile browsers receive a real PDF through share or download', async ({ page }) => {
   const title = `移动/PDF:${randomUUID().slice(0, 6)}`;
   const content = [

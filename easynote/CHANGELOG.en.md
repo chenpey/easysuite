@@ -2,6 +2,11 @@
 
 Full release history. The latest release is summarized in the [README](README.md).
 
+## 1.7.3 (2026-12-28)
+
+- Fix todo items in exported PDFs being indistinguishable between open and done: the export replaced checkboxes with the `☐` / `☒` characters, but the embedded NotoSansSC font lacks both glyphs, so either state was drawn as the same missing-glyph box; it now uses the font's own `□` (open) and `■` (done).
+- New UI regression test extracts text from the exported PDF with pdfjs and asserts the two todo states remain distinguishable. Other export behaviour and data structures are unchanged.
+
 ## 1.7.2 (2026-12-15)
 
 - Remove the two unused Cloudflare setup screenshots under `docs/img/cloudflare/`, which were no longer referenced by any document or code. Features and deployment are unchanged.

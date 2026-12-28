@@ -167,8 +167,8 @@ ${UPDATE_CSS}
 .cfr-steps { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 6px; font-size: 12px; line-height: 1.5; }
 .cfr-steps li { margin: 0; }
 .cfr-links { display: flex; flex-wrap: wrap; gap: 12px; }
-.cfr-link { align-self: flex-start; font-size: 12px; line-height: 1.5; color: var(--dsw-alias-brand-primary); text-decoration: none; }
-.cfr-link:hover { text-decoration: underline; }
+.cfr-link { align-self: flex-start; font-size: 12px; line-height: 1.5; font-weight: 500; color: var(--dsw-alias-link); text-decoration: none; }
+.cfr-link:hover, .cfr-link:focus-visible { text-decoration: underline dotted; text-underline-offset: 3px; }
 @media (max-width: 520px) { .cfr-panel { padding: 0 12px; } .cfr-actions { flex-direction: column; align-items: stretch; } .cfr-button { width: 100%; } }
 `
 

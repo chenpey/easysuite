@@ -318,43 +318,37 @@ test('the hostname hint follows the edited hostname: equivalent spellings stay t
   assert.equal(hintText(), 'publicHostnameHint')
 })
 
-test('clearing a stored tunnel token is disabled while enabled and available otherwise', async () => {
-  const page = await mountSettings(serverState({
-    enabled: true,
-    teamDomain: 'https://team.cloudflareaccess.com',
-    audience: 'aud-1',
-    tokenSource: 'stored',
-  }))
-  const clearButton = () => findElement(page.tree, (node) => node.type === 'button' && node.props.children === 'clearToken')
-  let button = clearButton()
-  assert.ok(button); assert.equal(button.props.disabled, true)
-  const hint = findElement(page.tree, (node) => node.props?.id === button.props['aria-describedby'])
-  assert.equal(hint.props.children, 'clearTokenEnabled')
-  button.props.onClick()
-  await page.settle()
-  assert.equal(page.fetchCalls.filter((call) => call.method === 'POST').length, 0)
-  await page.changeText('cfr-public-hostname', 'other.dsh.example.com')
-  button = clearButton()
-  assert.equal(button.props.disabled, true); assert.equal(findElement(page.tree, (node) => node.props?.id === button.props['aria-describedby']).props.children, 'clearTokenDirty')
-  const state = serverState({ enabled: false, tokenSource: 'stored' })
-  const local = await mountSettings(state)
-  const clear = findElement(local.tree, (node) => node.type === 'button' && node.props.children === 'clearToken')
-  assert.equal(clear.props.disabled, false)
-  clear.props.onClick()
-  await local.settle()
-  const posts = local.fetchCalls.filter((call) => call.method === 'POST')
-  assert.equal(posts.length, 1); assert.equal(posts[0].url, CONFIG_URL); assert.equal(posts[0].body.clearTunnelToken, true); assert.equal(posts[0].body.config.enabled, false)
-  assert.equal(posts[0].body.config.publicHostname, 'dsh.example.com')
-  assert.equal(Object.hasOwn(posts[0].body, 'apiToken'), false)
-  const probe = await mountSettings(serverState({ enabled: true, tokenSource: 'stored' }), { useDictionary: true, locale: 'zh' })
-  assert.match(probe.dictionaries.zh.clearTokenEnabled, /「停用」/)
-  assert.doesNotMatch(probe.dictionaries.zh.clearTokenEnabled, /「保存」|放弃修改|启用远程访问|取消勾选/)
-  assert.match(probe.dictionaries.en.clearTokenEnabled, /“Disable”/)
-  assert.doesNotMatch(probe.dictionaries.en.clearTokenEnabled, /Enable remote access|Discard|\bSave\b/)
-  assert.match(probe.dictionaries.zh.clearTokenDirty, /自动配置并启用/)
-  assert.doesNotMatch(probe.dictionaries.zh.clearTokenDirty, /「保存」|放弃/)
-  assert.match(probe.dictionaries.en.clearTokenDirty, /Configure and enable/)
-  assert.doesNotMatch(probe.dictionaries.en.clearTokenDirty, /Discard|\bSave\b/)
+test('a stored tunnel token has no standalone clear action; cleanup remains the only credential-clearing flow', async () => {
+  const assertNoClearControl = (mount) => {
+    const { zh, en } = mount.dictionaries
+    for (const key of ['clearToken', 'clearTokenConfirm', 'clearTokenDirty', 'clearTokenEnabled', 'tokenCleared']) {
+      assert.equal(Object.hasOwn(zh, key), false, `zh still ships ${key}`)
+      assert.equal(Object.hasOwn(en, key), false, `en still ships ${key}`)
+    }
+    const labels = []
+    const collect = (node) => {
+      if (node === null || node === undefined || typeof node !== 'object') return
+      if (typeof node.type === 'function') return collect(node.type(node.props))
+      if (node.type === 'button') labels.push(node.props.children)
+      const children = node.props?.children
+      for (const child of Array.isArray(children) ? children : [children]) collect(child)
+    }
+    collect(mount.tree)
+    assert.deepEqual(labels, [zh.provision, zh.disable, zh.cleanup])
+    assert.equal(findElement(mount.tree, (node) => node.type === 'button' && /清除已保存|Clear saved/i.test(String(node.props.children))), undefined)
+    assert.equal(findElement(mount.tree, (node) => node.props?.id === 'cfr-clear-token-hint'), undefined)
+  }
+  const enabled = await mountSettings(serverState({ enabled: true, tokenSource: 'stored' }), { useDictionary: true, locale: 'zh' })
+  assertNoClearControl(enabled)
+  const disablePosts = await enabled.clickDisable()
+  assert.equal(disablePosts.length, 1); assert.equal(disablePosts[0].url, CONFIG_URL)
+  assert.equal(Object.hasOwn(disablePosts[0].body, 'clearTunnelToken'), false)
+  const local = await mountSettings(serverState({ enabled: false, tokenSource: 'stored' }), { useDictionary: true, locale: 'zh' })
+  assertNoClearControl(local)
+  assert.equal(local.fetchCalls.filter((call) => call.method === 'POST').length, 0)
+  const cleanupPosts = await local.clickCleanup()
+  assert.equal(cleanupPosts.length, 1); assert.equal(cleanupPosts[0].url, CLEANUP_URL)
+  assert.equal(local.fetchCalls.filter((call) => call.method === 'POST').some((call) => call.body?.clearTunnelToken === true), false)
 })
 
 test('停用 posts the saved server snapshot with enabled:false and never the draft inputs', async () => {
@@ -430,7 +424,7 @@ test('read-only pages disable the bottom actions and keep the local-origin hint'
     canSave: false,
   }), { useDictionary: true, locale: 'zh', postResponse: async () => jsonResponse(serverState({ enabled: false })) })
   const zh = page.dictionaries.zh
-  for (const label of [zh.provision, zh.disable, zh.cleanup, zh.clearToken]) {
+  for (const label of [zh.provision, zh.disable, zh.cleanup]) {
     const button = findElement(page.tree, (node) => node.type === 'button' && node.props.children === label)
     assert.ok(button, label)
     assert.equal(button.props.disabled, true, label)
@@ -1338,18 +1332,13 @@ test('a config load that never resolves times out after 30s, aborts the GET, and
 test('destructive actions fail closed when window.confirm is unavailable or does not return true', async () => {
   const stored = serverState({ enabled: false, publicHostname: 'dsh.example.com', apiTokenConfigured: true, tokenSource: 'stored' })
   const page = await mountSettings(stored, { noConfirm: true })
-  const clearToken = findElement(page.tree, (node) => node.type === 'button' && node.props.children === 'clearToken')
-  assert.ok(clearToken)
   assert.equal(findElement(page.tree, (node) => node.type === 'button' && node.props.children === '清除已保存的 API Token'), undefined)
-  clearToken.props.onClick()
-  await page.settle()
+  assert.equal(findElement(page.tree, (node) => node.type === 'button' && node.props.children === 'clearToken'), undefined)
   await page.clickCleanup()
   assert.equal(page.confirmCalls.length, 0)
   assert.equal(page.fetchCalls.filter((call) => call.method === 'POST').length, 0)
   const truthy = await mountSettings(stored, { confirm: () => 'yes' })
-  const truthyClear = findElement(truthy.tree, (node) => node.type === 'button' && node.props.children === 'clearToken')
-  truthyClear.props.onClick()
-  await truthy.settle()
+  await truthy.clickCleanup()
   assert.equal(truthy.fetchCalls.filter((call) => call.method === 'POST').length, 0)
 })
 

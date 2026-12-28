@@ -28,7 +28,6 @@ window.__ModuleLoader__.load({
       loading: '正在读取配置…',
       loadFailed: '读取配置失败',
       retry: '重试',
-      tokenCleared: '已清除保存在 DSH Credentials 中的 Tunnel Token。',
       clockSkewInvalid: '时钟偏差必须是 0–120 之间的数字。',
       saveFailed: '保存失败',
       sectionGuide: '快速开始',
@@ -54,10 +53,6 @@ window.__ModuleLoader__.load({
       provisionFailed: '自动配置失败',
       publicHostname: '公网主机名（Public hostname）',
       publicHostnameHint: '推荐使用 dsh.你的域名，例如 dsh.example.com。留空时，如果 Token 只可访问一个 Zone，自动配置会使用 dsh.<该 Zone>。与 Access 的 Public hostname 相同；也可以粘贴 https://dsh.example.com。',
-      clearToken: '清除已保存的 Token',
-      clearTokenConfirm: '只清除保存在 DSH Credentials 中的 Tunnel Token？其它配置不会改变。',
-      clearTokenDirty: '请先用「自动配置并启用」提交输入修改，或先清空输入框，才能清除已保存的 Tunnel Token。',
-      clearTokenEnabled: '当前已启用 token 模式。请先点击下方「停用」，再清除已保存的 Token；清除本身不会修改其它配置。',
       hostTrusted: 'DSH 已信任这个主机名。',
       hostAutoTrust: '配置并启用时会自动把该主机名加入 DSH 的 connection.trustedHosts。',
       readOnlyRemote: '当前页面经 Cloudflare 公网域名访问，配置为只读。请在本机 DSH 页面修改并启用：',
@@ -66,7 +61,7 @@ window.__ModuleLoader__.load({
       disable: '停用',
       disabling: '正在停用…',
       disabledDone: '已停用远程访问；已保存的凭据与 Cloudflare 云端资源保持不变。',
-      cleanupNeedsHostname: '当前没有有效的已保存公网主机名，无法删除 Cloudflare 资源；可使用「停用」；已保存在 DSH Credentials 中的 Tunnel Token 也可单独清除。',
+      cleanupNeedsHostname: '当前没有有效的已保存公网主机名，无法删除 Cloudflare 资源；可使用「停用」。',
       cleanupHint: '「停用」只暂停远程访问，保留已保存的凭据（Tunnel Token 与 API Token）与 Cloudflare 云端资源；「停用并清理」会清除本地保存的凭据，并始终删除已保存主机名对应的 Access 应用、DNS CNAME 与 ingress 规则（共享 Tunnel 保留），此操作不可恢复。',
       cleanup: '停用并清理',
       cleaning: '正在清理…',
@@ -86,7 +81,6 @@ window.__ModuleLoader__.load({
       loading: 'Loading configuration…',
       loadFailed: 'Could not load the configuration',
       retry: 'Retry',
-      tokenCleared: 'Cleared the Tunnel token stored in DSH Credentials.',
       clockSkewInvalid: 'Clock skew must be a number between 0 and 120.',
       saveFailed: 'Save failed',
       sectionGuide: 'Quick start',
@@ -112,10 +106,6 @@ window.__ModuleLoader__.load({
       provisionFailed: 'Automatic setup failed',
       publicHostname: 'Public hostname',
       publicHostnameHint: 'We recommend dsh.your-domain, for example dsh.example.com. Leave it empty and, when the token can access exactly one zone, setup uses dsh.<that zone>. It matches the Access Public hostname; a full URL also works.',
-      clearToken: 'Clear saved token',
-      clearTokenConfirm: 'Clear only the Tunnel token stored in DSH Credentials? Other settings will not change.',
-      clearTokenDirty: 'Submit your input changes with “Configure and enable”, or clear the inputs first, before clearing the saved Tunnel Token.',
-      clearTokenEnabled: 'Remote access is enabled in token mode. Click “Disable” below first, then clear the saved Token. Clearing the token itself does not change other settings.',
       hostTrusted: 'DSH already trusts this hostname.',
       hostAutoTrust: 'Configuring and enabling remote access adds this hostname to DSH connection.trustedHosts.',
       readOnlyRemote: 'This page is read-only because it is served through the public Cloudflare hostname. Configure and enable from a local DSH page:',
@@ -124,7 +114,7 @@ window.__ModuleLoader__.load({
       disable: 'Disable',
       disabling: 'Disabling…',
       disabledDone: 'Remote access is disabled; saved credentials and Cloudflare resources are unchanged.',
-      cleanupNeedsHostname: 'No valid saved public hostname is available to delete Cloudflare resources for; use “Disable”. A Tunnel Token stored in DSH Credentials can also be cleared on its own.',
+      cleanupNeedsHostname: 'No valid saved public hostname is available to delete Cloudflare resources for; use “Disable”.',
       cleanupHint: '“Disable” only pauses remote access and keeps the saved credentials (Tunnel Token and API Token) and Cloudflare resources. “Disable & cleanup” clears locally stored credentials and always deletes the Access application, DNS CNAME and ingress rule for the saved hostname (the shared Tunnel is kept); it cannot be undone.',
       cleanup: 'Disable & cleanup',
       cleaning: 'Cleaning up…',
@@ -381,7 +371,6 @@ ${UPDATE_CSS}
       const [loadError, setLoadError] = useState('')
       const [disabling, setDisabling] = useState(false)
       const [provisioning, setProvisioning] = useState(false)
-      const [clearing, setClearing] = useState(false)
       const [cleaningUp, setCleaningUp] = useState(false)
       const [notice, setNotice] = useState(null)
       const actionLock = useRef(false)
@@ -417,7 +406,6 @@ ${UPDATE_CSS}
         actionLock.current = false
         setDisabling(false)
         setProvisioning(false)
-        setClearing(false)
         setCleaningUp(false)
       }, [])
 
@@ -587,15 +575,11 @@ ${UPDATE_CSS}
       }
 
       const readOnly = server.canSave === false
-      const configDirty = JSON.stringify(configFromForm(form, identitiesText, clockSkewText)) !== JSON.stringify(snapshotFromServer(server.config))
-      const dirty = configDirty || apiTokenInput.trim() !== ''
       const savedHostname = comparableHostname(server.config.publicHostname)
       const cleanupTarget = isUsableSavedHostname(savedHostname) ? savedHostname : ''
       const apiTokenConfigured = server.apiTokenConfigured === true
       const apiTokenMissing = !apiTokenConfigured && apiTokenInput.trim() === ''
-      const disabled = readOnly || disabling || provisioning || clearing || cleaningUp
-      const tokenClearBlocked = server.config.enabled === true
-      const clearTokenHint = dirty ? 'clearTokenDirty' : tokenClearBlocked ? 'clearTokenEnabled' : undefined
+      const disabled = readOnly || disabling || provisioning || cleaningUp
       const patchForm = (field, value) => {
         setForm((prev) => ({ ...prev, [field]: value }))
       }
@@ -724,15 +708,6 @@ ${UPDATE_CSS}
         } finally {
           write.finish()
         }
-      }
-
-      const clearSavedToken = () => {
-        if (disabled || clearing || dirty || tokenClearBlocked || actionLock.current) return
-        if (!confirmDestructive(t('clearTokenConfirm'))) return
-        void submit(
-          { config: snapshotFromServer(server.config), clearTunnelToken: true },
-          { setBusy: setClearing, successText: t('tokenCleared') },
-        )
       }
 
       const disableRemote = () => {
@@ -887,21 +862,6 @@ ${UPDATE_CSS}
               : null,
           ),
         ),
-        server.tokenSource === 'stored'
-          ? h('div', { className: 'cfr-actions' },
-            h('button', {
-              type: 'button',
-              className: 'cfr-button cfr-button-secondary',
-              disabled: disabled || clearing || dirty || tokenClearBlocked,
-              title: clearTokenHint === undefined ? undefined : t(clearTokenHint),
-              'aria-describedby': clearTokenHint === undefined ? undefined : 'cfr-clear-token-hint',
-              onClick: clearSavedToken,
-            }, t('clearToken')),
-            clearTokenHint === undefined
-              ? null
-              : h('p', { className: 'cfr-hint', id: 'cfr-clear-token-hint' }, t(clearTokenHint)),
-          )
-          : null,
         h('section', { className: 'cfr-section', 'aria-labelledby': 'cfr-cleanup-heading' },
           h('h4', { className: 'cfr-section-title', id: 'cfr-cleanup-heading' }, t('sectionCleanup')),
           h('div', { className: 'cfr-panel' },

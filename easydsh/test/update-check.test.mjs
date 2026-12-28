@@ -84,59 +84,61 @@ test('createUpdateChecker caches within the TTL, re-fetches after it, and refres
   assert.equal(fetches, 3)
 })
 
-test('failed checks expire after the failure TTL while successful checks keep the full TTL', async () => {
-  const failureClock = fixedClock(1_000)
-  let failureFetches = 0
-  const failing = createUpdateChecker({
-    ttlMs: 600_000,
-    failureTtlMs: 60_000,
-    now: failureClock.now,
-    readLocalVersion: () => '0.10.8',
-    fetch: async () => { failureFetches += 1; return { ok: false, status: 500 } },
-  })
-  const firstFailure = await failing.check()
-  assert.equal(failureFetches, 1)
-  assert.equal(typeof firstFailure.error, 'string')
-  failureClock.advance(59_000)
-  assert.deepEqual(await failing.check(), firstFailure, 'a failure stays cached inside the failure TTL')
-  assert.equal(failureFetches, 1)
-  failureClock.advance(1_000)
-  const retried = await failing.check()
-  assert.equal(failureFetches, 2, 'a failure re-fetches once the failure TTL has passed')
-  assert.equal(retried.checkedAt, 61_000)
-  failureClock.advance(1_000)
-  const refreshed = await failing.check({ refresh: true })
-  assert.equal(failureFetches, 3, 'refresh still bypasses a cached failure')
-  assert.equal(refreshed.checkedAt, 62_000)
+test('successful and failed checks are both cached for the TTL and re-fetched after it', async () => {
+  const scenarios = [
+    { name: 'success', fetch: async () => manifestResponse('0.11.0') },
+    { name: 'failure', fetch: async () => ({ ok: false, status: 500 }) },
+  ]
+  for (const scenario of scenarios) {
+    const clock = fixedClock(1_000)
+    let fetches = 0
+    const checker = createUpdateChecker({
+      ttlMs: 60_000,
+      now: clock.now,
+      readLocalVersion: () => '0.10.8',
+      fetch: async () => { fetches += 1; return scenario.fetch() },
+    })
+    const first = await checker.check()
+    assert.equal(fetches, 1, scenario.name)
+    if (scenario.name === 'failure') assert.equal(typeof first.error, 'string')
+    else assert.equal(first.latest, '0.11.0')
+    clock.advance(59_000)
+    assert.deepEqual(await checker.check(), first, `${scenario.name}: stays cached inside the TTL`)
+    assert.equal(fetches, 1, scenario.name)
+    clock.advance(2_000)
+    const retried = await checker.check()
+    assert.equal(fetches, 2, `${scenario.name}: re-fetches once the TTL has passed`)
+    assert.equal(retried.checkedAt, 62_000, scenario.name)
+    clock.advance(1_000)
+    const refreshed = await checker.check({ refresh: true })
+    assert.equal(fetches, 3, `${scenario.name}: refresh bypasses the cache`)
+    assert.equal(refreshed.checkedAt, 63_000, scenario.name)
+  }
+})
 
-  const successClock = fixedClock(1_000)
-  let successFetches = 0
-  const succeeding = createUpdateChecker({
-    ttlMs: 600_000,
-    failureTtlMs: 60_000,
-    now: successClock.now,
-    readLocalVersion: () => '0.10.8',
-    fetch: async () => { successFetches += 1; return manifestResponse('0.11.0') },
-  })
-  const firstSuccess = await succeeding.check()
-  successClock.advance(120_000)
-  assert.deepEqual(await succeeding.check(), firstSuccess, 'a successful answer is not re-fetched at the failure TTL')
-  assert.equal(successFetches, 1)
-
-  const defaultClock = fixedClock(1_000)
-  let defaultFetches = 0
-  const defaultFailureTtl = createUpdateChecker({
-    now: defaultClock.now,
-    readLocalVersion: () => '0.10.8',
-    fetch: async () => { defaultFetches += 1; throw new Error('offline') },
-  })
-  await defaultFailureTtl.check()
-  defaultClock.advance(59_000)
-  await defaultFailureTtl.check()
-  assert.equal(defaultFetches, 1, 'the default failure TTL keeps a failure cached for under a minute')
-  defaultClock.advance(2_000)
-  await defaultFailureTtl.check()
-  assert.equal(defaultFetches, 2, 'the default failure TTL expires after about a minute')
+test('the default TTL is one minute for both successful and failed checks', async () => {
+  const scenarios = [
+    { name: 'success', fetch: async () => manifestResponse('0.11.0') },
+    { name: 'failure', fetch: async () => { throw new Error('offline') } },
+  ]
+  for (const scenario of scenarios) {
+    const clock = fixedClock(1_000)
+    let fetches = 0
+    const checker = createUpdateChecker({
+      now: clock.now,
+      readLocalVersion: () => '0.10.8',
+      fetch: async () => { fetches += 1; return scenario.fetch() },
+    })
+    const first = await checker.check()
+    assert.equal(fetches, 1, scenario.name)
+    clock.advance(59_000)
+    assert.deepEqual(await checker.check(), first, `${scenario.name}: the default TTL caches for under a minute`)
+    assert.equal(fetches, 1, scenario.name)
+    clock.advance(2_000)
+    const retried = await checker.check()
+    assert.equal(fetches, 2, `${scenario.name}: the default TTL expires after about a minute`)
+    assert.equal(retried.checkedAt, 62_000, scenario.name)
+  }
 })
 
 test('createUpdateChecker degrades every failure to a cached, non-throwing silent answer', async () => {

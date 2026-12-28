@@ -1208,8 +1208,7 @@ function assertDnsAvailable(hostname, records, target) {
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 var UPDATE_MANIFEST_URL = "https://raw.githubusercontent.com/chenpey/easysuite/main/easydsh/package.json";
-var DEFAULT_TTL_MS = 10 * 60 * 1e3;
-var FAILURE_TTL_MS = 60 * 1e3;
+var DEFAULT_TTL_MS = 60 * 1e3;
 var DEFAULT_TIMEOUT_MS2 = 5e3;
 var VERSION_RE = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/u;
 function parseVersion(value) {
@@ -1241,7 +1240,6 @@ function shortMessage(error) {
 }
 function createUpdateChecker(internals = {}) {
   const ttlMs = internals.ttlMs ?? DEFAULT_TTL_MS;
-  const failureTtlMs = internals.failureTtlMs ?? FAILURE_TTL_MS;
   const timeoutMs = internals.timeoutMs ?? DEFAULT_TIMEOUT_MS2;
   const manifestUrl = internals.manifestUrl ?? UPDATE_MANIFEST_URL;
   const now = internals.now ?? Date.now;
@@ -1282,10 +1280,7 @@ function createUpdateChecker(internals = {}) {
   return {
     async check(options = {}) {
       const checkedAt = now();
-      if (options?.refresh !== true && cached) {
-        const entryTtlMs = cached.error === void 0 ? ttlMs : failureTtlMs;
-        if (checkedAt - cached.checkedAt < entryTtlMs) return cached;
-      }
+      if (options?.refresh !== true && cached && checkedAt - cached.checkedAt < ttlMs) return cached;
       const result = await probe(checkedAt);
       cached = result;
       return result;

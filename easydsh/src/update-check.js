@@ -13,9 +13,11 @@
  * body, malformed version — degrades to `{ latest: null, hasUpdate: false,
  * error }`, never a throw: a reminder must never turn into an error banner.
  *
- * A successful answer is cached for the full TTL; a failed one is cached for a
- * short failure TTL only, so a transient network or proxy hiccup cannot hide the
- * reminder for ten minutes while repeated failures still stay bounded.
+ * Answers are cached in the Host process for a single short TTL (60 seconds by
+ * default), successful and failed alike: the reminder should appear as soon as a
+ * release is published (raw.githubusercontent.com serves new content right after
+ * the push), and since a page mount issues at most one request, a one-minute TTL
+ * keeps GitHub traffic negligible.
  *
  * Pure Node built-ins only, so the Host admin half and tests can import it
  * without Cordis or any Host service.
@@ -26,12 +28,11 @@ import { fileURLToPath } from 'node:url'
 export const UPDATE_MANIFEST_URL = 'https://raw.githubusercontent.com/chenpey/easysuite/main/easydsh/package.json'
 
 // The settings page checks once per mount, so the Host-side cache only has to
-// absorb page reloads / reopened pages; ten minutes keeps GitHub traffic tiny
-// while a fresh release still shows up in the same work session.
-const DEFAULT_TTL_MS = 10 * 60 * 1000
-// 成功结果保留完整 TTL；失败结果只短缓存，避免瞬时抖动把提醒藏住 10 分钟，
-// 同时重复失败仍有界。
-const FAILURE_TTL_MS = 60 * 1000
+// absorb page reloads / reopened pages. The reminder should show up right after
+// a release is published (raw.githubusercontent.com serves new content right
+// after the push), and one request per mount makes a one-minute TTL negligible.
+// 如需更短或更长，只调这一个常量。
+const DEFAULT_TTL_MS = 60 * 1000
 // A settings page must render immediately: the reminder is strictly background,
 // so the manifest request is dropped rather than left to hang the response.
 const DEFAULT_TIMEOUT_MS = 5000
@@ -83,19 +84,17 @@ function shortMessage(error) {
  * Build one update checker over its injected boundaries.
  *
  * `internals`: `fetch` (default `globalThis.fetch`, resolved per call so a host
- * or test can swap it), `now` (default `Date.now`), `ttlMs`, `failureTtlMs`,
+ * or test can swap it), `now` (default `Date.now`), `ttlMs` (default 60 seconds),
  * `manifestUrl`, `timeoutMs`, `readLocalVersion`.
  *
  * `check({ refresh })` returns `{ current, latest, hasUpdate, checkedAt, error? }`.
- * Answers are cached on this instance: a successful one for `ttlMs`, a failed
- * one (carrying `error`) for `failureTtlMs`. That way a briefly offline Host
- * neither re-asks GitHub on every page mount nor loses a cached "no update"
- * answer, while a transient failure expires quickly enough to retry;
- * `{ refresh: true }` bypasses and rewrites either cache entry.
+ * Answers are cached on this instance for `ttlMs` (60 seconds by default),
+ * successful and failed (carrying `error`) alike, so a briefly offline Host
+ * neither re-asks GitHub on every page mount nor loses a cached answer;
+ * `{ refresh: true }` bypasses and rewrites the cache entry.
  */
 export function createUpdateChecker(internals = {}) {
   const ttlMs = internals.ttlMs ?? DEFAULT_TTL_MS
-  const failureTtlMs = internals.failureTtlMs ?? FAILURE_TTL_MS
   const timeoutMs = internals.timeoutMs ?? DEFAULT_TIMEOUT_MS
   const manifestUrl = internals.manifestUrl ?? UPDATE_MANIFEST_URL
   const now = internals.now ?? Date.now
@@ -143,10 +142,7 @@ export function createUpdateChecker(internals = {}) {
   return {
     async check(options = {}) {
       const checkedAt = now()
-      if (options?.refresh !== true && cached) {
-        const entryTtlMs = cached.error === undefined ? ttlMs : failureTtlMs
-        if (checkedAt - cached.checkedAt < entryTtlMs) return cached
-      }
+      if (options?.refresh !== true && cached && checkedAt - cached.checkedAt < ttlMs) return cached
       const result = await probe(checkedAt)
       cached = result
       return result

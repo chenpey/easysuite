@@ -1,6 +1,6 @@
 {
   "name": "easydsh",
-  "version": "0.11.1",
+  "version": "0.11.2",
   "description": "EasyDSH: connect to your DSH remotely. Publishes the local DSH Web UI at a fixed HTTPS hostname through Cloudflare Tunnel + Cloudflare Access so you can open it from your phone, tablet or another computer, with one-click setup, automatic port sync, owner-session identity verification and a managed local cloudflared process.",
   "license": "SEE LICENSE IN LICENSE",
   "type": "module",

@@ -1,6 +1,7 @@
 import { CacheableResponsePlugin } from 'workbox-cacheable-response';
 import { clientsClaim } from 'workbox-core';
-import { cleanupOutdatedCaches, createHandlerBoundToURL, matchPrecache, precacheAndRoute } from 'workbox-precaching';
+import type { WorkboxPlugin } from 'workbox-core/types';
+import { addPlugins, cleanupOutdatedCaches, createHandlerBoundToURL, matchPrecache, precacheAndRoute } from 'workbox-precaching';
 import { NavigationRoute, registerRoute } from 'workbox-routing';
 import { CacheFirst } from 'workbox-strategies';
 import {
@@ -65,9 +66,40 @@ async function shareFallbackResponse(): Promise<Response> {
   });
 }
 
+// The Worker answers unknown paths with index.html (200 text/html), so a request racing a deployment
+// can receive the HTML shell for a hashed script. Scripts and styles must stay scripts and styles:
+// such a response is never precached, and an already cached copy is replaced instead of served.
+function isHtmlShell(pathname: string, response: Response): boolean {
+  const type = (response.headers.get('content-type') ?? '').toLowerCase();
+  if (/\.m?js$/.test(pathname)) return !type.includes('javascript');
+  if (/\.css$/.test(pathname)) return !type.includes('text/css');
+  return false;
+}
+
+const precacheShellGuard: WorkboxPlugin = {
+  async cacheWillUpdate({ request, response }) {
+    if (!response || response.status >= 400) return null;
+    return isHtmlShell(new URL(request.url).pathname, response) ? null : response;
+  },
+  async cachedResponseWillBeUsed({ cacheName, cachedResponse, event, request }) {
+    if (!cachedResponse) return undefined;
+    const pathname = new URL(request.url).pathname;
+    if (!isHtmlShell(pathname, cachedResponse)) return cachedResponse;
+    // During install, hand back to Workbox's own install step so a still-bad response fails the install.
+    if (event.type === 'install') return undefined;
+    const fresh = await fetch(pathname);
+    if (fresh.ok && !isHtmlShell(pathname, fresh)) {
+      const cache = await caches.open(cacheName);
+      await cache.put(request, fresh.clone());
+    }
+    return fresh;
+  },
+};
+
 self.skipWaiting();
 clientsClaim();
 cleanupOutdatedCaches();
+addPlugins([precacheShellGuard]);
 precacheAndRoute(self.__WB_MANIFEST);
 
 // PDF export needs these before the first export; keeping them out of the precache avoids downloading

@@ -423,8 +423,44 @@ test('PWA metadata, install action, app-shell cache and API exclusion work', asy
 
   await context.setOffline(true);
   await page.reload({ waitUntil: 'domcontentloaded' });
-  await expect(page.getByRole('heading', { name: 'EasyNote' })).toBeVisible();
+  // The cached session can boot straight into the workspace, so accept either shell the app renders offline.
+  await expect(page.locator('.app-shell, .login-brand')).toBeVisible();
   await context.setOffline(false);
+});
+
+test('a precached chunk replaced by the HTML shell is refetched instead of breaking startup', async ({ page }) => {
+  await page.goto('/');
+  await expect.poll(() => page.evaluate(() => Boolean(navigator.serviceWorker.controller))).toBe(true);
+  // The Worker answers unknown paths with index.html (200 text/html), so a deploy-time race can cache
+  // the HTML shell under a hashed module URL.
+  const poisoned = await page.evaluate(async () => {
+    for (const name of await caches.keys()) {
+      const cache = await caches.open(name);
+      for (const request of await cache.keys()) {
+        if (/\/assets\/index-[^/]+\.js$/.test(new URL(request.url).pathname)) {
+          await cache.put(request, new Response('<!doctype html><title>shell</title>', {
+            status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' },
+          }));
+          return request.url;
+        }
+      }
+    }
+    return '';
+  });
+  expect(poisoned).not.toBe('');
+  const pageErrors: string[] = [];
+  page.on('pageerror', (error) => pageErrors.push(String(error)));
+  await page.reload({ waitUntil: 'load' });
+  await expect(page.getByRole('button', { name: '新建笔记', exact: true }).first()).toBeVisible();
+  expect(pageErrors).toEqual([]);
+  const healedType = await page.evaluate(async (url) => {
+    for (const name of await caches.keys()) {
+      const response = await (await caches.open(name)).match(url);
+      if (response) return response.headers.get('content-type') ?? '';
+    }
+    return '';
+  }, poisoned);
+  expect(healedType).toContain('javascript');
 });
 
 test('system share of a page link becomes a new note and reports unsupported files', async ({ page }) => {

@@ -2,6 +2,12 @@
 
 Full release history. The latest release is summarized in the [README](README.md).
 
+## 1.8.2 (2026-12-29)
+
+- Fix an intermittent "the site won't open after a deploy" failure whose console reports `Failed to load module script … text/html`: Cloudflare's SPA fallback answers missing files with `index.html` (200 `text/html`), and after the Vite 8 upgrade a new service worker racing a deployment could precache that HTML under a hashed chunk URL (hashed files are never refetched). Precache now refuses script/style responses with the wrong content type (the install fails, the old version keeps serving and retries later), and a poisoned cache entry is refetched and repaired when read.
+- Stabilise an existing UI assertion: the offline reload no longer relies on a sub-50 ms boot splash (a cached session opens the workspace directly) and instead accepts either offline shell.
+- No functional, API or data changes.
+
 ## 1.8.1 (2026-12-29)
 
 - Fix the deprecated `glob` warning during dependency installation: `workbox-build` (pulled in by `vite-plugin-pwa`) still declares `glob ^11`, while glob 11–13 are now marked deprecated; restore the `overrides` entry pointing `workbox-build`'s `glob` at the non-deprecated `15.0.18`, so `npm ci` no longer prints the deprecation notice.

@@ -2,6 +2,12 @@
 
 完整历史记录。最近一次更新见 [README](README.md)。
 
+## 1.8.2 更新说明（2026-12-29）
+
+- 修复部署后偶发「页面打不开、控制台报 `Failed to load module script … text/html`」：Cloudflare 的 SPA 回退会把缺失文件请求返回为 `index.html`（200、`text/html`），升级到 Vite 8 后新 Service Worker 在部署传播窗口做预缓存时可能把这份 HTML 当成带 hash 的脚本永久缓存（hash 文件不再回源）；现预缓存遇到脚本/样式的 content-type 不符会拒绝缓存（安装失败、旧版本继续服务、下次重试），读取阶段命中已污染条目时回源取正确响应并修复缓存。
+- 顺带稳定一处既有 UI 断言：离线重载后不再依赖不足 50 ms 的启动过渡画面（有离线会话缓存时会直接进入工作区），改为断言两种离线壳之一可见。
+- 功能、接口与数据无变化。
+
 ## 1.8.1 更新说明（2026-12-29）
 
 - 修复安装依赖时的 `glob` 弃用告警：`vite-plugin-pwa` 依赖的 `workbox-build` 仍声明 `glob ^11`，而 `glob` 11–13 已被标记弃用；恢复 `overrides`，把 `workbox-build` 的 `glob` 指向未弃用的 `15.0.18`，`npm ci` 不再输出弃用提示。

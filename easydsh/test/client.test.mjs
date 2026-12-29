@@ -1362,7 +1362,7 @@ test('the single bundle Settings registration renders the update banner with the
   assert.match(banner.props.children, /0\.10\.8/)
   assert.match(banner.props.children, /easydsh-update/)
   const [bannerIntro, bannerCommand] = banner.props.children.split('\n')
-  assert.equal(bannerIntro, 'EasyDSH 有新版本 0.11.0（当前 0.10.8）。更新方式不变，在终端运行：')
+  assert.equal(bannerIntro, 'EasyDSH 有新版本 0.11.0（当前 0.10.8），在终端运行下面命令获取更新：')
   assert.equal(bannerCommand, 'dsh plugin --profile desktop exec easydsh-update')
   assert.equal(findElement(page.tree, (node) => node.props?.role === 'alert'), undefined)
   const style = findElement(page.tree, (node) => node.type === 'style')
@@ -1504,8 +1504,8 @@ test('the dictionaries drop the removed controls and never reference them again'
   assert.doesNotMatch(en.provisionTokenFailed, /Save/)
   assert.match(zh.apiTokenHint, /自动配置时存入 DSH Credentials/)
   assert.match(en.apiTokenHint, /configure and enable remote access/)
-  assert.match(zh.updateAvailable, /在终端运行：\ndsh plugin --profile desktop exec easydsh-update$/)
-  assert.match(en.updateAvailable, /terminal:\ndsh plugin --profile desktop exec easydsh-update$/)
+  assert.match(zh.updateAvailable, /（当前 \{current\}），在终端运行下面命令获取更新：\ndsh plugin --profile desktop exec easydsh-update$/)
+  assert.match(en.updateAvailable, /Run the command below in a terminal to get the update:\ndsh plugin --profile desktop exec easydsh-update$/)
 })
 
 test('composer newline button inserts one newline through the composer shell and stays Web-only', async () => {

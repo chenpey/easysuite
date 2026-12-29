@@ -73,6 +73,11 @@
     "workbox-strategies": "^7.4.1",
     "wrangler": "^4.177.0"
   },
+  "overrides": {
+    "workbox-build": {
+      "glob": "^15.0.18"
+    }
+  },
   "allowScripts": {
     "esbuild@0.28.1": true,
     "esbuild@0.28.2": true,

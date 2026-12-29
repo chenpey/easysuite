@@ -1,6 +1,6 @@
 # EasyDSH 远程访问
 
-当前版本：`0.11.12`
+当前版本：`0.11.13`
 
 **在外也能连上自己的 DSH。** EasyDSH 是一个独立的 DSH 插件：把本机 DSH Web UI 经 Cloudflare Tunnel + Access 发布到一个固定 HTTPS 域名，手机、平板或另一台电脑打开浏览器、登录后即可进入自己的 DSH——无需开放入站端口，也不用记随 DSH 启动变化的本地端口。
 

@@ -291,7 +291,7 @@ export async function renderPdfPreviewPages(file: File): Promise<Blob[]> {
     }
     return pages;
   } finally {
-    await document.destroy();
+    await loadingTask.destroy();
   }
 }
 

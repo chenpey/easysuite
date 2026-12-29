@@ -2,6 +2,13 @@
 
 完整历史记录。最近一次更新见 [README](README.md)。
 
+## 1.8.0 更新说明（2026-12-29）
+
+- 全量升级直接依赖到 2026-12 最新稳定版：Vite 8.4（Rolldown 内核）、TypeScript 7.1、pdfjs-dist 6.5、markdown-it 15.2、KaTeX 0.19、lucide-react 1.96、html-to-pdfmake 3.0、node-diff3 4.0、Pele 1.13、Wrangler 4.177 / Miniflare 5.20261217、MCP SDK 2.6 等；`@types/markdown-it` 由 markdown-it 自带类型取代，移除已不需要的 `workbox-build` glob 覆盖。
+- 最低 Node.js 要求由 22.12 上调到 22.19（Wrangler 4.177 与 pdfjs-dist 6 的要求）；README 与初始化/部署脚本的版本检查同步更新。
+- 升级适配仅限等价迁移：Vite 8 代码分块改用 `codeSplitting.groups`（产物分块名与离线缓存策略不变）、pdfjs 6 预览销毁改为 `loadingTask.destroy()`、markdown-it 15 与 pdfjs 6 的类型收紧做最小类型适配。
+- 功能、界面、HTTP 接口、数据库结构与离线存储格式均未变更，无需数据库迁移；现有 D1/R2 与浏览器本地数据可直接沿用。
+
 ## 1.7.3 更新说明（2026-12-28）
 
 - 修复导出 PDF 时待办无法区分未完成与已完成：原先用 `☐` / `☒` 字符替换复选框，但 PDF 内嵌的 NotoSansSC 缺少这两个字形，两种状态都画成同一个缺字方框；现改用该字体自带的 `□`（未完成）与 `■`（已完成）。

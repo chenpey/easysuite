@@ -92,13 +92,15 @@ export default defineConfig({
     // the largest other intentional async vendor chunk is pdfmake (~1.03 MB).
     // Keep Vite's warning useful for application chunks while allowing these.
     chunkSizeWarningLimit: 1100,
-    rollupOptions: {
+    rolldownOptions: {
       output: {
-        manualChunks(id) {
-          if (id.includes('/@codemirror/') || id.includes('/@lezer/')) return 'editor';
-          if (id.includes('/markdown-it/') || id.includes('/dompurify/')) return 'markdown';
-          if (id.includes('/pdfjs-dist/')) return 'pdfjs';
-          if (id.includes('/pdfmake/') || id.includes('/html-to-pdfmake/')) return 'pdfmake';
+        codeSplitting: {
+          groups: [
+            { name: 'editor', test: (id) => id.includes('/@codemirror/') || id.includes('/@lezer/') },
+            { name: 'markdown', test: (id) => id.includes('/markdown-it/') || id.includes('/dompurify/') },
+            { name: 'pdfjs', test: (id) => id.includes('/pdfjs-dist/') },
+            { name: 'pdfmake', test: (id) => id.includes('/pdfmake/') || id.includes('/html-to-pdfmake/') },
+          ],
         },
       },
     },

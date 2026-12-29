@@ -79,7 +79,7 @@ $$x^2 + y^2$$`;
   const parsed = formulas(source);
   assert.equal(parsed.length, 2);
   assert.deepEqual(parsed[0].map, [2, 9]);
-  assert.ok(parsed.every((token) => token.block && token.meta.display));
+  assert.ok(parsed.every((token) => token.block && token.meta!.display));
   assert.match(parsed[0].content, /a &= b/);
   assert.equal(formulas('> $$\n> x^2\n> $$')[0].content, 'x^2');
 });

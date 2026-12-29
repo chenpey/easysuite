@@ -1195,13 +1195,14 @@ test('a note contents directive builds a clickable table of contents', async ({ 
   expect(pdf.subarray(0, 4).toString()).toBe('%PDF');
   // 目录文字确实写进 PDF：每个标题在导出的文本里出现两次（目录一次、正文一次）。
   const { getDocument } = await import('pdfjs-dist/legacy/build/pdf.mjs');
-  const pdfDocument = await getDocument({ data: new Uint8Array(pdf) }).promise;
+  const loadingTask = getDocument({ data: new Uint8Array(pdf) });
+  const pdfDocument = await loadingTask.promise;
   let pdfText = '';
   for (let pageNumber = 1; pageNumber <= pdfDocument.numPages; pageNumber++) {
     const textContent = await (await pdfDocument.getPage(pageNumber)).getTextContent();
     pdfText += textContent.items.map((item) => 'str' in item ? item.str : '').join('');
   }
-  await pdfDocument.destroy();
+  await loadingTask.destroy();
   expect(pdfText.split('第一章').length - 1).toBe(2);
   expect(pdfText.split('回到二级').length - 1).toBe(2);
 });
@@ -2990,13 +2991,14 @@ test('exported PDF keeps todo checkbox state distinguishable', async ({ page }) 
   await exportDialog.getByRole('button', { name: '导出 PDF', exact: true }).click();
   const pdf = await readFile((await (await downloadPromise).path())!);
   const { getDocument } = await import('pdfjs-dist/legacy/build/pdf.mjs');
-  const pdfDocument = await getDocument({ data: new Uint8Array(pdf) }).promise;
+  const loadingTask = getDocument({ data: new Uint8Array(pdf) });
+  const pdfDocument = await loadingTask.promise;
   let pdfText = '';
   for (let pageNumber = 1; pageNumber <= pdfDocument.numPages; pageNumber++) {
     const textContent = await (await pdfDocument.getPage(pageNumber)).getTextContent();
     pdfText += textContent.items.map((item) => 'str' in item ? item.str : '').join('');
   }
-  await pdfDocument.destroy();
+  await loadingTask.destroy();
   // NotoSansSC 不含 ☐/☒，缺字框会让两种状态在 PDF 里长得一样；□/■ 必须在导出文本里能区分。
   expect(pdfText).toMatch(/□\s*未完成待办/u);
   expect(pdfText).toMatch(/■\s*已完成待办/u);

@@ -1,4 +1,4 @@
-import type MarkdownIt from 'markdown-it';
+import type { MarkdownIt } from 'markdown-it';
 
 export const MAX_FORMULA_LENGTH = 10_000;
 
@@ -76,7 +76,7 @@ export function markdownMath(md: MarkdownIt): void {
     const token = tokens[index];
     const tag = token.block ? 'div' : 'span';
     const line = token.map ? ` data-source-line="${token.map[0]}"` : '';
-    return `<${tag} data-math-display="${token.meta.display}"${line}>${md.utils.escapeHtml(token.content)}</${tag}>`;
+    return `<${tag} data-math-display="${token.meta!.display}"${line}>${md.utils.escapeHtml(token.content)}</${tag}>`;
   };
   md.renderer.rules.math_inline = render;
   md.renderer.rules.math_block = render;

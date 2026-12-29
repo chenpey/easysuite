@@ -2,6 +2,13 @@
 
 Full release history. The latest release is summarized in the [README](README.md).
 
+## 1.8.0 (2026-12-29)
+
+- Upgrade every direct dependency to its latest stable 2026-12 release: Vite 8.4 (Rolldown), TypeScript 7.1, pdfjs-dist 6.5, markdown-it 15.2, KaTeX 0.19, lucide-react 1.96, html-to-pdfmake 3.0, node-diff3 4.0, Pele 1.13, Wrangler 4.177 / Miniflare 5.20261217, MCP SDK 2.6 and more; `@types/markdown-it` is replaced by markdown-it's bundled types, and the no-longer-needed `workbox-build` glob override is removed.
+- The minimum Node.js version rises from 22.12 to 22.19 (required by Wrangler 4.177 and pdfjs-dist 6); the README and the version checks in the setup/deploy scripts follow.
+- Upgrade adaptations are equivalent migrations only: Vite 8 code splitting uses `codeSplitting.groups` (chunk names and the offline caching strategy are unchanged), pdfjs 6 preview cleanup uses `loadingTask.destroy()`, and the tighter markdown-it 15 / pdfjs 6 typings need minimal type-only adjustments.
+- Features, UI, HTTP APIs, database schema and offline storage formats are unchanged; no database migration is needed and existing D1/R2 and browser-local data keep working.
+
 ## 1.7.3 (2026-12-28)
 
 - Fix todo items in exported PDFs being indistinguishable between open and done: the export replaced checkboxes with the `☐` / `☒` characters, but the embedded NotoSansSC font lacks both glyphs, so either state was drawn as the same missing-glyph box; it now uses the font's own `□` (open) and `■` (done).

@@ -2,7 +2,7 @@
 
 [简体中文](README.md) | [English](README.en.md)
 
-Current Version: `1.7.3`
+Current Version: `1.8.0`
 
 A self-hosted Markdown note application for individuals and small teams. The frontend is built with React 19 + TypeScript + Vite as an installable PWA; the backend runs on a Cloudflare Worker serving APIs, remote MCP, OAuth, and static assets; D1 stores accounts and notes, R2 stores private images and attachments, a Durable Object broadcasts change signals, and a Cron trigger cleans expired data hourly.
 
@@ -46,7 +46,7 @@ test/           # Miniflare API, Playwright UI, and script tests
 
 ## Quick Start
 
-Requires Node.js 22.12+:
+Requires Node.js 22.19+:
 
 ```bash
 cd easynote

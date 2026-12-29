@@ -393,13 +393,13 @@ renderer.renderer.rules.code_block = (tokens, index) => {
 };
 renderer.renderer.rules.image = (tokens, index) => {
   const token = tokens[index];
-  const src = token.attrGet('src') ?? '';
+  const src = String(token.attrGet('src') ?? '');
   const id = privateImageId(src);
   if (!id) return `<span class="blocked-image">${t('[外部图片未加载]')}</span>`;
   return `<img src="${src}" data-private-image="${id}" alt="${renderer.utils.escapeHtml(token.content)}" loading="lazy" />`;
 };
 renderer.renderer.rules.link_open = (tokens, index, options, _env, self) => {
-  const href = tokens[index].attrGet('href') ?? '';
+  const href = String(tokens[index].attrGet('href') ?? '');
   const id = privateFileId(href);
   if (id) {
     tokens[index].attrSet('data-private-file', id);
@@ -411,8 +411,8 @@ renderer.renderer.rules.link_open = (tokens, index, options, _env, self) => {
   return self.renderToken(tokens, index, options);
 };
 renderer.renderer.rules.footnote_ref = (tokens, index) => {
-  const number = Number(tokens[index].meta.id) + 1;
-  const subId = Number(tokens[index].meta.subId ?? 0);
+  const number = Number(tokens[index].meta!.id) + 1;
+  const subId = Number(tokens[index].meta!.subId ?? 0);
   const reference = subId > 0 ? `${number}:${subId}` : String(number);
   return `<sup><a href="#footnote-${number}" data-footnote-ref="${number}" data-footnote-reference="${reference}">[${reference}]</a></sup>`;
 };
@@ -420,13 +420,13 @@ renderer.renderer.rules.footnote_block_open = () =>
   '<hr data-footnotes-separator>\n<section data-footnotes>\n<ol>\n';
 renderer.renderer.rules.footnote_block_close = () => '</ol>\n</section>\n';
 renderer.renderer.rules.footnote_open = (tokens, index) => {
-  const number = Number(tokens[index].meta.id) + 1;
+  const number = Number(tokens[index].meta!.id) + 1;
   return `<li data-footnote-id="${number}">`;
 };
 renderer.renderer.rules.footnote_close = () => '</li>\n';
 renderer.renderer.rules.footnote_anchor = (tokens, index) => {
-  const number = Number(tokens[index].meta.id) + 1;
-  const subId = Number(tokens[index].meta.subId ?? 0);
+  const number = Number(tokens[index].meta!.id) + 1;
+  const subId = Number(tokens[index].meta!.subId ?? 0);
   const reference = subId > 0 ? `${number}:${subId}` : String(number);
   return ` <a href="#footnote-ref-${reference}" data-footnote-backref="${reference}" aria-label="${t('返回脚注引用')}">↩︎</a>`;
 };

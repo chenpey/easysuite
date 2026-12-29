@@ -9,7 +9,7 @@ Easy Suite is a multi-project repository for cross-device file transfer, self-ho
 <!-- versions:start -->
 | Project | Current Version |
 | --- | --- |
-| [EasyDrop](easydrop/) | `1.6.1` |
+| [EasyDrop](easydrop/) | `1.7.0` |
 | [EasyNote](easynote/) | `1.8.2` |
 | [EasyTest](easytest/) | `0.4.2` |
 | [EasyGSync](easygsync/) | `1.2.6` |
@@ -72,7 +72,7 @@ See [EasyDSH README](easydsh/README.md) for details.
 
 Run project commands inside each project directory:
 
-- **EasyDrop / EasyNote**: Node.js 22+
+- **EasyDrop / EasyNote**: Node.js 22.19+
 - **EasyTest**: Python 3.12 / 3.13 with `uv`
 - **EasyGSync**: Prebuilt single binaries ready to run, or Go 1.26+ to build from source
 - **EasyDSH**: Node.js 22.19+, DSH ≥ `0.3.0-rc.4`, plus local `cloudflared` for remote runtime

@@ -9,7 +9,7 @@ Easy Suite 是一个多项目工具集，包含跨设备文件中转、自托管
 <!-- versions:start -->
 | 项目 | 当前版本 |
 | --- | --- |
-| [EasyDrop](easydrop/) | `1.6.1` |
+| [EasyDrop](easydrop/) | `1.7.0` |
 | [EasyNote](easynote/) | `1.8.2` |
 | [EasyTest](easytest/) | `0.4.2` |
 | [EasyGSync](easygsync/) | `1.2.6` |
@@ -72,7 +72,7 @@ Easy Suite 是一个多项目工具集，包含跨设备文件中转、自托管
 
 各项目命令在对应项目目录内执行：
 
-- **EasyDrop / EasyNote**：Node.js 22+
+- **EasyDrop / EasyNote**：Node.js 22.19+
 - **EasyTest**：Python 3.12 / 3.13，推荐使用 `uv`
 - **EasyGSync**：支持直接下载预编译单文件运行，源码构建需要 Go 1.26+
 - **EasyDSH**：Node.js 22.19+、DSH ≥ `0.3.0-rc.4`，远程运行时另需本机 `cloudflared`

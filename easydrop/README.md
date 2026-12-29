@@ -2,7 +2,7 @@
 
 [简体中文](README.md) | [English](README.en.md)
 
-当前版本：`1.6.1`
+当前版本：`1.7.0`
 
 基于 Cloudflare Workers 的跨设备文本与文件中转站，结合 D1 数据库与私有 R2 对象存储，通过同一 HTTPS 地址在电脑、手机和平板间安全交换内容。
 
@@ -46,7 +46,7 @@
 
 ## 本地运行
 
-需要 Node.js 22+：
+需要 Node.js 22.19+：
 
 ```sh
 cd easydrop

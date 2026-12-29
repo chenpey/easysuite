@@ -2,7 +2,7 @@
 
 [简体中文](README.md) | [English](README.en.md)
 
-Current Version: `1.6.1`
+Current Version: `1.7.0`
 
 A cross-device text and file transfer hub built on Cloudflare Workers, D1, and private R2 storage. Deploy once to exchange content across desktops, phones, and tablets over HTTPS.
 
@@ -46,7 +46,7 @@ A cross-device text and file transfer hub built on Cloudflare Workers, D1, and p
 
 ## Local Development
 
-Requires Node.js 22+:
+Requires Node.js 22.19+:
 
 ```sh
 cd easydrop

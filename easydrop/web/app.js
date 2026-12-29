@@ -68,10 +68,14 @@ const legacyThumbnailFallbackBytes = 8 * 1024 * 1024;
 let retainHistoryRows = false;
 const uploadStorageKey = () => `easydrop/resumable-uploads/v2/${session?.user.id || "anonymous"}`;
 
-if ("serviceWorker" in navigator) {
-  window.addEventListener("load", () => {
-    navigator.serviceWorker.register("/sw.js").catch((error) => console.warn("Service worker registration failed.", error));
-  });
+// Registered only by pages that stay put: the unauthenticated app page redirects
+// to /login, and a worker that claims it first would leave /login uncontrolled.
+function registerServiceWorker() {
+  if (!("serviceWorker" in navigator)) return;
+  const register = () => navigator.serviceWorker.register("/sw.js")
+    .catch((error) => console.warn("Service worker registration failed.", error));
+  if (document.readyState === "complete") register();
+  else window.addEventListener("load", register, { once: true });
 }
 
 class UploadPaused extends Error {}
@@ -390,6 +394,7 @@ function requireMatchingPasswords(passwordId, confirmationId) {
 }
 
 async function initializeAuth() {
+  registerServiceWorker();
   const path = location.pathname;
   const view = path === "/register" ? "register" : path === "/reset-password" ? "reset" : "login";
   for (const name of ["login", "register", "reset"]) $(`${name}-view`).hidden = name !== view;
@@ -1253,6 +1258,7 @@ function updateDeleteAccountVisibility() {
 async function initializeApp() {
   const bootstrap = await api("/api/bootstrap");
   session = bootstrap.session;
+  registerServiceWorker();
   setupPasswordToggles();
   updateDeleteAccountVisibility();
   $("account-tabs").hidden = session.user.role !== "admin";

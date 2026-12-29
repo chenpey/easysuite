@@ -2,6 +2,11 @@
 
 Full release history. The latest release is summarized in the [README](README.md).
 
+## 1.8.1 (2026-12-29)
+
+- Fix the deprecated `glob` warning during dependency installation: `workbox-build` (pulled in by `vite-plugin-pwa`) still declares `glob ^11`, while glob 11–13 are now marked deprecated; restore the `overrides` entry pointing `workbox-build`'s `glob` at the non-deprecated `15.0.18`, so `npm ci` no longer prints the deprecation notice.
+- Only the way the offline precache manifest is generated changes: the 18 precache entries, the offline caching strategy and the output file names stay the same, and there are no functional or data changes.
+
 ## 1.8.0 (2026-12-29)
 
 - Upgrade every direct dependency to its latest stable 2026-12 release: Vite 8.4 (Rolldown), TypeScript 7.1, pdfjs-dist 6.5, markdown-it 15.2, KaTeX 0.19, lucide-react 1.96, html-to-pdfmake 3.0, node-diff3 4.0, Pele 1.13, Wrangler 4.177 / Miniflare 5.20261217, MCP SDK 2.6 and more; `@types/markdown-it` is replaced by markdown-it's bundled types, and the no-longer-needed `workbox-build` glob override is removed.

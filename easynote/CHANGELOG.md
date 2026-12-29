@@ -2,6 +2,11 @@
 
 完整历史记录。最近一次更新见 [README](README.md)。
 
+## 1.8.1 更新说明（2026-12-29）
+
+- 修复安装依赖时的 `glob` 弃用告警：`vite-plugin-pwa` 依赖的 `workbox-build` 仍声明 `glob ^11`，而 `glob` 11–13 已被标记弃用；恢复 `overrides`，把 `workbox-build` 的 `glob` 指向未弃用的 `15.0.18`，`npm ci` 不再输出弃用提示。
+- 只影响离线预缓存清单的生成方式：预缓存条目仍为 18 条、离线缓存策略与产物名不变，功能与数据无变化。
+
 ## 1.8.0 更新说明（2026-12-29）
 
 - 全量升级直接依赖到 2026-12 最新稳定版：Vite 8.4（Rolldown 内核）、TypeScript 7.1、pdfjs-dist 6.5、markdown-it 15.2、KaTeX 0.19、lucide-react 1.96、html-to-pdfmake 3.0、node-diff3 4.0、Pele 1.13、Wrangler 4.177 / Miniflare 5.20261217、MCP SDK 2.6 等；`@types/markdown-it` 由 markdown-it 自带类型取代，移除已不需要的 `workbox-build` glob 覆盖。

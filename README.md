@@ -10,7 +10,7 @@ Easy Suite 是一个多项目工具集，包含跨设备文件中转、自托管
 | 项目 | 当前版本 |
 | --- | --- |
 | [EasyDrop](easydrop/) | `1.6.1` |
-| [EasyNote](easynote/) | `1.8.0` |
+| [EasyNote](easynote/) | `1.8.1` |
 | [EasyTest](easytest/) | `0.4.2` |
 | [EasyGSync](easygsync/) | `1.2.6` |
 | [EasyDSH](easydsh/) | `0.11.11` |

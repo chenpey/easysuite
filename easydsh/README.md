@@ -36,6 +36,7 @@ dsh plugin --profile desktop exec easydsh-uninstall --apply
 - **凭据安全管理**：Cloudflare API Token 与 Tunnel Token 保存在 DSH Credentials（`CLOUDFLARE_API_TOKEN`、`CLOUDFLARE_TUNNEL_TOKEN`），不写入明文配置、不回显、不记日志。
 - **专属设置页**：在 DSH Plugins 里打开 EasyDSH 包详情页的「设置」页签，查看状态、允许身份、端口同步与清理选项；经公网访问时自动启用只读保护。
 - **浏览器输入框换行按钮**：在浏览器里使用 DSH 时，输入框右侧（模型入口与蓝色发送键之间）多一个 32px 的 `↵` 圆钮，点一下在草稿光标处插入一个换行而不发送——手机软键盘的「换行」被 DSH 当作 Enter 直接发送时很好用（DSH 桌面客户端不显示该按钮，物理键盘 Shift+Enter 照旧换行）。
+- **会话菜单永久删除**：在会话右键菜单新增红色「删除会话」，二次确认后永久删除该会话及其子代理/侧边对话历史，不可恢复，删除成功后自动刷新侧边栏列表；手机、平板与电脑浏览器经 Cloudflare Access 远程访问同样可用，适用于 DSH JSONL 会话存储下的未活跃会话；若会话仍在本次 DSH 运行中被占用，请重启 DSH 后再删除。
 - **平滑兼容与可控清理**：支持复用已有 Access 应用、共享 Tunnel 与 DNS 记录；保存与清理内置校验、幂等复用、补偿回滚与精确归属检查，共享 Tunnel 始终保持可用。
 
 完整功能与运维说明见 [远程访问说明](docs/remote-access.md)。

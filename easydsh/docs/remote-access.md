@@ -11,6 +11,7 @@ EasyDSH 是一个用来远程连接 DSH 的插件：把本机 DSH Web UI 发布�
 - **顺畅的登录回跳**：Access 登录完成回到公网主机名时，插件自动完成一次同源刷新再进入 DSH，并用瞬态安全 Cookie 保持流程幂等。
 - **安全的进程与凭据**：`cloudflared` 以 Token 模式启动并带 `--no-autoupdate`；环境变量按白名单清理。Cloudflare API Token 与 Tunnel Token 由 DSH Credentials 托管，仅驻留内存与凭据存储。
 - **浏览器输入框换行按钮**：客户端注册进 DSH 的会话级 list slot `conversation.input.right`（`id: easydsh-newline`、`order: 90`，以 `order: 1` 排在模型入口之后、发送键之前）：32px 圆钮（`↵` 图标，`aria-label`/`title`「插入换行」，`onMouseDown` 阻止默认以保住编辑器焦点），点击时解析当前会话的 composer shell 并调用 `shell.paste('\n')` 在草稿光标处插入恰好 1 个换行，随后 `shell.focus()` 归还焦点，**从不调用 `submit`**；`draftInitializationBlocked()`（只读/发送中）或 `sessionAcceptsInsertion() === false`（会话已移除或不可续聊）时不粘贴并经 `shell.notify('error', …)` 提示，宿主旧版 shell 缺 `paste` 方法时给出错误提示而非静默无反应。仅 Web 端渲染：以 DSH 桌面探测 `!('dshDesktop' in globalThis)` 判定，DSH Desktop（Electron）返回 `null` 不显示该按钮。
+- **会话菜单永久删除**：客户端以等待 `contextMenus` 的子插件注册 `session` 菜单贡献（`id: easydsh.session.delete`、`order: 700`、`danger`/`afterContent`/`separatorBefore`、图标键 `workspace.delete`），在会话右键菜单「归档会话」下方提供红色「删除会话」；点击后经 `window.confirm` 二次确认，再调用宿主 `POST /easydsh/api/sessions/delete`，由 DSH `workspaceRegistry.deleteSession` 永久删除该会话及其子代理/侧边对话（不可恢复），成功后立即调用 DSH 公开方法 `sessions.refresh()` 同步侧边栏列表。端点沿用 owner-only 鉴权，经 Cloudflare Access 登录的远程 owner 在手机、平板与电脑浏览器上同样可用；菜单对运行中会话置灰、对空白占位行、子代理/侧边会话与只读访客隐藏，删除失败按服务端错误码经 `contextMenus.notify` 给出中英文提示。适用于 DSH JSONL 会话存储且会话未被当前 DSH 进程占用的场景（被占用时重启 DSH 后再试）；宿主缺少 `contextMenus` 时子插件保持等待，设置页与输入框换行按钮照常工作。
 
 ## 一键配置
 

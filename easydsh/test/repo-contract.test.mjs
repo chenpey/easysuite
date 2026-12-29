@@ -166,6 +166,7 @@ test('browser module id, bundle settings slot key, locale namespace and API rout
   assert.match(client, /const PROVISION_API = 'easydsh\/api\/provision'/)
   assert.match(client, /const CLEANUP_API = 'easydsh\/api\/cleanup'/)
   assert.match(client, /const UPDATE_API = 'easydsh\/api\/update'/)
+  assert.match(client, /const DELETE_SESSION_API = 'easydsh\/api\/sessions\/delete'/)
   assert.match(client, /PREP_URL = 'https:\/\/github\.com\/chenpey\/easysuite\/blob\/main\/easydsh\/README\.md'/)
   assert.doesNotMatch(client, /DSH-Remote|dsh-remote|dshRemote|DSH-Pi|@local\/dsh-pi/)
   assert.doesNotMatch(client, /@local\//)

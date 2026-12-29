@@ -1295,6 +1295,15 @@ var API_PREFIX = "/easydsh/api";
 var MAX_BODY_BYTES = 64 * 1024;
 var MAX_TOKEN_LENGTH2 = 16 * 1024;
 var MAX_API_TOKEN_LENGTH = 4096;
+var MAX_SESSION_ID_LENGTH = 256;
+var SESSION_DELETE_ERROR_MAP = {
+  WorkspaceUnknownSessionError: { statusCode: 404, code: "session-not-found", error: "\u627E\u4E0D\u5230\u8BE5\u4F1A\u8BDD\uFF0C\u53EF\u80FD\u5DF2\u88AB\u5220\u9664\u3002" },
+  WorkspaceSessionDeleteOriginError: { statusCode: 409, code: "session-delete-subagent", error: "\u5B50\u4EE3\u7406\u4F1A\u8BDD\u4E0D\u80FD\u5355\u72EC\u5220\u9664\uFF0C\u8BF7\u5220\u9664\u521B\u5EFA\u5B83\u7684\u7236\u4F1A\u8BDD\u3002" },
+  WorkspaceSessionDeleteUnsupportedError: { statusCode: 501, code: "delete-unsupported", error: "\u5F53\u524D\u4F1A\u8BDD\u5B58\u50A8\u540E\u7AEF\u4E0D\u652F\u6301\u5220\u9664\u4F1A\u8BDD\u3002" },
+  WorkspaceSessionReleaseTimeoutError: { statusCode: 504, code: "session-release-timeout", error: "\u91CA\u653E\u4F1A\u8BDD\u5360\u7528\u8D85\u65F6\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002" },
+  SessionAlreadyOwnedError: { statusCode: 409, code: "session-in-use", error: "\u8BE5\u4F1A\u8BDD\u5F53\u524D\u5904\u4E8E\u6D3B\u8DC3\u5360\u7528\u72B6\u6001\uFF0C\u6682\u65F6\u65E0\u6CD5\u5220\u9664\u3002\u8BF7\u5728\u91CD\u542F DSH \u540E\u518D\u8BD5\u3002" },
+  WorkspaceSessionDeleteFailedError: { statusCode: 500, code: "session-delete-failed", error: "\u5220\u9664\u4F1A\u8BDD\u672A\u80FD\u5B8C\u5168\u5B8C\u6210\uFF0C\u90E8\u5206\u5386\u53F2\u6216\u8BB0\u5F55\u53EF\u80FD\u4ECD\u5B58\u5728\uFF0C\u8BF7\u5237\u65B0\u5217\u8868\u6838\u5BF9\u3002" }
+};
 var FIBER_STATE_ACTIVE = 2;
 var updateChecker = createUpdateChecker();
 var AdminError = class extends Error {
@@ -2267,6 +2276,38 @@ function createRequestAbort(req, res) {
   }
   return { controller, cleanup };
 }
+async function deleteSessionFromUi(ctx, body) {
+  if (!isRecord(body)) throw new AdminError("\u8BF7\u6C42\u4F53\u5FC5\u987B\u662F JSON \u5BF9\u8C61", 400, "invalid-json");
+  const sessionId = body.sessionId;
+  if (typeof sessionId !== "string" || sessionId.trim() === "" || sessionId !== sessionId.trim() || sessionId.length > MAX_SESSION_ID_LENGTH) {
+    throw new AdminError("sessionId \u5FC5\u987B\u662F\u975E\u7A7A\u5B57\u7B26\u4E32", 400, "invalid-session-id");
+  }
+  const registry = typeof ctx?.get === "function" ? ctx.get("workspaceRegistry") : ctx?.workspaceRegistry;
+  if (registry == null) throw new AdminError("\u5DE5\u4F5C\u533A\u670D\u52A1\u5F53\u524D\u4E0D\u53EF\u7528\uFF0C\u65E0\u6CD5\u5220\u9664\u4F1A\u8BDD\u3002", 503, "workspace-unavailable");
+  if (typeof registry.deleteSession !== "function") throw new AdminError("\u5F53\u524D DSH \u5BBF\u4E3B\u7248\u672C\u4E0D\u652F\u6301\u5220\u9664\u4F1A\u8BDD\u3002", 501, "delete-unsupported");
+  let deleted;
+  try {
+    deleted = await registry.deleteSession(sessionId);
+  } catch (error) {
+    const name2 = error?.name;
+    const mapped = typeof name2 === "string" && Object.hasOwn(SESSION_DELETE_ERROR_MAP, name2) ? SESSION_DELETE_ERROR_MAP[name2] : void 0;
+    if (mapped !== void 0) {
+      if (mapped.code === "session-delete-failed") {
+        ctx.logger?.warn?.("easydsh: \u5220\u9664\u4F1A\u8BDD\u5931\u8D25", error);
+        const partialDetails = Array.isArray(error.remainingSessionIds) ? error.remainingSessionIds.filter((id) => typeof id === "string") : [];
+        throw new AdminError(mapped.error, mapped.statusCode, mapped.code, { partial: true, partialDetails });
+      }
+      throw new AdminError(mapped.error, mapped.statusCode, mapped.code);
+    }
+    if (error?.code === "SESSION_DELETE_UNSUPPORTED") {
+      throw new AdminError("\u5F53\u524D\u4F1A\u8BDD\u5B58\u50A8\u540E\u7AEF\u4E0D\u652F\u6301\u5220\u9664\u4F1A\u8BDD\u3002", 501, "delete-unsupported");
+    }
+    ctx.logger?.warn?.("easydsh: \u5220\u9664\u4F1A\u8BDD\u5931\u8D25", error);
+    throw new AdminError("\u5220\u9664\u4F1A\u8BDD\u5931\u8D25\uFF0C\u8BF7\u67E5\u770B DSH \u65E5\u5FD7\u3002", 500, "internal");
+  }
+  const deletedIds = Array.isArray(deleted) ? deleted.filter((id) => typeof id === "string" && id !== "") : [];
+  return { ok: true, sessionId, deletedSessionIds: deletedIds.length > 0 ? deletedIds : [sessionId] };
+}
 async function handleApi(ctx, req, res, peer) {
   try {
     if (!isOwnerPeer(peer)) throw new AdminError("\u53EA\u6709 DSH owner \u624D\u80FD\u8BFB\u53D6\u6216\u4FEE\u6539\u6B64\u914D\u7F6E", 403, "owner-only");
@@ -2313,6 +2354,15 @@ async function handleApi(ctx, req, res, peer) {
         } finally {
           abort.cleanup();
         }
+        return;
+      }
+      if (sub === "/sessions/delete") {
+        if (req.method !== "POST") {
+          sendJson(res, 405, { ok: false, code: "method-not-allowed", error: "\u53EA\u652F\u6301 POST" }, { allow: "POST" });
+          return;
+        }
+        const body = await readJsonBody(req);
+        sendJson(res, 200, await deleteSessionFromUi(ctx, body));
         return;
       }
       sendJson(res, 404, { ok: false, code: "not-found", error: "\u672A\u627E\u5230\u8BE5\u63A5\u53E3" });

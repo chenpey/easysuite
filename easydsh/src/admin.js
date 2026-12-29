@@ -35,6 +35,17 @@ export const API_PREFIX = '/easydsh/api'
 const MAX_BODY_BYTES = 64 * 1024
 const MAX_TOKEN_LENGTH = 16 * 1024
 const MAX_API_TOKEN_LENGTH = 4096
+const MAX_SESSION_ID_LENGTH = 256
+// DSH workspace deletion errors are mapped by name/code literal so this plugin
+// stays free of @deepseek-ai/* imports and never forwards raw host messages.
+const SESSION_DELETE_ERROR_MAP = {
+  WorkspaceUnknownSessionError: { statusCode: 404, code: 'session-not-found', error: '找不到该会话，可能已被删除。' },
+  WorkspaceSessionDeleteOriginError: { statusCode: 409, code: 'session-delete-subagent', error: '子代理会话不能单独删除，请删除创建它的父会话。' },
+  WorkspaceSessionDeleteUnsupportedError: { statusCode: 501, code: 'delete-unsupported', error: '当前会话存储后端不支持删除会话。' },
+  WorkspaceSessionReleaseTimeoutError: { statusCode: 504, code: 'session-release-timeout', error: '释放会话占用超时，请稍后重试。' },
+  SessionAlreadyOwnedError: { statusCode: 409, code: 'session-in-use', error: '该会话当前处于活跃占用状态，暂时无法删除。请在重启 DSH 后再试。' },
+  WorkspaceSessionDeleteFailedError: { statusCode: 500, code: 'session-delete-failed', error: '删除会话未能完全完成，部分历史或记录可能仍存在，请刷新列表核对。' },
+}
 // Cordis FiberState.ACTIVE; DSH's config-editor uses the same numeric check.
 const FIBER_STATE_ACTIVE = 2
 
@@ -1192,6 +1203,45 @@ function createRequestAbort(req, res) {
 }
 
 
+// Permanently delete one Session (and its subagent/side descendants) through
+// DSH's optional workspaceRegistry service. handleApi already validated the
+// method, JSON body and sessionId once; the registry call is trusted.
+async function deleteSessionFromUi(ctx, body) {
+  if (!isRecord(body)) throw new AdminError('请求体必须是 JSON 对象', 400, 'invalid-json')
+  const sessionId = body.sessionId
+  if (typeof sessionId !== 'string' || sessionId.trim() === '' || sessionId !== sessionId.trim() || sessionId.length > MAX_SESSION_ID_LENGTH) {
+    throw new AdminError('sessionId 必须是非空字符串', 400, 'invalid-session-id')
+  }
+  const registry = typeof ctx?.get === 'function' ? ctx.get('workspaceRegistry') : ctx?.workspaceRegistry
+  if (registry == null) throw new AdminError('工作区服务当前不可用，无法删除会话。', 503, 'workspace-unavailable')
+  if (typeof registry.deleteSession !== 'function') throw new AdminError('当前 DSH 宿主版本不支持删除会话。', 501, 'delete-unsupported')
+  let deleted
+  try {
+    deleted = await registry.deleteSession(sessionId)
+  } catch (error) {
+    const name = error?.name
+    const mapped = typeof name === 'string' && Object.hasOwn(SESSION_DELETE_ERROR_MAP, name) ? SESSION_DELETE_ERROR_MAP[name] : undefined
+    if (mapped !== undefined) {
+      if (mapped.code === 'session-delete-failed') {
+        ctx.logger?.warn?.('easydsh: 删除会话失败', error)
+        const partialDetails = Array.isArray(error.remainingSessionIds)
+          ? error.remainingSessionIds.filter((id) => typeof id === 'string')
+          : []
+        throw new AdminError(mapped.error, mapped.statusCode, mapped.code, { partial: true, partialDetails })
+      }
+      throw new AdminError(mapped.error, mapped.statusCode, mapped.code)
+    }
+    if (error?.code === 'SESSION_DELETE_UNSUPPORTED') {
+      throw new AdminError('当前会话存储后端不支持删除会话。', 501, 'delete-unsupported')
+    }
+    ctx.logger?.warn?.('easydsh: 删除会话失败', error)
+    throw new AdminError('删除会话失败，请查看 DSH 日志。', 500, 'internal')
+  }
+  const deletedIds = Array.isArray(deleted) ? deleted.filter((id) => typeof id === 'string' && id !== '') : []
+  return { ok: true, sessionId, deletedSessionIds: deletedIds.length > 0 ? deletedIds : [sessionId] }
+}
+
+
 export async function handleApi(ctx, req, res, peer) {
   try {
     if (!isOwnerPeer(peer)) throw new AdminError('只有 DSH owner 才能读取或修改此配置', 403, 'owner-only')
@@ -1238,6 +1288,15 @@ export async function handleApi(ctx, req, res, peer) {
         } finally {
           abort.cleanup()
         }
+        return
+      }
+      if (sub === '/sessions/delete') {
+        if (req.method !== 'POST') {
+          sendJson(res, 405, { ok: false, code: 'method-not-allowed', error: '只支持 POST' }, { allow: 'POST' })
+          return
+        }
+        const body = await readJsonBody(req)
+        sendJson(res, 200, await deleteSessionFromUi(ctx, body))
         return
       }
       sendJson(res, 404, { ok: false, code: 'not-found', error: '未找到该接口' })

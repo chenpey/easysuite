@@ -11,6 +11,7 @@ window.__ModuleLoader__.load({
     const PROVISION_API = 'easydsh/api/provision'
     const CLEANUP_API = 'easydsh/api/cleanup'
     const UPDATE_API = 'easydsh/api/update'
+    const DELETE_SESSION_API = 'easydsh/api/sessions/delete'
     // plugins.bundle.config is keyed by the npm package name of the bundle
     // itself (no "#<row id>" suffix); DSH renders it on the EasyDSH bundle
     // detail page's Settings tab, which is the plugin's only settings entry.
@@ -22,6 +23,7 @@ window.__ModuleLoader__.load({
     const WRITE_TIMEOUT_CONFIG_MS = 30000
     const WRITE_TIMEOUT_PROVISION_MS = 310000
     const WRITE_TIMEOUT_CLEANUP_MS = 190000
+    const WRITE_TIMEOUT_DELETE_SESSION_MS = 15000
 
     const zh = {
       summary: 'EasyDSH：从手机、平板或另一台电脑远程连接并访问你的 DSH。',
@@ -74,6 +76,20 @@ window.__ModuleLoader__.load({
       invalidResponse: '服务端响应异常（缺少有效配置），请重新加载确认当前状态。',
       trustedHostsExpressionPreserved: 'trustedHosts 使用表达式配置，插件无法自动移除旧的公网主机名；请在 DSH 配置中手动核对 Host 信任项。',
       updateAvailable: 'EasyDSH 有新版本 {latest}（当前 {current}）。更新方式不变，在终端运行：\ndsh plugin --profile desktop exec easydsh-update',
+      deleteSession: '删除会话',
+      deleteSessionConfirm: '永久删除会话「{title}」？该会话及其子代理/侧边对话的历史记录将被彻底移除，此操作不可恢复。',
+      deleteSessionSuccess: '已永久删除会话。',
+      deleteSessionRefreshFailed: '会话已永久删除，但刷新列表失败，请手动刷新页面。',
+      deleteSessionFailed: '删除会话失败',
+      deleteSessionInUse: '删除失败：该会话当前正被 DSH 占用（正在运行或本次启动曾打开），请重启 DSH 后再试。',
+      deleteSessionNotFound: '找不到该会话，可能已被删除；已刷新列表。',
+      deleteSessionSubagent: '删除失败：子代理会话不能单独删除，请删除创建它的父会话。',
+      deleteSessionUnsupported: '删除失败：当前 DSH 宿主版本或会话存储后端不支持删除会话。',
+      deleteSessionTimeout: '删除失败：等待释放会话占用超时，请稍后重试。',
+      deleteSessionPartialFailed: '删除未能完全完成，部分历史或记录可能仍存在；已刷新列表，请核对。',
+      deleteSessionOwnerOnly: '删除失败：只有 DSH owner 可以删除会话。',
+      deleteSessionUnavailable: '删除失败：工作区服务当前不可用。',
+      deleteSessionRequestTimeout: '删除会话请求超时，请刷新页面确认会话是否已删除。',
     }
 
     const en = {
@@ -127,6 +143,20 @@ window.__ModuleLoader__.load({
       invalidResponse: 'The server response is invalid (missing configuration). Reload to confirm the current state.',
       trustedHostsExpressionPreserved: 'trustedHosts is configured as an expression, so the plugin cannot remove the old public hostname automatically; review the trusted hosts in your DSH configuration manually.',
       updateAvailable: 'EasyDSH {latest} is available (you have {current}). To update, run this in a terminal:\ndsh plugin --profile desktop exec easydsh-update',
+      deleteSession: 'Delete session',
+      deleteSessionConfirm: 'Permanently delete session “{title}”? Its history and any subagent or side conversations will be removed and cannot be undone.',
+      deleteSessionSuccess: 'Session permanently deleted.',
+      deleteSessionRefreshFailed: 'Session permanently deleted, but refreshing the list failed. Reload the page to update it.',
+      deleteSessionFailed: 'Failed to delete session',
+      deleteSessionInUse: 'Delete failed: this session is currently held by DSH (running or opened during this run). Restart DSH and try again.',
+      deleteSessionNotFound: 'Session not found; it may already have been deleted. The list has been refreshed.',
+      deleteSessionSubagent: 'Delete failed: a subagent session cannot be deleted on its own; delete its parent session instead.',
+      deleteSessionUnsupported: 'Delete failed: this DSH host version or session storage backend does not support deleting sessions.',
+      deleteSessionTimeout: 'Delete failed: timed out waiting to release the session. Please try again.',
+      deleteSessionPartialFailed: 'Deletion did not fully complete; some history or records may remain. The list has been refreshed.',
+      deleteSessionOwnerOnly: 'Delete failed: only the DSH owner can delete sessions.',
+      deleteSessionUnavailable: 'Delete failed: the workspace service is currently unavailable.',
+      deleteSessionRequestTimeout: 'Delete session request timed out. Refresh the page to confirm whether the session was deleted.',
     }
 
     // Update reminder banner rule, injected through STYLE below. Inside the
@@ -987,6 +1017,151 @@ ${UPDATE_CSS}
       )
     }
 
+    // Session delete context menu (`contextMenus` session contribution, Web and
+    // Desktop alike). Mounted as a child plugin that waits for `contextMenus`,
+    // so DSH hosts without it keep the settings page and composer button active.
+    function readService(ctx, name) {
+      return typeof ctx?.get === 'function' ? ctx.get(name) : ctx?.[name]
+    }
+
+    function isObservable(value) {
+      return value !== null && typeof value === 'object'
+        && typeof value.subscribe === 'function' && typeof value.getSnapshot === 'function'
+    }
+
+    const DELETE_SESSION_ERROR_KEYS = {
+      'session-in-use': 'deleteSessionInUse',
+      'session-not-found': 'deleteSessionNotFound',
+      'session-delete-subagent': 'deleteSessionSubagent',
+      'delete-unsupported': 'deleteSessionUnsupported',
+      'session-release-timeout': 'deleteSessionTimeout',
+      'session-delete-failed': 'deleteSessionPartialFailed',
+      'owner-only': 'deleteSessionOwnerOnly',
+      'workspace-unavailable': 'deleteSessionUnavailable',
+    }
+
+    function deleteSessionErrorText(t, status, data) {
+      const code = data !== null && data !== undefined && typeof data.code === 'string' ? data.code : ''
+      if (Object.hasOwn(DELETE_SESSION_ERROR_KEYS, code)) return t(DELETE_SESSION_ERROR_KEYS[code])
+      const hasError = data !== null && data !== undefined && typeof data.error === 'string' && data.error.trim() !== ''
+      return hasError ? `${t('deleteSessionFailed')}: ${data.error.trim()}` : `${t('deleteSessionFailed')} (HTTP ${status})`
+    }
+
+    async function refreshSessionsQuietly(ctx) {
+      const sessions = readService(ctx, 'sessions')
+      if (typeof sessions?.refresh !== 'function') return false
+      try {
+        await sessions.refresh()
+        return true
+      } catch {
+        return false
+      }
+    }
+
+    function registerSessionDeleteMenu(menuCtx) {
+      const locale = readService(menuCtx, 'locale')
+      const t = typeof locale?.bind === 'function' ? locale.bind(NS) : (key) => key
+      const deletingSessions = new Set()
+      const canDelete = (sessionId) => {
+        const workspaces = readService(menuCtx, 'workspaces')
+        const archived = workspaces?.list?.getSnapshot?.()?.archivedSessionIds?.includes?.(sessionId) === true
+        const remoteAccess = readService(menuCtx, 'remoteAccess')
+        if (typeof remoteAccess?.source === 'function') {
+          const action = archived ? 'workspace/unarchiveSession' : 'workspace/archiveSession'
+          if (remoteAccess.source('session', sessionId, action)?.getSnapshot?.() === false) return false
+        }
+        return true
+      }
+      const deleteSession = async (target) => {
+        const sessionId = target.sessionId
+        if (deletingSessions.has(sessionId)) return
+        const title = trimOrEmpty(target.displayTitle) || sessionId
+        if (!confirmDestructive(t('deleteSessionConfirm').replace('{title}', title))) return
+        deletingSessions.add(sessionId)
+        const controller = new AbortController()
+        let timedOut = false
+        const timer = window.setTimeout(() => {
+          timedOut = true
+          if (typeof controller.abort === 'function') controller.abort()
+        }, WRITE_TIMEOUT_DELETE_SESSION_MS)
+        try {
+          const res = await fetch(DELETE_SESSION_API, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'content-type': 'application/json', accept: 'application/json' },
+            body: JSON.stringify({ sessionId }),
+            signal: controller.signal,
+          })
+          let data = null
+          try {
+            data = await res.json()
+          } catch {
+            data = null
+          }
+          if (!res.ok || data === null || data.ok !== true) {
+            if (timedOut) {
+              menuCtx.contextMenus.notify(t('deleteSessionRequestTimeout'), false)
+              return
+            }
+            const code = data !== null && data !== undefined && typeof data.code === 'string' ? data.code : ''
+            if (code === 'session-not-found' || code === 'session-delete-failed') await refreshSessionsQuietly(menuCtx)
+            menuCtx.contextMenus.notify(deleteSessionErrorText(t, res.status, data), false)
+            return
+          }
+          // The Host does not emit `api-session/removed` for a cold session, so
+          // refresh the Host-authoritative list right away to drop the row.
+          const refreshed = await refreshSessionsQuietly(menuCtx)
+          menuCtx.contextMenus.notify(t(refreshed ? 'deleteSessionSuccess' : 'deleteSessionRefreshFailed'), refreshed)
+        } catch (error) {
+          if (timedOut || error?.name === 'AbortError' || controller.signal.aborted) {
+            menuCtx.contextMenus.notify(t('deleteSessionRequestTimeout'), false)
+            return
+          }
+          menuCtx.contextMenus.notify(`${t('deleteSessionFailed')}: ${errorText(error)}`, false)
+        } finally {
+          window.clearTimeout(timer)
+          deletingSessions.delete(sessionId)
+        }
+      }
+      menuCtx.effect(() => menuCtx.contextMenus.register({
+        id: 'easydsh.session.delete',
+        target: 'session',
+        order: 700,
+        observe: ({ sessionId }) => {
+          const sessions = readService(menuCtx, 'sessions')
+          const workspaces = readService(menuCtx, 'workspaces')
+          const remoteAccess = readService(menuCtx, 'remoteAccess')
+          const sources = [locale, sessions?.list, workspaces?.list]
+          if (typeof remoteAccess?.source === 'function') {
+            sources.push(
+              remoteAccess.source('session', sessionId, 'workspace/archiveSession'),
+              remoteAccess.source('session', sessionId, 'workspace/unarchiveSession'),
+            )
+          }
+          return sources.filter(isObservable)
+        },
+        resolve: (target) => {
+          if (typeof target?.sessionId !== 'string' || target.sessionId === '') return []
+          const sessionId = target.sessionId
+          if (!canDelete(sessionId)) return []
+          const sessions = readService(menuCtx, 'sessions')
+          const summary = sessions?.list?.getSnapshot?.()?.byId?.[sessionId]
+          if (summary?.blank === true || summary?.origin === 'subagent' || summary?.origin === 'side') return []
+          return [{
+            id: 'easydsh.delete',
+            label: t('deleteSession'),
+            icon: { key: 'workspace.delete' },
+            danger: true,
+            afterContent: true,
+            separatorBefore: true,
+            disabled: summary?.running === true || deletingSessions.has(sessionId),
+            failureLabel: t('deleteSessionFailed'),
+            run: () => deleteSession(target),
+          }]
+        },
+      }), 'easydsh: session delete menu')
+    }
+
     return {
       inject: ['slots', 'locale'],
       apply(ctx) {
@@ -1004,6 +1179,9 @@ ${UPDATE_CSS}
           order: 90,
           inject: (sessionId) => ({ insertNewline: () => insertComposerNewline(ctx, sessionId) }),
         }, NewlineButton))
+        if (typeof ctx.plugin === 'function') {
+          ctx.plugin({ name: 'easydsh-session-delete-menu', inject: ['contextMenus'], apply: registerSessionDeleteMenu })
+        }
       },
     }
   },

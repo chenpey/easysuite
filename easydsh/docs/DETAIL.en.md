@@ -3,6 +3,7 @@
 - **One-click setup**: enter a public hostname and a Cloudflare API Token; the plugin configures Access, the Tunnel, DNS and trusted hosts, then saves and enables remote access.
 - **Automatic port sync**: whenever DSH starts on a new local port, the shared Tunnel ingress is updated to match.
 - **Secure credentials**: tokens are kept in DSH Credentials and are never written to plaintext config, echoed back or logged.
+- **Permanent session delete from the session menu**: adds a red “Delete session” item to the session context menu; after a confirmation it permanently removes that session and its subagent or side conversation history, which cannot be undone, and then refreshes the sidebar list. It works the same on phones, tablets and desktop browsers, including remote access through Cloudflare Access, and expects DSH JSONL session storage with a session that is not currently held by the running DSH process (restart DSH and try again when it is held).
 - **Get started**: prepare a Cloudflare-hosted domain, an API Token and the local `cloudflared`, then configure remote access in the Settings tab of the EasyDSH bundle page, as shown below.
 
 ![EasyDSH configuration entry: the Settings tab of the EasyDSH bundle page, where the public hostname and Cloudflare API Token are entered](config-entry.en.svg)

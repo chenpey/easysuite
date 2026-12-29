@@ -10,6 +10,7 @@ EasyDSH 是一个用来远程连接 DSH 的插件：把本机 DSH Web UI 发布�
 - **可信回环连接**：适配 DSH webServer 的明文回环 HTTP 监听，由 Cloudflare 边缘终止 TLS；支持 `localhost`、`*.localhost`、`127.0.0.0/8` 与 `::1`。
 - **顺畅的登录回跳**：Access 登录完成回到公网主机名时，插件自动完成一次同源刷新再进入 DSH，并用瞬态安全 Cookie 保持流程幂等。
 - **安全的进程与凭据**：`cloudflared` 以 Token 模式启动并带 `--no-autoupdate`；环境变量按白名单清理。Cloudflare API Token 与 Tunnel Token 由 DSH Credentials 托管，仅驻留内存与凭据存储。
+- **浏览器输入框换行按钮**：客户端注册进 DSH 的会话级 list slot `conversation.input.right`（`id: easydsh-newline`、`order: 90`，以 `order: 1` 排在模型入口之后、发送键之前）：32px 圆钮（`↵` 图标，`aria-label`/`title`「插入换行」，`onMouseDown` 阻止默认以保住编辑器焦点），点击时解析当前会话的 composer shell 并调用 `shell.paste('\n')` 在草稿光标处插入恰好 1 个换行，随后 `shell.focus()` 归还焦点，**从不调用 `submit`**；`draftInitializationBlocked()`（只读/发送中）或 `sessionAcceptsInsertion() === false`（会话已移除或不可续聊）时不粘贴并经 `shell.notify('error', …)` 提示，宿主旧版 shell 缺 `paste` 方法时给出错误提示而非静默无反应。仅 Web 端渲染：以 DSH 桌面探测 `!('dshDesktop' in globalThis)` 判定，DSH Desktop（Electron）返回 `null` 不显示该按钮。
 
 ## 一键配置
 

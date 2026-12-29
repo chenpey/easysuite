@@ -14,7 +14,7 @@ function createElement(type, props, ...children) {
   return { type, props: nextProps }
 }
 function stubReact() {
-  return { createElement, useCallback: (fn) => fn, useEffect() {}, useRef: (value) => ({ current: value }), useState: (value) => [value, () => {}] }
+  return { Fragment: 'Fragment', createElement, useCallback: (fn) => fn, useEffect() {}, useRef: (value) => ({ current: value }), useState: (value) => [value, () => {}] }
 }
 async function loadClient(React = stubReact(), fetch, globals = {}) {
   const source = await readFile(SOURCE, 'utf8')
@@ -30,7 +30,7 @@ async function loadClient(React = stubReact(), fetch, globals = {}) {
   assert.ok(definition, 'client registers through window.__ModuleLoader__'); assert.equal(definition.id, 'easydsh')
   const plugin = definition.factory((name) => { assert.equal(name, 'react') ; return React })
   assert.deepEqual([...plugin.inject], ['slots', 'locale'])
-  return { plugin, source }
+  return { plugin, source, context }
 }
 function findElement(node, predicate) {
   if (node === null || node === undefined || typeof node !== 'object') return undefined
@@ -174,6 +174,7 @@ async function mountSettings(server, options = {}) {
       },
       register(slotOptions, render) {
         registeredSlots.push({ ...slotOptions })
+        if (slotOptions.name === 'conversation.input.right') return () => {}
         assert.deepEqual({ ...slotOptions }, {
           name: 'plugins.bundle.config',
           key: 'easydsh',
@@ -184,8 +185,13 @@ async function mountSettings(server, options = {}) {
       },
     },
   })
-  assert.deepEqual(injectedSlots, ['plugins.bundle.config'], 'only the bundle Settings tab slot is injected')
-  assert.deepEqual(registeredSlots, [{ name: 'plugins.bundle.config', key: 'easydsh', locale: 'easydsh' }])
+  assert.deepEqual(injectedSlots, ['plugins.bundle.config', 'conversation.input.right'], 'only the Settings tab and composer newline slots are injected')
+  assert.equal(registeredSlots.length, 2)
+  assert.deepEqual(registeredSlots[0], { name: 'plugins.bundle.config', key: 'easydsh', locale: 'easydsh' })
+  assert.equal(registeredSlots[1].name, 'conversation.input.right')
+  assert.equal(registeredSlots[1].id, 'easydsh-newline')
+  assert.equal(registeredSlots[1].order, 90)
+  assert.equal(typeof registeredSlots[1].inject, 'function')
   assert.equal(injectedSlots.includes('plugins.row.config'), false, 'plugins.row.config is never injected')
   assert.equal(registeredSlots.some((slot) => slot.name === 'plugins.row.config'), false, 'plugins.row.config is never registered')
   assert.equal(typeof component, 'function')
@@ -1500,4 +1506,82 @@ test('the dictionaries drop the removed controls and never reference them again'
   assert.match(en.apiTokenHint, /configure and enable remote access/)
   assert.match(zh.updateAvailable, /在终端运行：\ndsh plugin --profile desktop exec easydsh-update$/)
   assert.match(en.updateAvailable, /terminal:\ndsh plugin --profile desktop exec easydsh-update$/)
+})
+
+test('composer newline button inserts one newline through the composer shell and stays Web-only', async () => {
+  const { plugin, context } = await loadClient()
+  const calls = { paste: [], focus: 0, notify: [], submit: 0 }
+  const state = { blocked: false, accepts: true }
+  const shell = {
+    paste(text) { calls.paste.push(text) },
+    focus() { calls.focus += 1 },
+    submit() { calls.submit += 1 },
+    notify(level, text) { calls.notify.push([level, text]) },
+    draftInitializationBlocked: () => state.blocked,
+    sessionAcceptsInsertion: () => state.accepts,
+  }
+  const actx = {
+    get: (name) => (name === 'conversation' ? { input: { for: (target) => (target === actx ? shell : undefined) } } : undefined),
+  }
+  const registrations = []
+  const ctx = {
+    effect(fn) { fn() },
+    locale: { register: () => () => {} },
+    sessions: { scope: (id) => (id === 'session-A' ? actx : undefined) },
+    slots: {
+      inject(_name, callback) { return callback() },
+      register(definition, component) { registrations.push({ definition, component }); return () => {} },
+    },
+  }
+  plugin.apply(ctx)
+
+  const reg = registrations.find((item) => item.definition.name === 'conversation.input.right')
+  assert.equal(reg?.definition.id, 'easydsh-newline')
+  assert.equal(reg?.definition.order, 90)
+  assert.equal(registrations.filter((item) => item.definition.name === 'conversation.input.right').length, 1)
+  const injected = reg.definition.inject('session-A')
+  assert.equal(injected.insertNewline(), true)
+  assert.deepEqual(calls.paste, ['\n'], 'one newline at the caret')
+  assert.equal(calls.focus, 1, 'the composer is refocused so typing can continue')
+  assert.deepEqual(calls.notify, [])
+  assert.equal(calls.submit, 0)
+
+  // Unknown session, blocked composer and non-insertable session never paste.
+  assert.equal(reg.definition.inject('session-missing').insertNewline(), false)
+  state.blocked = true
+  assert.equal(injected.insertNewline(), false)
+  assert.deepEqual(calls.paste, ['\n'])
+  assert.deepEqual(calls.notify.at(-1), ['error', '当前无法插入换行：输入框只读或正在发送'])
+  state.blocked = false
+  state.accepts = false
+  assert.equal(injected.insertNewline(), false)
+  assert.deepEqual(calls.notify.at(-1), ['error', '当前无法插入换行：会话不可编辑'])
+  state.accepts = true
+
+  // Host shell without `paste`: tell the user instead of doing nothing.
+  delete shell.paste
+  assert.equal(injected.insertNewline(), false)
+  assert.deepEqual(calls.notify.at(-1), ['error', '当前无法插入换行：宿主版本不支持'])
+  shell.paste = (text) => { calls.paste.push(text) }
+
+  // Web button: 32px round control labelled 插入换行 that inserts without submitting.
+  let inserted = 0
+  const tree = reg.component({ insertNewline: () => { inserted += 1; return true } })
+  const button = findElement(tree, (node) => node.type === 'button')
+  assert.equal(button?.props.type, 'button')
+  assert.equal(button?.props['aria-label'], '插入换行')
+  assert.equal(button?.props.title, '插入换行')
+  assert.equal(button?.props.className, 'easydsh-composer-newline')
+  let prevented = 0
+  button.props.onMouseDown({ preventDefault() { prevented += 1 } })
+  assert.equal(prevented, 1, 'mousedown keeps the editor focus')
+  button.props.onClick({ preventDefault() { prevented += 1 } })
+  assert.equal(inserted, 1, 'click inserts one newline')
+  assert.equal(calls.submit, 0, 'click never submits the draft')
+
+  // DSH Desktop (Electron) exposes globalThis.dshDesktop: the button renders nothing.
+  context.dshDesktop = {}
+  assert.equal(reg.component({ insertNewline: () => true }), null, 'desktop client must not render the Web-only newline button')
+  delete context.dshDesktop
+  assert.ok(findElement(reg.component({ insertNewline: () => true }), (node) => node.type === 'button'))
 })

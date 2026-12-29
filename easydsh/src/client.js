@@ -896,6 +896,97 @@ ${UPDATE_CSS}
       )
     }
 
+    // Composer newline button (`conversation.input.right`, Web only). Mobile Web
+    // soft keyboards send a plain Enter for 「换行」, while the DSH Web composer
+    // hard-binds Enter to submit (`fixed.send`; only Shift+Enter wraps), so phone
+    // and tablet users reaching DSH through EasyDSH need a button that inserts a
+    // newline without sending. It inserts exactly one `\n` at the draft caret
+    // through DSH's own composer shell (`shell.paste`, never `submit`), and
+    // renders nothing on DSH Desktop (Electron exposes `globalThis.dshDesktop`).
+    const NEWLINE_CSS = String.raw`
+.easydsh-composer-newline {
+  order: 1;
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  min-width: 32px;
+  padding: 0;
+  margin: 0;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--dsw-alias-state-business-primary, #4176e6) 28%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #4176e6) 10%, transparent);
+  color: var(--dsw-alias-state-business-primary, #2f5fd0);
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+  transition: background-color 120ms ease, transform 80ms ease;
+}
+.easydsh-composer-newline svg { display: block; }
+.easydsh-composer-newline:hover { background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #4176e6) 16%, transparent); }
+.easydsh-composer-newline:active { transform: scale(0.94); }
+.easydsh-composer-newline:focus-visible { outline: none; box-shadow: 0 0 0 3px color-mix(in srgb, var(--dsw-alias-state-business-primary, #4176e6) 22%, transparent); }
+`
+
+    function isWebComposerShell() {
+      return typeof globalThis !== 'undefined' && !('dshDesktop' in globalThis)
+    }
+
+    function composerShellOf(ctx, sessionId) {
+      if (typeof sessionId !== 'string' || sessionId === '') return undefined
+      const read = (name) => (typeof ctx?.get === 'function' ? ctx.get(name) : ctx?.[name])
+      const sessions = read('sessions')
+      const actx = typeof sessions?.scope === 'function' ? sessions.scope(sessionId) : undefined
+      if (!actx) return undefined
+      const conversation = typeof actx.get === 'function' ? actx.get('conversation') : undefined
+      const input = conversation?.input ?? read('conversation')?.input
+      return typeof input?.for === 'function' ? input.for(actx) : undefined
+    }
+
+    function insertComposerNewline(ctx, sessionId) {
+      const shell = composerShellOf(ctx, sessionId)
+      if (!shell) return false
+      if (typeof shell.paste !== 'function') {
+        shell.notify?.('error', '当前无法插入换行：宿主版本不支持')
+        return false
+      }
+      if (typeof shell.draftInitializationBlocked === 'function' && shell.draftInitializationBlocked()) {
+        shell.notify?.('error', '当前无法插入换行：输入框只读或正在发送')
+        return false
+      }
+      if (typeof shell.sessionAcceptsInsertion === 'function' && shell.sessionAcceptsInsertion() === false) {
+        shell.notify?.('error', '当前无法插入换行：会话不可编辑')
+        return false
+      }
+      shell.paste('\n')
+      shell.focus?.()
+      return true
+    }
+
+    function NewlineButton(props) {
+      const insertNewline = props?.insertNewline
+      if (typeof insertNewline !== 'function' || !isWebComposerShell()) return null
+      return h(React.Fragment, null,
+        h('style', null, NEWLINE_CSS),
+        h('button', {
+          type: 'button',
+          className: 'easydsh-composer-newline',
+          'data-easydsh-newline': '',
+          'aria-label': '插入换行',
+          title: '插入换行',
+          onMouseDown: (event) => { event?.preventDefault?.() },
+          onClick: (event) => {
+            event?.preventDefault?.()
+            insertNewline()
+          },
+        }, h('svg', { width: 16, height: 16, viewBox: '0 0 18 18', fill: 'none', 'aria-hidden': 'true' },
+          h('path', { d: 'M13.5 4.5v5a3 3 0 0 1-3 3H4.8', stroke: 'currentColor', strokeWidth: '1.7', strokeLinecap: 'round', strokeLinejoin: 'round' }),
+          h('path', { d: 'm7.4 9.6-2.8 2.9 2.8 2.9', stroke: 'currentColor', strokeWidth: '1.7', strokeLinecap: 'round', strokeLinejoin: 'round' }),
+        )),
+      )
+    }
+
     return {
       inject: ['slots', 'locale'],
       apply(ctx) {
@@ -905,6 +996,14 @@ ${UPDATE_CSS}
           key: BUNDLE_KEY,
           locale: NS,
         }, CloudflareRemoteSettings))
+        // `conversation.input.right` is a session-scoped list slot; `inject(sessionId)`
+        // resolves the session's composer shell lazily on click (insert at caret, never submit).
+        ctx.slots.inject('conversation.input.right', () => ctx.slots.register({
+          name: 'conversation.input.right',
+          id: 'easydsh-newline',
+          order: 90,
+          inject: (sessionId) => ({ insertNewline: () => insertComposerNewline(ctx, sessionId) }),
+        }, NewlineButton))
       },
     }
   },

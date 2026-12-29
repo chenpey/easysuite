@@ -1,6 +1,6 @@
 # EasyDSH 远程访问
 
-当前版本：`0.11.10`
+当前版本：`0.11.11`
 
 **在外也能连上自己的 DSH。** EasyDSH 是一个独立的 DSH 插件：把本机 DSH Web UI 经 Cloudflare Tunnel + Access 发布到一个固定 HTTPS 域名，手机、平板或另一台电脑打开浏览器、登录后即可进入自己的 DSH——无需开放入站端口，也不用记随 DSH 启动变化的本地端口。
 
@@ -35,6 +35,7 @@ dsh plugin --profile desktop exec easydsh-uninstall --apply
 - **只有你能进**：在 Host 进程内完成 Cloudflare Access JWT / JWKS 校验、允许身份过滤（完整邮箱、`@域名`、`sub:<subject>`）与 `owner` 会话建立。
 - **凭据安全管理**：Cloudflare API Token 与 Tunnel Token 保存在 DSH Credentials（`CLOUDFLARE_API_TOKEN`、`CLOUDFLARE_TUNNEL_TOKEN`），不写入明文配置、不回显、不记日志。
 - **专属设置页**：在 DSH Plugins 里打开 EasyDSH 包详情页的「设置」页签，查看状态、允许身份、端口同步与清理选项；经公网访问时自动启用只读保护。
+- **浏览器输入框换行按钮**：在浏览器里使用 DSH 时，输入框右侧（模型入口与蓝色发送键之间）多一个 32px 的 `↵` 圆钮，点一下在草稿光标处插入一个换行而不发送——手机软键盘的「换行」被 DSH 当作 Enter 直接发送时很好用（DSH 桌面客户端不显示该按钮，物理键盘 Shift+Enter 照旧换行）。
 - **平滑兼容与可控清理**：支持复用已有 Access 应用、共享 Tunnel 与 DNS 记录；保存与清理内置校验、幂等复用、补偿回滚与精确归属检查，共享 Tunnel 始终保持可用。
 
 完整功能与运维说明见 [远程访问说明](docs/remote-access.md)。

@@ -26,11 +26,6 @@ window.__ModuleLoader__.load({
     const WRITE_TIMEOUT_CLEANUP_MS = 190000
     const WRITE_TIMEOUT_DELETE_SESSION_MS = 15000
     const UPDATE_SUBMIT_TIMEOUT_MS = 180000
-    const UPDATE_RELOAD_POLL_INTERVAL_MS = 1000
-    const UPDATE_RELOAD_POLL_TIMEOUT_MS = 5000
-    const UPDATE_RELOAD_TIMEOUT_MS = 30000
-    // Consecutive 401/403 answers tolerated while polling the reload state.
-    const UPDATE_RELOAD_AUTH_RETRY_LIMIT = 3
 
     const zh = {
       summary: 'EasyDSH：从手机、平板或另一台电脑远程连接并访问你的 DSH。',
@@ -83,32 +78,22 @@ window.__ModuleLoader__.load({
       invalidResponse: '服务端响应异常（缺少有效配置），请重新加载确认当前状态。',
       trustedHostsExpressionPreserved: 'trustedHosts 使用表达式配置，插件无法自动移除旧的公网主机名；请在 DSH 配置中手动核对 Host 信任项。',
       updateAvailable: 'EasyDSH 有新版本 {latest}（当前 {current}），在终端运行下面命令获取更新：\ndsh plugin --profile desktop exec easydsh-update',
-      updateAndReload: '更新并重启插件',
+      updateNow: '直接更新',
       updatingPlugin: '正在更新插件…',
-      reloadingPlugin: '正在重载插件…',
       pluginUpToDate: '插件已是最新版本，无需重启。',
-      pluginReloaded: '插件已更新并重载，正在刷新页面…',
+      pluginUpdatedRestart: '插件已更新，必须重启 DSH，新版本才会生效。',
       pluginUpdateFailed: '更新插件失败',
       pluginUpdateInProgress: '插件更新或配置写入正在进行，请稍候再试。',
-      pluginUpdateHmrUnavailable: '当前 DSH 宿主版本不支持插件热重载，请升级到最新版 DSH 或在终端运行 easydsh-update 后手动重启。',
       pluginUpdateUnavailable: '当前环境无法自动更新插件，请在终端运行 easydsh-update。',
       pluginUpdateTimeout: '更新插件超时，请检查网络后重试，或在终端运行 easydsh-update。',
-      pluginRestartRequired: '插件已更新，但需要手动重启 DSH 才能生效。',
-      pluginRestartReasonPackageMoved: '插件已更新，但新版本被安装到了不同目录；重启 DSH 后才会加载新版本。',
-      pluginRestartReasonModuleComparison: '插件已更新，但无法确认文件变化；重启 DSH 后新版本才会生效。',
-      pluginRestartReasonNoHmr: '插件已更新，但本机 DSH 未启用热重载；重启 DSH 后新版本才会生效。',
-      pluginRestartReasonUnmanagedPlugin: '插件已更新，但该插件由 DSH 组合之外加载；重启 DSH 后新版本才会生效。',
-      pluginRestartReasonHostModule: '插件已更新，但新版本改动了 DSH 宿主模块；重启 DSH 后新版本才会生效。',
-      pluginReloadFailed: '插件已更新，但热重载失败，请手动重启 DSH。',
-      pluginReloadTimeout: '插件已更新，但等待重载超时；请手动刷新页面确认。',
       pluginUpdateAuthRequired: '登录状态已失效，请重新登录后再试。',
       sectionOwnedPlugins: '自写插件',
-      ownedPluginsIntro: '列出当前 profile 中的自写插件（github:chenpey/...），支持逐个更新并在进程内热重载。',
+      ownedPluginsIntro: '列出当前 profile 中的自写插件（github:chenpey/...），支持逐个更新。',
       ownedPluginInstalled: '已安装',
       ownedPluginLatest: '最新',
       ownedPluginVersionUnknown: '未知',
-      ownedPluginUpdateAction: '更新并热重载',
-      ownedPluginReloaded: '插件已更新并热重载；该插件可能仍需按其说明执行同步或手动重启 DSH。',
+      ownedPluginUpdateAction: '更新',
+      ownedPluginUpdated: '插件已更新，必须重启 DSH，新版本才会生效；该插件可能仍需按其说明执行同步步骤。',
       pluginUpdateDshBusy: 'DSH 当前有正在运行或排队中的任务，请等待任务完成后再更新插件。',
       pluginUpdateBusyUnknown: '无法确认 DSH 当前是否空闲，为避免中断任务，暂不允许更新插件。',
       pluginUpdateNotAllowed: '该插件不在允许更新的自写插件白名单中。',
@@ -180,32 +165,22 @@ window.__ModuleLoader__.load({
       invalidResponse: 'The server response is invalid (missing configuration). Reload to confirm the current state.',
       trustedHostsExpressionPreserved: 'trustedHosts is configured as an expression, so the plugin cannot remove the old public hostname automatically; review the trusted hosts in your DSH configuration manually.',
       updateAvailable: 'EasyDSH {latest} is available (you have {current}). Run the command below in a terminal to get the update:\ndsh plugin --profile desktop exec easydsh-update',
-      updateAndReload: 'Update and reload plugin',
+      updateNow: 'Update now',
       updatingPlugin: 'Updating plugin…',
-      reloadingPlugin: 'Reloading plugin…',
       pluginUpToDate: 'Plugin is already up to date.',
-      pluginReloaded: 'Plugin updated and reloaded; refreshing page…',
+      pluginUpdatedRestart: 'Plugin updated; DSH must be restarted for the new version to take effect.',
       pluginUpdateFailed: 'Plugin update failed',
       pluginUpdateInProgress: 'A plugin update or configuration write is already in progress. Try again shortly.',
-      pluginUpdateHmrUnavailable: 'This DSH host version does not support plugin hot-reload. Upgrade DSH or run easydsh-update in a terminal and restart manually.',
       pluginUpdateUnavailable: 'Automatic plugin update is unavailable in this environment. Run easydsh-update in a terminal.',
       pluginUpdateTimeout: 'Plugin update timed out. Check your network and retry, or run easydsh-update in a terminal.',
-      pluginRestartRequired: 'Plugin updated, but DSH needs a manual restart to apply it.',
-      pluginRestartReasonPackageMoved: 'Plugin updated, but the new version was installed into a different directory. Restart DSH so it loads the new version.',
-      pluginRestartReasonModuleComparison: 'Plugin updated, but the changed files could not be confirmed. Restart DSH to apply the new version.',
-      pluginRestartReasonNoHmr: 'Plugin updated, but hot-reload is not enabled on this DSH host. Restart DSH to apply the new version.',
-      pluginRestartReasonUnmanagedPlugin: 'Plugin updated, but the host loads this plugin outside the DSH composition. Restart DSH to apply the new version.',
-      pluginRestartReasonHostModule: 'Plugin updated, but the new version changes a DSH host module. Restart DSH to apply the new version.',
-      pluginReloadFailed: 'Plugin updated, but hot-reload failed. Restart DSH manually.',
-      pluginReloadTimeout: 'Plugin updated, but waiting for reload timed out; refresh the page to confirm.',
       pluginUpdateAuthRequired: 'Your sign-in has expired; sign in again and retry.',
       sectionOwnedPlugins: 'Self-authored plugins',
-      ownedPluginsIntro: 'Self-authored plugins installed in this profile (github:chenpey/...); update and hot-reload one plugin at a time.',
+      ownedPluginsIntro: 'Self-authored plugins installed in this profile (github:chenpey/...); update one plugin at a time.',
       ownedPluginInstalled: 'Installed',
       ownedPluginLatest: 'Latest',
       ownedPluginVersionUnknown: 'Unknown',
-      ownedPluginUpdateAction: 'Update and reload',
-      ownedPluginReloaded: 'Plugin updated and reloaded; it may still require running its own sync step or restarting DSH.',
+      ownedPluginUpdateAction: 'Update',
+      ownedPluginUpdated: 'Plugin updated; DSH must be restarted for the new version to take effect. The plugin may still need its own sync step.',
       pluginUpdateDshBusy: 'DSH has running or queued tasks; wait until they finish before updating plugins.',
       pluginUpdateBusyUnknown: 'Could not confirm whether DSH is idle; plugin updates are paused to avoid interrupting active work.',
       pluginUpdateNotAllowed: 'This plugin is not in the self-authored plugin allowlist.',
@@ -462,11 +437,9 @@ ${UPDATE_CSS}
 
     function updateBanner(t, update, { updatePhase, busy, onUpdate }) {
       if (update === null) return null
-      const label = updatePhase === 'reloading'
-        ? t('reloadingPlugin')
-        : updatePhase === 'updating'
-          ? t('updatingPlugin')
-          : t('updateAndReload')
+      const label = updatePhase === 'updating'
+        ? t('updatingPlugin')
+        : t('updateNow')
       return h('div', { className: 'cfr-update', role: 'status' },
         h('p', { className: 'cfr-update-text' },
           t('updateAvailable').replace('{latest}', update.latest).replace('{current}', update.current),
@@ -480,26 +453,12 @@ ${UPDATE_CSS}
       )
     }
 
-    // Map the host's reconcileProfile() restartReason to the most specific notice;
-    // unknown reasons and pending modules fall back to the generic restart notice.
-    function restartReasonNoticeKey(reason) {
-      switch (reason) {
-        case 'package-moved': return 'pluginRestartReasonPackageMoved'
-        case 'module-comparison': return 'pluginRestartReasonModuleComparison'
-        case 'no-hmr': return 'pluginRestartReasonNoHmr'
-        case 'unmanaged-plugin': return 'pluginRestartReasonUnmanagedPlugin'
-        case 'host-module': return 'pluginRestartReasonHostModule'
-        default: return 'pluginRestartRequired'
-      }
-    }
-
     // Localized text for a rejected `POST easydsh/api/update`, shared by the
     // EasyDSH update banner and the self-authored plugin rows. The allowlist
     // rejection is checked before the 401/403 sign-in mapping so a missing
     // allowlist entry never reads as an expired sign-in.
     const PLUGIN_UPDATE_ERROR_KEYS = {
       'update-in-progress': 'pluginUpdateInProgress',
-      'hmr-unavailable': 'pluginUpdateHmrUnavailable',
       'update-unavailable': 'pluginUpdateUnavailable',
       'update-timeout': 'pluginUpdateTimeout',
       'dsh-busy': 'pluginUpdateDshBusy',
@@ -625,7 +584,6 @@ ${UPDATE_CSS}
       const activeUpdate = useRef(0)
       const updateController = useRef(null)
       const updateTimer = useRef(null)
-      const reloadRequested = useRef(false)
       const onPage = useRef(view === 'page')
       onPage.current = view === 'page'
 
@@ -1082,7 +1040,6 @@ ${UPDATE_CSS}
         updateTimer.current = submitTimer
         let submitStatus = 0
         let submitData = null
-        let pollAuthFailures = 0
         try {
           const res = await fetch(UPDATE_API, {
             method: 'POST',
@@ -1117,126 +1074,31 @@ ${UPDATE_CSS}
           setNotice({ kind: 'error', text: pluginUpdateErrorText(t, submitStatus, submitData) })
           return
         }
-        if (submitData.status === 'up-to-date') {
+        if (submitStatus === 200 && submitData.status === 'up-to-date') {
           release()
           clearUpdate()
           setNotice({ kind: 'ok', text: t('pluginUpToDate') })
           return
         }
-        const initialBootId = typeof submitData.bootId === 'string' && submitData.bootId !== ''
-          ? submitData.bootId
-          : (typeof server.bootId === 'string' ? server.bootId : '')
-        if (submitStatus !== 202 || initialBootId === '') {
+        if (submitStatus === 200 && submitData.status === 'updated') {
           release()
-          setNotice({ kind: 'error', text: `${t('pluginUpdateFailed')} (HTTP ${submitStatus})` })
+          clearUpdate()
+          setNotice({ kind: 'ok', text: t('pluginUpdatedRestart') })
           return
         }
-        setUpdatePhase('reloading')
-        setNotice({ kind: 'ok', text: t('reloadingPlugin') })
-        const pollStarted = Date.now()
-        function schedulePoll() {
-          if (!isCurrent()) return
-          const timer = window.setTimeout(() => {
-            if (updateTimer.current === timer) updateTimer.current = null
-            void pollOnce()
-          }, UPDATE_RELOAD_POLL_INTERVAL_MS)
-          updateTimer.current = timer
-        }
-        const pollOnce = async () => {
-          if (!isCurrent()) return
-          if (Date.now() - pollStarted >= UPDATE_RELOAD_TIMEOUT_MS) {
-            release()
-            setNotice({ kind: 'error', text: t('pluginReloadTimeout') })
-            return
-          }
-          const pollController = new AbortController()
-          updateController.current = pollController
-          const pollTimer = window.setTimeout(() => {
-            if (updateTimer.current === pollTimer) updateTimer.current = null
-            if (typeof pollController.abort === 'function') pollController.abort()
-          }, UPDATE_RELOAD_POLL_TIMEOUT_MS)
-          updateTimer.current = pollTimer
-          let response = null
-          let failed = false
-          try {
-            response = await fetchConfig(pollController.signal)
-          } catch {
-            failed = true
-          }
-          window.clearTimeout(pollTimer)
-          if (updateTimer.current === pollTimer) updateTimer.current = null
-          if (updateController.current === pollController) updateController.current = null
-          if (!isCurrent()) return
-          if (failed || response === null) {
-            schedulePoll()
-            return
-          }
-          if (response.status === 401 || response.status === 403) {
-            // A reload can briefly lose the session mid-flight; only give up
-            // after consecutive auth failures, still bounded by the poll budget.
-            pollAuthFailures += 1
-            if (pollAuthFailures >= UPDATE_RELOAD_AUTH_RETRY_LIMIT) {
-              release()
-              setNotice({ kind: 'error', text: t('pluginUpdateAuthRequired') })
-              return
-            }
-            schedulePoll()
-            return
-          }
-          if (response.status === 200) pollAuthFailures = 0
-          const payload = response.data
-          if (response.status === 200 && isRecord(payload) && payload.ok === true) {
-            const reloadStatus = isRecord(payload.reloadStatus) ? payload.reloadStatus : null
-            if (reloadStatus?.phase === 'restart-required') {
-              release()
-              clearUpdate()
-              setNotice({ kind: 'error', text: t(restartReasonNoticeKey(reloadStatus.reason)) })
-              return
-            }
-            if (reloadStatus?.phase === 'failed') {
-              release()
-              setNotice({ kind: 'error', text: t('pluginReloadFailed') })
-              return
-            }
-            if (reloadStatus?.phase === 'reloading') {
-              schedulePoll()
-              return
-            }
-            if (reloadStatus?.phase === 'reloaded') {
-              release()
-              setNotice({ kind: 'ok', text: t('pluginReloaded') })
-              if (!reloadRequested.current) {
-                reloadRequested.current = true
-                window.location?.reload?.()
-              }
-              return
-            }
-            const nextBootId = typeof payload.bootId === 'string' ? payload.bootId : ''
-            if (nextBootId !== '' && nextBootId !== initialBootId) {
-              release()
-              setNotice({ kind: 'ok', text: t('pluginReloaded') })
-              if (!reloadRequested.current) {
-                reloadRequested.current = true
-                window.location?.reload?.()
-              }
-              return
-            }
-          }
-          schedulePoll()
-        }
-        schedulePoll()
+        release()
+        setNotice({ kind: 'error', text: `${t('pluginUpdateFailed')} (HTTP ${submitStatus})` })
       }
 
       const setRowNotice = (name, value) => {
         setRowNotices((prev) => ({ ...prev, [name]: value }))
       }
 
-      // Per-row update and hot-reload for one self-authored plugin. It shares
-      // the single-flight actionLock/activeUpdate refs (and therefore the
-      // leave-page and unmount cleanup chain) with the EasyDSH update banner,
-      // but converges only on `pluginUpdates[name]`: it never reads
-      // `reloadStatus`, never treats a bootId change as success and never
-      // reloads the whole page.
+      // Per-row update for one self-authored plugin. It shares the
+      // single-flight actionLock/activeUpdate refs (and therefore the
+      // leave-page and unmount cleanup chain) with the EasyDSH update banner.
+      // A finished update takes effect only after a DSH restart, so the row
+      // reports that and never reloads the page.
       const updateOwnedPlugin = async (pkg) => {
         if (busy || actionLock.current) return
         actionLock.current = true
@@ -1267,7 +1129,6 @@ ${UPDATE_CSS}
         updateTimer.current = submitTimer
         let submitStatus = 0
         let submitData = null
-        let pollAuthFailures = 0
         try {
           const res = await fetch(UPDATE_API, {
             method: 'POST',
@@ -1303,94 +1164,21 @@ ${UPDATE_CSS}
           setRowNotice(pkg.name, { kind: 'error', text: pluginUpdateErrorText(t, submitStatus, submitData) })
           return
         }
-        if (submitData.status === 'up-to-date') {
+        if (submitStatus === 200 && submitData.status === 'up-to-date') {
           release()
           setRowNotice(pkg.name, { kind: 'ok', text: t('pluginUpToDate') })
           return
         }
-        if (submitStatus !== 202) {
+        if (submitStatus === 200 && submitData.status === 'updated') {
           release()
-          setRowNotice(pkg.name, { kind: 'error', text: `${t('pluginUpdateFailed')} (HTTP ${submitStatus})` })
+          const after = typeof submitData.after === 'string' && submitData.after !== '' ? submitData.after : ''
+          if (after !== '') setPluginVersion(pkg.name, after)
+          setRowNotice(pkg.name, { kind: 'ok', text: t('ownedPluginUpdated') })
+          void refreshPlugins()
           return
         }
-        setRowUpdate({ name: pkg.name, phase: 'reloading' })
-        setRowNotice(pkg.name, { kind: 'ok', text: t('reloadingPlugin') })
-        const pollStarted = Date.now()
-        function schedulePoll() {
-          if (!isCurrent()) return
-          const timer = window.setTimeout(() => {
-            if (updateTimer.current === timer) updateTimer.current = null
-            void pollOnce()
-          }, UPDATE_RELOAD_POLL_INTERVAL_MS)
-          updateTimer.current = timer
-        }
-        const pollOnce = async () => {
-          if (!isCurrent()) return
-          if (Date.now() - pollStarted >= UPDATE_RELOAD_TIMEOUT_MS) {
-            release()
-            setRowNotice(pkg.name, { kind: 'error', text: t('pluginReloadTimeout') })
-            return
-          }
-          const pollController = new AbortController()
-          updateController.current = pollController
-          const pollTimer = window.setTimeout(() => {
-            if (updateTimer.current === pollTimer) updateTimer.current = null
-            if (typeof pollController.abort === 'function') pollController.abort()
-          }, UPDATE_RELOAD_POLL_TIMEOUT_MS)
-          updateTimer.current = pollTimer
-          let response = null
-          let failed = false
-          try {
-            response = await fetchConfig(pollController.signal)
-          } catch {
-            failed = true
-          }
-          window.clearTimeout(pollTimer)
-          if (updateTimer.current === pollTimer) updateTimer.current = null
-          if (updateController.current === pollController) updateController.current = null
-          if (!isCurrent()) return
-          if (failed || response === null) {
-            schedulePoll()
-            return
-          }
-          if (response.status === 401 || response.status === 403) {
-            pollAuthFailures += 1
-            if (pollAuthFailures >= UPDATE_RELOAD_AUTH_RETRY_LIMIT) {
-              release()
-              setRowNotice(pkg.name, { kind: 'error', text: t('pluginUpdateAuthRequired') })
-              return
-            }
-            schedulePoll()
-            return
-          }
-          if (response.status === 200) pollAuthFailures = 0
-          const payload = response.data
-          if (response.status === 200 && isRecord(payload) && payload.ok === true) {
-            const updates = isRecord(payload.pluginUpdates) ? payload.pluginUpdates : null
-            const status = updates === null ? null : updates[pkg.name]
-            if (isRecord(status) && status.phase === 'restart-required') {
-              release()
-              setRowNotice(pkg.name, { kind: 'error', text: t(restartReasonNoticeKey(status.reason)) })
-              return
-            }
-            if (isRecord(status) && status.phase === 'failed') {
-              release()
-              setRowNotice(pkg.name, { kind: 'error', text: t('pluginReloadFailed') })
-              return
-            }
-            if (isRecord(status) && status.phase === 'reloaded') {
-              release()
-              const after = typeof status.after === 'string' && status.after !== '' ? status.after : ''
-              if (after !== '') setPluginVersion(pkg.name, after)
-              setRowNotice(pkg.name, { kind: 'ok', text: t('ownedPluginReloaded') })
-              void refreshPlugins()
-              return
-            }
-            // `reloading`, a missing entry and any unknown phase keep polling.
-          }
-          schedulePoll()
-        }
-        schedulePoll()
+        release()
+        setRowNotice(pkg.name, { kind: 'error', text: `${t('pluginUpdateFailed')} (HTTP ${submitStatus})` })
       }
 
       const pluginRowNotice = (name) => {
@@ -1405,11 +1193,9 @@ ${UPDATE_CSS}
 
       const pluginRow = (pkg) => {
         const rowPhase = rowUpdate !== null && rowUpdate.name === pkg.name ? rowUpdate.phase : ''
-        const actionLabel = rowPhase === 'reloading'
-          ? t('reloadingPlugin')
-          : rowPhase === 'updating'
-            ? t('updatingPlugin')
-            : t('ownedPluginUpdateAction')
+        const actionLabel = rowPhase === 'updating'
+          ? t('updatingPlugin')
+          : t('ownedPluginUpdateAction')
         return h('div', { className: 'cfr-plugin-row', key: pkg.name },
           h('div', { className: 'cfr-plugin-row-head' },
             h('span', { className: 'cfr-plugin-name' }, pkg.name),

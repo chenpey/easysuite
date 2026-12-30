@@ -1822,9 +1822,8 @@ function createPackageUpdatesChecker(internals = {}) {
 // src/admin.js
 var name = "easydsh-admin";
 var inject = ["webServer", "configEditor", "credentials"];
-var BOOT_ID = randomUUID();
 var UPDATE_STATE_SYMBOL = Symbol.for("easydsh.updateState");
-var defaultUpdateState = globalThis[UPDATE_STATE_SYMBOL] ??= { inFlight: false, reloadStatus: null, pluginUpdates: {} };
+var defaultUpdateState = globalThis[UPDATE_STATE_SYMBOL] ??= { inFlight: false };
 var API_PREFIX = "/easydsh/api";
 var MAX_BODY_BYTES = 64 * 1024;
 var MAX_TOKEN_LENGTH2 = 16 * 1024;
@@ -1852,13 +1851,6 @@ var AdminError = class extends Error {
 };
 function isRecord3(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-function setPackageReloadStatus(state, name2, status) {
-  if (!isRecord3(state)) return;
-  const map = state.pluginUpdates ??= {};
-  if (status === null) delete map[name2];
-  else map[name2] = status;
-  if (name2 === PACKAGE_NAME) state.reloadStatus = status;
 }
 function isOwnerPeer(peer) {
   return peer !== null && typeof peer === "object" && peer.principal?.kind === "owner";
@@ -2062,7 +2054,7 @@ function profileDirFromOptions(options) {
     ...opts.home === void 0 ? {} : { home: opts.home }
   });
 }
-async function describeState(ctx, headers, remoteAddress = "", { strictApiToken = false, updateState = defaultUpdateState } = {}) {
+async function describeState(ctx, headers, remoteAddress = "", { strictApiToken = false } = {}) {
   const { main, connection } = findEntries(ctx);
   if (main === void 0) throw new AdminError("\u627E\u4E0D\u5230 easydsh \u914D\u7F6E\u884C\uFF08\u63D2\u4EF6\u672A\u5B89\u88C5\u6216\u672A\u6B63\u786E\u52A0\u8F7D\uFF09", 404, "missing-entry");
   const effective = entryConfig(main);
@@ -2082,10 +2074,7 @@ async function describeState(ctx, headers, remoteAddress = "", { strictApiToken 
     canSave: !viaCloudflare,
     apiTokenConfigured: apiTokenState.configured,
     apiTokenSource: apiTokenState.source,
-    localOrigin: ctx.webServer.getOrigin(),
-    bootId: BOOT_ID,
-    reloadStatus: isRecord3(updateState?.reloadStatus) ? updateState.reloadStatus : null,
-    pluginUpdates: isRecord3(updateState?.pluginUpdates) ? { ...updateState.pluginUpdates } : {}
+    localOrigin: ctx.webServer.getOrigin()
   };
 }
 async function readJsonBody(req) {
@@ -2882,10 +2871,6 @@ async function updatePluginFromUi(ctx, options = {}) {
   if (pendingWriteCount(ctx) > 0) {
     throw new AdminError("\u914D\u7F6E\u5199\u5165\u6B63\u5728\u8FDB\u884C\uFF0C\u8BF7\u7A0D\u5019\u518D\u8BD5\u3002", 409, "update-in-progress");
   }
-  const hmr = typeof ctx?.get === "function" ? ctx.get("hmr") : ctx?.hmr;
-  if (hmr == null || typeof hmr.runExclusive !== "function" || typeof hmr.reconcileProfile !== "function") {
-    throw new AdminError("\u5F53\u524D DSH \u5BBF\u4E3B\u7248\u672C\u4E0D\u652F\u6301\u63D2\u4EF6\u70ED\u91CD\u8F7D\uFF0C\u8BF7\u5347\u7EA7\u5230\u6700\u65B0\u7248 DSH \u6216\u5728\u7EC8\u7AEF\u66F4\u65B0\u540E\u624B\u52A8\u91CD\u542F\u3002", 501, "hmr-unavailable");
-  }
   const profileDir = profileDirFromOptions(opts);
   if (typeof profileDir !== "string" || profileDir === "") {
     throw new AdminError(`\u5F53\u524D\u73AF\u5883\u65E0\u6CD5\u81EA\u52A8\u66F4\u65B0\u63D2\u4EF6\uFF08\u627E\u4E0D\u5230 DSH profile \u76EE\u5F55\uFF09\uFF1B\u8BF7\u5728 profile \u76EE\u5F55\u8FD0\u884C pnpm update ${targetName}\u3002`, 503, "update-unavailable");
@@ -2902,7 +2887,6 @@ async function updatePluginFromUi(ctx, options = {}) {
     throw new AdminError(`\u5F53\u524D\u73AF\u5883\u65E0\u6CD5\u81EA\u52A8\u66F4\u65B0\u63D2\u4EF6\uFF08\u627E\u4E0D\u5230\u968F DSH \u5B89\u88C5\u7684 pnpm\uFF09\uFF1B\u8BF7\u5728 profile \u76EE\u5F55\u8FD0\u884C pnpm update ${targetName}\u3002`, 503, "update-unavailable");
   }
   state.inFlight = true;
-  let handoffToReload = false;
   try {
     const busy = await probeDshBusy(ctx);
     if (busy === "busy") {
@@ -2911,7 +2895,6 @@ async function updatePluginFromUi(ctx, options = {}) {
     if (busy !== "idle") {
       throw new AdminError("\u65E0\u6CD5\u786E\u8BA4 DSH \u5F53\u524D\u662F\u5426\u7A7A\u95F2\uFF0C\u4E3A\u907F\u514D\u4E2D\u65AD\u6B63\u5728\u8FDB\u884C\u7684\u4EFB\u52A1\uFF0C\u6682\u65F6\u4E0D\u5141\u8BB8\u66F4\u65B0\u63D2\u4EF6\u3002", 503, "busy-unknown");
     }
-    setPackageReloadStatus(state, targetName, null);
     const runUpdate = typeof opts.runUpdate === "function" ? opts.runUpdate : runPnpmUpdateAsync;
     const runLocked = () => runUpdate({
       cwd: profileDir,
@@ -2946,43 +2929,19 @@ async function updatePluginFromUi(ctx, options = {}) {
     }
     const before = typeof result.before === "string" ? result.before : null;
     const after = typeof result.after === "string" ? result.after : null;
-    if (before !== null && after !== null && before === after) {
-      return {
-        statusCode: 200,
-        payload: { ok: true, name: targetName, status: "up-to-date", before, after, bootId: BOOT_ID },
-        reload: null
-      };
-    }
-    handoffToReload = true;
-    setPackageReloadStatus(state, targetName, { phase: "reloading", sourceBootId: BOOT_ID });
-    const reload = () => {
-      void Promise.resolve().then(() => hmr.runExclusive(() => hmr.reconcileProfile())).then((reconciliation) => {
-        const hasRestartReason = typeof reconciliation?.restartReason === "string" && reconciliation.restartReason !== "";
-        const hasPending = Array.isArray(reconciliation?.pending) && reconciliation.pending.length > 0;
-        if (hasRestartReason || hasPending) {
-          setPackageReloadStatus(state, targetName, {
-            phase: "restart-required",
-            reason: hasRestartReason ? reconciliation.restartReason : reconciliation.pending[0]?.reason ?? "pending-modules",
-            sourceBootId: BOOT_ID
-          });
-          ctx?.logger?.warn?.("easydsh: \u63D2\u4EF6\u5DF2\u66F4\u65B0\uFF0C\u4F46\u9700\u8981\u91CD\u542F DSH \u624D\u80FD\u751F\u6548", reconciliation);
-        } else {
-          setPackageReloadStatus(state, targetName, targetName === PACKAGE_NAME ? { phase: "reloaded", sourceBootId: BOOT_ID } : { phase: "reloaded", sourceBootId: BOOT_ID, before, after, postUpdateHint: true });
-        }
-      }).catch((error) => {
-        setPackageReloadStatus(state, targetName, { phase: "failed", detail: errorMessage(error), sourceBootId: BOOT_ID });
-        ctx?.logger?.warn?.("easydsh: HMR \u91CD\u8F7D\u63D2\u4EF6\u5931\u8D25", error);
-      }).finally(() => {
-        state.inFlight = false;
-      });
-    };
+    const unchanged = before !== null && after !== null && before === after;
     return {
-      statusCode: 202,
-      payload: { ok: true, name: targetName, status: "reloading", before, after, bootId: BOOT_ID },
-      reload
+      statusCode: 200,
+      payload: {
+        ok: true,
+        name: targetName,
+        status: unchanged ? "up-to-date" : "updated",
+        before,
+        after
+      }
     };
   } finally {
-    if (!handoffToReload) state.inFlight = false;
+    state.inFlight = false;
   }
 }
 async function deleteSessionFromUi(ctx, body) {
@@ -3032,25 +2991,6 @@ async function handleApi(ctx, req, res, peer, options = {}) {
         if (req.method === "POST") {
           const body = await readOptionalJsonBody(req);
           const outcome = await updatePluginFromUi(ctx, { ...apiOptions, name: body.name });
-          if (typeof outcome.reload === "function") {
-            let triggered = false;
-            const triggerReload = () => {
-              if (triggered) return;
-              triggered = true;
-              clearTimeout(fallbackTimer);
-              outcome.reload();
-            };
-            const delayMs = typeof apiOptions.reloadDelayMs === "number" && apiOptions.reloadDelayMs >= 0 ? apiOptions.reloadDelayMs : 150;
-            const fallbackTimer = setTimeout(triggerReload, delayMs);
-            if (typeof fallbackTimer?.unref === "function") fallbackTimer.unref();
-            if (typeof res.once === "function") {
-              res.once("finish", triggerReload);
-              res.once("close", triggerReload);
-            }
-            sendJson(res, outcome.statusCode, outcome.payload);
-            if (typeof res.once !== "function") triggerReload();
-            return;
-          }
           sendJson(res, outcome.statusCode, outcome.payload);
           return;
         }
@@ -3135,8 +3075,7 @@ async function handleApi(ctx, req, res, peer, options = {}) {
       return;
     }
     if (req.method === "GET") {
-      const updateState = isRecord3(apiOptions.state) ? apiOptions.state : defaultUpdateState;
-      sendJson(res, 200, await describeState(ctx, req.headers, req.socket?.remoteAddress, { updateState }));
+      sendJson(res, 200, await describeState(ctx, req.headers, req.socket?.remoteAddress));
       return;
     }
     if (req.method === "POST") {
@@ -3174,7 +3113,6 @@ function apply(ctx) {
 }
 export {
   API_PREFIX,
-  BOOT_ID,
   apply,
   cleanupFromUi,
   defaultUpdateState,
@@ -3189,6 +3127,5 @@ export {
   provisionFromUi,
   sanitizeUiConfig,
   saveConfig,
-  setPackageReloadStatus,
   updatePluginFromUi
 };

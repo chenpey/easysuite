@@ -7,7 +7,6 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import {
-  BOOT_ID,
   apply,
   cleanupFromUi,
   getTokenState,
@@ -297,7 +296,7 @@ test('the session delete API maps workspace and host failures to fixed status co
 })
 
 
-// --- plugin update & HMR hot-reload API --------------------------------------
+// --- plugin update API --------------------------------------------------------
 
 const UPDATE_FIXTURE_ROOT = await mkdtemp(join(tmpdir(), 'easydsh-update-api-'))
 after(() => rm(UPDATE_FIXTURE_ROOT, { recursive: true, force: true }))
@@ -331,29 +330,15 @@ async function makeProfile({ version = '0.13.2', dependencies = {}, installed = 
 }
 
 /**
- * Admin context whose HMR and DSH services are injectable. The default
+ * Admin context whose DSH services are injectable. The default
  * `agents`/`jobs`/`waterfall` stubs report an idle DSH, so the update busy gate
  * (probeDshBusy) sees no live work; pass `agents: null`/`jobs: null` to model a
- * host without those services.
+ * host without those services. The context exposes no `hmr` service: plugin
+ * updates must not depend on one.
  */
-function makeHmrCtx({ hmr, logger, entries, credentials, agents, jobs, waterfall } = {}) {
+function makeAdminCtx({ logger, entries, credentials, agents, jobs, waterfall } = {}) {
   const warnings = []
-  const resolvedHmr = hmr === undefined
-    ? {
-      calls: [],
-      async runExclusive(fn) {
-        this.calls.push('runExclusive:start')
-        const result = await fn()
-        this.calls.push('runExclusive:end')
-        return result
-      },
-      async reconcileProfile() {
-        this.calls.push('reconcileProfile')
-      },
-    }
-    : hmr
   const services = {
-    hmr: resolvedHmr,
     agents: agents === undefined ? { list: async () => [] } : agents,
     jobs: jobs === undefined ? { list: () => [] } : jobs,
   }
@@ -373,7 +358,7 @@ function makeHmrCtx({ hmr, logger, entries, credentials, agents, jobs, waterfall
     },
     webServer: { getOrigin: () => 'http://127.0.0.1:3080' },
   }
-  return { ctx, hmr: resolvedHmr, warnings }
+  return { ctx, warnings }
 }
 
 function emitterResponse() {
@@ -386,7 +371,7 @@ function emitterResponse() {
 }
 
 test('removed legacy maintenance/restart/package-updates routes return 404', async () => {
-  const { ctx } = makeHmrCtx()
+  const { ctx } = makeAdminCtx()
   for (const [method, url] of [
     ['GET', '/easydsh/api/maintenance'],
     ['POST', '/easydsh/api/restart'],
@@ -399,22 +384,24 @@ test('removed legacy maintenance/restart/package-updates routes return 404', asy
   }
 })
 
-test('GET /easydsh/api/config returns bootId without legacy restart fields', async () => {
-  const { ctx } = makeHmrCtx()
+test('GET /easydsh/api/config carries no boot id, reload state or legacy restart fields', async () => {
+  const { ctx } = makeAdminCtx()
   const res = apiResponse()
   await handleApi(ctx, { method: 'GET', url: '/easydsh/api/config', headers: {} }, res, { principal: { kind: 'owner' } })
   assert.equal(res.status, 200)
   const payload = JSON.parse(res.body)
   assert.equal(payload.ok, true)
-  assert.equal(payload.bootId, BOOT_ID)
+  assert.equal('bootId' in payload, false)
+  assert.equal('reloadStatus' in payload, false)
+  assert.equal('pluginUpdates' in payload, false)
   assert.equal('canRestart' in payload, false)
   assert.equal('platformCanRestart' in payload, false)
   assert.equal('restart' in payload, false)
 })
 
-test('POST /easydsh/api/update updates plugin, flushes 202, and runs hmr.runExclusive(() => hmr.reconcileProfile()) on finish', async () => {
+test('POST /easydsh/api/update updates the plugin and answers 200 with the version pair', async () => {
   const profileDir = await makeProfile({ version: '0.13.2' })
-  const { ctx, hmr } = makeHmrCtx()
+  const { ctx } = makeAdminCtx()
   const res = emitterResponse()
   const state = { inFlight: false }
   const runCalls = []
@@ -423,38 +410,29 @@ test('POST /easydsh/api/update updates plugin, flushes 202, and runs hmr.runExcl
     state,
     profileDir,
     pnpm: RUNTIME_PNPM,
-    reloadDelayMs: 5000,
     runUpdate: async (opts) => {
       runCalls.push(opts)
       return { ok: true, before: '0.13.2', after: '0.13.3' }
     },
   })
 
-  assert.equal(res.status, 202)
+  assert.equal(res.status, 200)
   assert.deepEqual(JSON.parse(res.body), {
     ok: true,
     name: 'easydsh',
-    status: 'reloading',
+    status: 'updated',
     before: '0.13.2',
     after: '0.13.3',
-    bootId: BOOT_ID,
   })
   assert.equal(runCalls.length, 1)
   assert.equal(runCalls[0].cwd, profileDir)
   assert.equal(runCalls[0].pnpmPath, RUNTIME_PNPM)
-  // HMR must wait until the response finishes flushing so the client gets bootId first.
-  assert.deepEqual(hmr.calls, [])
-  assert.equal(state.inFlight, true)
-
-  res.emit('finish')
-  await new Promise((resolve) => setTimeout(resolve, 10))
-  assert.deepEqual(hmr.calls, ['runExclusive:start', 'reconcileProfile', 'runExclusive:end'])
   assert.equal(state.inFlight, false)
 })
 
-test('POST /easydsh/api/update returns 200 up-to-date and skips HMR when version is unchanged', async () => {
+test('POST /easydsh/api/update returns 200 up-to-date when the version is unchanged', async () => {
   const profileDir = await makeProfile({ version: '0.13.2' })
-  const { ctx, hmr } = makeHmrCtx()
+  const { ctx } = makeAdminCtx()
   const res = emitterResponse()
   const state = { inFlight: false }
 
@@ -472,17 +450,13 @@ test('POST /easydsh/api/update returns 200 up-to-date and skips HMR when version
     status: 'up-to-date',
     before: '0.13.2',
     after: '0.13.2',
-    bootId: BOOT_ID,
   })
-  res.emit('finish')
-  await new Promise((resolve) => setTimeout(resolve, 10))
-  assert.deepEqual(hmr.calls, [])
   assert.equal(state.inFlight, false)
 })
 
-test('POST /easydsh/api/update validates owner, method, HMR service, profileDir, pnpm, and update errors', async () => {
+test('POST /easydsh/api/update validates owner, method, profileDir, pnpm, and update errors', async () => {
   const profileDir = await makeProfile()
-  const { ctx } = makeHmrCtx()
+  const { ctx } = makeAdminCtx()
 
   // Non-owner -> 403
   const forbidden = apiResponse()
@@ -495,17 +469,6 @@ test('POST /easydsh/api/update validates owner, method, HMR service, profileDir,
   await handleApi(ctx, { method: 'DELETE', url: '/easydsh/api/update', headers: {} }, wrongMethod, { principal: { kind: 'owner' } })
   assert.equal(wrongMethod.status, 405)
   assert.equal(wrongMethod.headers.allow, 'GET, POST')
-
-  // Missing HMR service -> 501
-  const { ctx: noHmrCtx } = makeHmrCtx({ hmr: null })
-  const noHmr = apiResponse()
-  await handleApi(noHmrCtx, { method: 'POST', url: '/easydsh/api/update', headers: {} }, noHmr, { principal: { kind: 'owner' } }, {
-    state: { inFlight: false },
-    profileDir,
-    pnpm: RUNTIME_PNPM,
-  })
-  assert.equal(noHmr.status, 501)
-  assert.equal(JSON.parse(noHmr.body).code, 'hmr-unavailable')
 
   // Missing profileDir -> 503
   const noProfile = apiResponse()
@@ -542,35 +505,9 @@ test('POST /easydsh/api/update validates owner, method, HMR service, profileDir,
   assert.equal(failState.inFlight, false)
 })
 
-test('updatePluginFromUi logs a warning and releases inFlight if HMR reload rejects', async () => {
-  const profileDir = await makeProfile()
-  const boom = new Error('hmr crashed')
-  const { ctx, warnings } = makeHmrCtx({
-    hmr: {
-      runExclusive: async (fn) => fn(),
-      reconcileProfile: async () => { throw boom },
-    },
-  })
-  const state = { inFlight: false }
-  const outcome = await updatePluginFromUi(ctx, {
-    state,
-    profileDir,
-    pnpm: RUNTIME_PNPM,
-    runUpdate: async () => ({ ok: true, before: '0.13.2', after: '0.13.3' }),
-  })
-  assert.equal(outcome.statusCode, 202)
-  assert.equal(state.inFlight, true)
-  outcome.reload()
-  await new Promise((resolve) => setTimeout(resolve, 10))
-  assert.equal(state.inFlight, false)
-  assert.equal(warnings.length, 1)
-  assert.equal(warnings[0][0], 'easydsh: HMR 重载插件失败')
-  assert.equal(warnings[0][1], boom)
-})
-
 test('concurrent plugin updates and config writes are mutually exclusive (409 update-in-progress)', async () => {
   const profileDir = await makeProfile()
-  const { ctx } = makeHmrCtx()
+  const { ctx } = makeAdminCtx()
 
   // Second update while first is in flight -> 409
   let releaseUpdate
@@ -652,9 +589,9 @@ test('profileDirFromModuleFile and resolveProfileDir locate the DSH profile root
 
 test('POST /easydsh/api/update works end-to-end with default runPnpmUpdateAsync and fake spawn (F1 + F3 env sanitization)', async () => {
   const profileDir = await makeProfile({ version: '0.13.2' })
-  const { ctx, hmr } = makeHmrCtx()
+  const { ctx } = makeAdminCtx()
   const res = emitterResponse()
-  const state = { inFlight: false, reloadStatus: null }
+  const state = { inFlight: false }
   const spawned = []
 
   await handleApi(ctx, { method: 'POST', url: '/easydsh/api/update', headers: {} }, res, { principal: { kind: 'owner' } }, {
@@ -671,7 +608,6 @@ test('POST /easydsh/api/update works end-to-end with default runPnpmUpdateAsync 
       MY_APP_SECRET: 'shh',
       DB_PASSWORD: 'pw',
     },
-    reloadDelayMs: 5000,
     spawn: (cmd, args, opts) => {
       spawned.push({ cmd, args, opts })
       const child = new EventEmitter()
@@ -686,14 +622,13 @@ test('POST /easydsh/api/update works end-to-end with default runPnpmUpdateAsync 
     },
   })
 
-  assert.equal(res.status, 202)
+  assert.equal(res.status, 200)
   assert.deepEqual(JSON.parse(res.body), {
     ok: true,
     name: 'easydsh',
-    status: 'reloading',
+    status: 'updated',
     before: '0.13.2',
     after: '0.13.3',
-    bootId: BOOT_ID,
   })
   assert.equal(spawned.length, 1)
   assert.equal(spawned[0].cmd, '/fake/node')
@@ -705,19 +640,16 @@ test('POST /easydsh/api/update works end-to-end with default runPnpmUpdateAsync 
   for (const secretKey of ['TUNNEL_TOKEN', 'CLOUDFLARE_API_TOKEN', 'OPENAI_API_KEY', 'GITHUB_TOKEN', 'MY_APP_SECRET', 'DB_PASSWORD']) {
     assert.equal(secretKey in spawned[0].opts.env, false, `${secretKey} must be stripped`)
   }
-  res.emit('finish')
-  await new Promise((resolve) => setTimeout(resolve, 15))
-  assert.deepEqual(hmr.calls, ['runExclusive:start', 'reconcileProfile', 'runExclusive:end'])
   assert.equal(state.inFlight, false)
 })
 
 test('runPnpmUpdateAsync failure preserves stderr detail in 502 and timeout holds inFlight until child closes (F1 + F3)', async () => {
   const profileDir = await makeProfile({ version: '0.13.2' })
-  const { ctx } = makeHmrCtx()
+  const { ctx } = makeAdminCtx()
 
   // Non-zero exit preserves stderr detail
   const failRes = apiResponse()
-  const failState = { inFlight: false, reloadStatus: null }
+  const failState = { inFlight: false }
   await handleApi(ctx, { method: 'POST', url: '/easydsh/api/update', headers: {} }, failRes, { principal: { kind: 'owner' } }, {
     state: failState,
     profileDir,
@@ -739,7 +671,7 @@ test('runPnpmUpdateAsync failure preserves stderr detail in 502 and timeout hold
   assert.equal(failState.inFlight, false)
 
   // Timeout sends process-group SIGTERM, escalates past killGraceMs to SIGKILL, and still waits for close before releasing inFlight
-  const timeoutState = { inFlight: false, reloadStatus: null }
+  const timeoutState = { inFlight: false }
   const groupSignals = []
   let childRef
   const timeoutPromise = updatePluginFromUi(ctx, {
@@ -775,61 +707,39 @@ test('runPnpmUpdateAsync failure preserves stderr detail in 502 and timeout hold
   assert.equal(timeoutState.inFlight, false)
 })
 
-test('defaultUpdateState lives on globalThis Symbol and exposes both restart-required and failed on GET /config (F1)', async () => {
+test('defaultUpdateState lives on globalThis Symbol as a single-flight flag only', async () => {
   assert.equal(defaultUpdateState, globalThis[Symbol.for('easydsh.updateState')])
+  assert.deepEqual(Object.keys(defaultUpdateState), ['inFlight'])
   const profileDir = await makeProfile({ version: '0.13.2' })
+  const { ctx } = makeAdminCtx()
 
-  // Case 1: restart-required via production GET /config (no state override)
-  const { ctx: restartCtx, warnings: restartWarnings } = makeHmrCtx({
-    hmr: {
-      runExclusive: async (fn) => fn(),
-      reconcileProfile: async () => ({ warnings: [], pending: [], restartReason: 'package-moved' }),
-    },
-  })
-  const outcome1 = await updatePluginFromUi(restartCtx, {
+  const outcome = await updatePluginFromUi(ctx, {
     profileDir,
     pnpm: RUNTIME_PNPM,
     runUpdate: async () => ({ ok: true, before: '0.13.2', after: '0.13.3' }),
   })
-  assert.equal(outcome1.statusCode, 202)
-  assert.equal(defaultUpdateState.reloadStatus?.phase, 'reloading')
-  outcome1.reload()
-  await new Promise((resolve) => setTimeout(resolve, 15))
-  assert.equal(defaultUpdateState.inFlight, false)
-  assert.equal(restartWarnings.length, 1)
-
-  const configRes1 = apiResponse()
-  await handleApi(restartCtx, { method: 'GET', url: '/easydsh/api/config', headers: {} }, configRes1, { principal: { kind: 'owner' } })
-  assert.equal(configRes1.status, 200)
-  assert.deepEqual(JSON.parse(configRes1.body).reloadStatus, { phase: 'restart-required', reason: 'package-moved', sourceBootId: BOOT_ID })
-
-  // Case 2: failed HMR reload via production GET /config
-  const { ctx: failCtx, warnings: failWarnings } = makeHmrCtx({
-    hmr: {
-      runExclusive: async (fn) => fn(),
-      reconcileProfile: async () => { throw new Error('hmr exploded') },
-    },
+  assert.equal(outcome.statusCode, 200)
+  assert.deepEqual(outcome.payload, {
+    ok: true,
+    name: 'easydsh',
+    status: 'updated',
+    before: '0.13.2',
+    after: '0.13.3',
   })
-  const outcome2 = await updatePluginFromUi(failCtx, {
-    profileDir,
-    pnpm: RUNTIME_PNPM,
-    runUpdate: async () => ({ ok: true, before: '0.13.2', after: '0.13.3' }),
-  })
-  outcome2.reload()
-  await new Promise((resolve) => setTimeout(resolve, 15))
   assert.equal(defaultUpdateState.inFlight, false)
-  assert.equal(failWarnings.length, 1)
 
-  const configRes2 = apiResponse()
-  await handleApi(failCtx, { method: 'GET', url: '/easydsh/api/config', headers: {} }, configRes2, { principal: { kind: 'owner' } })
-  assert.equal(configRes2.status, 200)
-  assert.deepEqual(JSON.parse(configRes2.body).reloadStatus, { phase: 'failed', detail: 'hmr exploded', sourceBootId: BOOT_ID })
-  defaultUpdateState.reloadStatus = null
+  const configRes = apiResponse()
+  await handleApi(ctx, { method: 'GET', url: '/easydsh/api/config', headers: {} }, configRes, { principal: { kind: 'owner' } })
+  assert.equal(configRes.status, 200)
+  const payload = JSON.parse(configRes.body)
+  assert.equal('bootId' in payload, false)
+  assert.equal('reloadStatus' in payload, false)
+  assert.equal('pluginUpdates' in payload, false)
 })
 
-test('a successful HMR reload publishes an explicit reloaded terminal state on GET /easydsh/api/config (R1)', async () => {
+test('the production registration serves GET /config without update-state fields after an update', async () => {
   const profileDir = await makeProfile({ version: '0.13.2' })
-  const { ctx, hmr } = makeHmrCtx()
+  const { ctx } = makeAdminCtx()
   const res = emitterResponse()
 
   // POST /easydsh/api/update without any state injection: the handler must use
@@ -839,18 +749,18 @@ test('a successful HMR reload publishes an explicit reloaded terminal state on G
     pnpm: RUNTIME_PNPM,
     runUpdate: async () => ({ ok: true, before: '0.13.2', after: '0.13.3' }),
   })
-  assert.equal(res.status, 202)
-  assert.equal(defaultUpdateState.reloadStatus?.phase, 'reloading')
-
-  res.emit('finish')
-  await new Promise((resolve) => setTimeout(resolve, 15))
-  assert.deepEqual(hmr.calls, ['runExclusive:start', 'reconcileProfile', 'runExclusive:end'])
+  assert.equal(res.status, 200)
+  assert.deepEqual(JSON.parse(res.body), {
+    ok: true,
+    name: 'easydsh',
+    status: 'updated',
+    before: '0.13.2',
+    after: '0.13.3',
+  })
   assert.equal(defaultUpdateState.inFlight, false)
 
   // GET through the production registration: apply() hands the request to
-  // handleApi(ctx, req, res, peer), so the client sees whatever reloadStatus the
-  // reload left behind. reconcileProfile() resolved with neither restartReason
-  // nor pending, so the terminal state must be an explicit success, not null.
+  // handleApi(ctx, req, res, peer); a finished update leaves no reload state.
   let handler = null
   apply({
     ...ctx,
@@ -865,21 +775,21 @@ test('a successful HMR reload publishes an explicit reloaded terminal state on G
   await handler({ method: 'GET', url: '/easydsh/api/config', headers: {} }, configRes, { principal: { kind: 'owner' } })
   assert.equal(configRes.status, 200)
   const payload = JSON.parse(configRes.body)
-  assert.equal(payload.bootId, BOOT_ID)
-  assert.deepEqual(payload.reloadStatus, { phase: 'reloaded', sourceBootId: BOOT_ID })
-  defaultUpdateState.reloadStatus = null
+  assert.equal('bootId' in payload, false)
+  assert.equal('reloadStatus' in payload, false)
+  assert.equal('pluginUpdates' in payload, false)
 })
 
 test('updatePluginFromUi respects DSH package.json.lock and .plugin-manager/run.json (F3)', async () => {
   const profileDir = await makeProfile({ version: '0.13.2' })
-  const { ctx } = makeHmrCtx()
+  const { ctx } = makeAdminCtx()
   const lockPath = join(profileDir, 'package.json.lock')
 
   // Live holder in package.json.lock -> 409 update-in-progress
   await writeFile(lockPath, '99999\n')
   await assert.rejects(
     () => updatePluginFromUi(ctx, {
-      state: { inFlight: false, reloadStatus: null },
+      state: { inFlight: false },
       profileDir,
       pnpm: RUNTIME_PNPM,
       isAlive: (pid) => pid === 99999,
@@ -890,7 +800,7 @@ test('updatePluginFromUi respects DSH package.json.lock and .plugin-manager/run.
 
   // Stale lock (dead PID) is taken over and cleaned up
   const taken = await updatePluginFromUi(ctx, {
-    state: { inFlight: false, reloadStatus: null },
+    state: { inFlight: false },
     profileDir,
     pnpm: RUNTIME_PNPM,
     isAlive: () => false,
@@ -905,7 +815,7 @@ test('updatePluginFromUi respects DSH package.json.lock and .plugin-manager/run.
   const probedPids = []
   await assert.rejects(
     () => updatePluginFromUi(ctx, {
-      state: { inFlight: false, reloadStatus: null },
+      state: { inFlight: false },
       profileDir,
       pnpm: RUNTIME_PNPM,
       isAlive: (pid) => { probedPids.push(pid); return pid === -88888 },
@@ -919,7 +829,7 @@ test('updatePluginFromUi respects DSH package.json.lock and .plugin-manager/run.
   await writeFile(runFile, JSON.stringify({ pid: 88888 }))
   await assert.rejects(
     () => updatePluginFromUi(ctx, {
-      state: { inFlight: false, reloadStatus: null },
+      state: { inFlight: false },
       profileDir,
       pnpm: RUNTIME_PNPM,
       isAlive: () => false,
@@ -932,13 +842,13 @@ test('updatePluginFromUi respects DSH package.json.lock and .plugin-manager/run.
 
 test('runPnpmUpdateAsync writes .plugin-manager/run.json on spawn, clears after ESRCH on close, and preserves on orphan timeout (F3)', async () => {
   const profileDir = await makeProfile({ version: '0.13.2' })
-  const { ctx } = makeHmrCtx()
+  const { ctx } = makeAdminCtx()
   const runFile = join(profileDir, '.plugin-manager', 'run.json')
 
   // 1. Normal run: run.json exists with { pid, grouped } while child runs, and is removed after close + ESRCH
   let observedRecord = null
   const okOutcome = await updatePluginFromUi(ctx, {
-    state: { inFlight: false, reloadStatus: null },
+    state: { inFlight: false },
     profileDir,
     pnpm: RUNTIME_PNPM,
     platform: 'darwin',
@@ -965,7 +875,7 @@ test('runPnpmUpdateAsync writes .plugin-manager/run.json on spawn, clears after 
   // 2. Orphan timeout: killSettleMs expires without close -> run.json is PRESERVED and blocks subsequent writer even after stale lock takeover
   await assert.rejects(
     () => updatePluginFromUi(ctx, {
-      state: { inFlight: false, reloadStatus: null },
+      state: { inFlight: false },
       profileDir,
       pnpm: RUNTIME_PNPM,
       timeoutMs: 10,
@@ -991,7 +901,7 @@ test('runPnpmUpdateAsync writes .plugin-manager/run.json on spawn, clears after 
   await writeFile(join(profileDir, 'package.json.lock'), '77777\n')
   await assert.rejects(
     () => updatePluginFromUi(ctx, {
-      state: { inFlight: false, reloadStatus: null },
+      state: { inFlight: false },
       profileDir,
       pnpm: RUNTIME_PNPM,
       isAlive: (pid) => pid === -61616,
@@ -1008,7 +918,7 @@ test('a second plugin update is refused while the busy probe of the first is sti
   })
   let releaseGate
   const gate = new Promise((resolve) => { releaseGate = resolve })
-  const { ctx, hmr } = makeHmrCtx({
+  const { ctx } = makeAdminCtx({
     agents: {
       async list() {
         await gate
@@ -1016,7 +926,7 @@ test('a second plugin update is refused while the busy probe of the first is sti
       },
     },
   })
-  const state = { inFlight: false, reloadStatus: null }
+  const state = { inFlight: false }
   const runCalls = []
   const options = {
     state,
@@ -1038,69 +948,41 @@ test('a second plugin update is refused while the busy probe of the first is sti
   assert.equal(state.inFlight, true)
   releaseGate()
   const outcome = await first
-  assert.equal(outcome.statusCode, 202)
-  assert.equal(outcome.payload.name, 'easydev')
+  assert.equal(outcome.statusCode, 200)
+  assert.deepEqual(outcome.payload, {
+    ok: true,
+    name: 'easydev',
+    status: 'updated',
+    before: '0.4.0',
+    after: '0.5.0',
+  })
   assert.equal(runCalls.length, 1)
   assert.equal(runCalls[0].packageName, 'easydev')
-  outcome.reload()
-  await new Promise((resolve) => setTimeout(resolve, 10))
   assert.equal(state.inFlight, false)
-  assert.equal(hmr.calls.length, 3)
 })
 
-test('a non-easydsh package keeps its own terminal reload state and never writes reloadStatus', async () => {
+test('a non-easydsh package update reports its own name and version pair', async () => {
   const profileDir = await makeProfile({
     dependencies: { easydev: 'github:chenpey/easydev' },
     installed: { easydev: '0.4.0' },
   })
-  const staleReloadStatus = { phase: 'failed', detail: 'old self-update failure', sourceBootId: 'boot-old' }
-
-  const restartCtx = makeHmrCtx({
-    hmr: {
-      calls: [],
-      async runExclusive(fn) { return fn() },
-      async reconcileProfile() { return { restartReason: 'package-moved' } },
-    },
-  })
-  const restartState = { inFlight: false, reloadStatus: staleReloadStatus }
-  const restartOutcome = await updatePluginFromUi(restartCtx.ctx, {
+  const { ctx } = makeAdminCtx()
+  const state = { inFlight: false }
+  const outcome = await updatePluginFromUi(ctx, {
     name: 'easydev',
-    state: restartState,
+    state,
     profileDir,
     pnpm: RUNTIME_PNPM,
     runUpdate: async () => ({ ok: true, before: '0.4.0', after: '0.5.0' }),
   })
-  restartOutcome.reload()
-  await new Promise((resolve) => setTimeout(resolve, 10))
-  assert.deepEqual(restartState.pluginUpdates.easydev, {
-    phase: 'restart-required',
-    reason: 'package-moved',
-    sourceBootId: BOOT_ID,
-  })
-  // The bundle's own mirror is untouched: another plugin's state never leaks.
-  assert.deepEqual(restartState.reloadStatus, staleReloadStatus)
-
-  const failCtx = makeHmrCtx({
-    hmr: {
-      calls: [],
-      async runExclusive(fn) { return fn() },
-      async reconcileProfile() { throw new Error('reconcile exploded') },
-    },
-  })
-  const failState = { inFlight: false, reloadStatus: staleReloadStatus }
-  const failOutcome = await updatePluginFromUi(failCtx.ctx, {
+  assert.equal(outcome.statusCode, 200)
+  assert.deepEqual(outcome.payload, {
+    ok: true,
     name: 'easydev',
-    state: failState,
-    profileDir,
-    pnpm: RUNTIME_PNPM,
-    runUpdate: async () => ({ ok: true, before: '0.4.0', after: '0.5.0' }),
+    status: 'updated',
+    before: '0.4.0',
+    after: '0.5.0',
   })
-  failOutcome.reload()
-  await new Promise((resolve) => setTimeout(resolve, 10))
-  assert.deepEqual(failState.pluginUpdates.easydev, {
-    phase: 'failed',
-    detail: 'reconcile exploded',
-    sourceBootId: BOOT_ID,
-  })
-  assert.deepEqual(failState.reloadStatus, staleReloadStatus)
+  assert.equal(outcome.reload, undefined)
+  assert.equal(state.inFlight, false)
 })

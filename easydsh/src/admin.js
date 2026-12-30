@@ -4,12 +4,12 @@
  * It outlives the main plugin's config reloads and serves the settings page's
  * JSON API: read state, save configuration, store or clear the Tunnel token in
  * DSH Credentials, add the public hostname to connection.trustedHosts, check
- * whether a newer EasyDSH exists on GitHub (`GET /update`), and trigger an
- * in-process plugin update + HMR hot-reload (`POST /update`) without
- * restarting the DSH desktop application.
+ * whether a newer EasyDSH exists on GitHub (`GET /update`), and update an
+ * installed plugin in place (`POST /update`); the new version takes effect only
+ * after DSH is restarted.
  * Saving is allowed only on a direct (non-Cloudflare) request because a main
- * plugin reload restarts cloudflared and would cut a request arriving through
- * the tunnel.
+ * plugin config reload restarts cloudflared and would cut a request arriving
+ * through the tunnel.
  */
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
@@ -42,18 +42,11 @@ import { createPackageUpdatesChecker, createUpdateChecker } from './update-check
 export const name = 'easydsh-admin'
 export const inject = ['webServer', 'configEditor', 'credentials']
 
-/**
- * Identity of this loaded admin module instance. Module-level on purpose:
- * config reloads keep the same module, whereas an HMR plugin reload evicts and
- * re-imports the new version with a fresh `BOOT_ID`.
- */
-export const BOOT_ID = randomUUID()
-
-/** Module-level single-flight lock for in-process plugin updates. */
-// Stored on globalThis under a well-known Symbol so terminal HMR reload status
-// survives when hmr.reconcileProfile() replaces this module with a new instance.
+/** Module-level single-flight lock for plugin updates. */
+// Stored on globalThis under a well-known Symbol so the in-flight guard spans
+// the module instances a config reload may create.
 const UPDATE_STATE_SYMBOL = Symbol.for('easydsh.updateState')
-export const defaultUpdateState = (globalThis[UPDATE_STATE_SYMBOL] ??= { inFlight: false, reloadStatus: null, pluginUpdates: {} })
+export const defaultUpdateState = (globalThis[UPDATE_STATE_SYMBOL] ??= { inFlight: false })
 
 /** Route prefix of the settings page API. */
 export const API_PREFIX = '/easydsh/api'
@@ -91,25 +84,6 @@ class AdminError extends Error {
 
 function isRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
-}
-
-/**
- * Record the status of one updated package and keep the two views in step:
- * - `pluginUpdates[name]` carries every package's own terminal state (the
- *   settings page polls it per row so two rows can never mix states),
- * - `reloadStatus` stays an exact mirror of the installed bundle's own status
- *   (v0.14.0 browser code only reads that field while polling right after an
- *   EasyDSH self-update, and a release that leaves `dist/admin.js` untouched
- *   keeps `BOOT_ID`, so the explicit `reloaded` terminal state must survive).
- * The state object is shared through `globalThis` and may predate this field,
- * so the map is created in place rather than by replacing the object.
- */
-export function setPackageReloadStatus(state, name, status) {
-  if (!isRecord(state)) return
-  const map = (state.pluginUpdates ??= {})
-  if (status === null) delete map[name]
-  else map[name] = status
-  if (name === PACKAGE_NAME) state.reloadStatus = status
 }
 
 /** @param peer - admitted DSH Peer; only the owner principal may manage settings. */
@@ -380,7 +354,7 @@ function profileDirFromOptions(options) {
   })
 }
 
-async function describeState(ctx, headers, remoteAddress = '', { strictApiToken = false, updateState = defaultUpdateState } = {}) {
+async function describeState(ctx, headers, remoteAddress = '', { strictApiToken = false } = {}) {
   const { main, connection } = findEntries(ctx)
   if (main === undefined) throw new AdminError('找不到 easydsh 配置行（插件未安装或未正确加载）', 404, 'missing-entry')
   const effective = entryConfig(main)
@@ -401,9 +375,6 @@ async function describeState(ctx, headers, remoteAddress = '', { strictApiToken 
     apiTokenConfigured: apiTokenState.configured,
     apiTokenSource: apiTokenState.source,
     localOrigin: ctx.webServer.getOrigin(),
-    bootId: BOOT_ID,
-    reloadStatus: isRecord(updateState?.reloadStatus) ? updateState.reloadStatus : null,
-    pluginUpdates: isRecord(updateState?.pluginUpdates) ? { ...updateState.pluginUpdates } : {},
   }
 }
 
@@ -478,7 +449,7 @@ function pendingWriteCount(ctx) {
   return pendingWrites.get(ctx) ?? 0
 }
 
-/** Reject settings writes while an in-process plugin update is running. */
+/** Reject settings writes while a plugin update is running. */
 function assertUpdateIdle(state = defaultUpdateState) {
   if (state?.inFlight === true) {
     throw new AdminError('插件正在更新，配置暂时只读；请稍后重试。', 409, 'update-in-progress')
@@ -1316,23 +1287,18 @@ function createRequestAbort(req, res) {
 
 
 /**
- * Update one installed self-authored plugin in-place (`pnpm update <name>`) and
- * schedule an in-process DSH HMR profile reconciliation
- * (`hmr.runExclusive(() => hmr.reconcileProfile())`) to hot-reload it without
- * restarting the DSH desktop application.
+ * Update one installed self-authored plugin in place (`pnpm update <name>`).
+ * The new version takes effect only after DSH is restarted, and the HTTP
+ * answer reports the outcome of the package update itself.
  *
  * `opts.name` selects the target and defaults to the installed bundle
- * (`easydsh`), so the pre-existing self-update contract is unchanged. The single
- * validation boundary lives here: the name is checked with `isPackageName` and
- * matched against the profile's installed owned-plugin list before it can reach
- * `pnpm update` as one argv token.
+ * (`easydsh`). The single validation boundary lives here: the name is checked
+ * with `isPackageName` and matched against the profile's installed
+ * owned-plugin list before it can reach `pnpm update` as one argv token.
  *
- * Returns `{ statusCode, payload, reload }`:
- * - When a new version was installed, `statusCode` is `202` and `reload()`
- *   must be invoked after flushing the HTTP response so the client receives
- *   the current `bootId` before the plugin is reloaded.
- * - When the installed version did not change, `statusCode` is `200` and
- *   `reload` is `null`.
+ * Returns `{ statusCode: 200, payload }` with `status: 'updated'` when a new
+ * version was installed, or `status: 'up-to-date'` when the installed version
+ * did not change.
  */
 export async function updatePluginFromUi(ctx, options = {}) {
   const opts = isRecord(options) ? options : {}
@@ -1346,10 +1312,6 @@ export async function updatePluginFromUi(ctx, options = {}) {
   }
   if (pendingWriteCount(ctx) > 0) {
     throw new AdminError('配置写入正在进行，请稍候再试。', 409, 'update-in-progress')
-  }
-  const hmr = typeof ctx?.get === 'function' ? ctx.get('hmr') : ctx?.hmr
-  if (hmr == null || typeof hmr.runExclusive !== 'function' || typeof hmr.reconcileProfile !== 'function') {
-    throw new AdminError('当前 DSH 宿主版本不支持插件热重载，请升级到最新版 DSH 或在终端更新后手动重启。', 501, 'hmr-unavailable')
   }
   const profileDir = profileDirFromOptions(opts)
   if (typeof profileDir !== 'string' || profileDir === '') {
@@ -1368,11 +1330,10 @@ export async function updatePluginFromUi(ctx, options = {}) {
   }
 
   state.inFlight = true
-  let handoffToReload = false
   try {
-    // Fail closed before touching the profile: an in-process reload of a plugin
-    // the current session is using (rules/skills providers included) must not
-    // start while DSH is running work we could not rule out.
+    // Fail closed before touching the profile: replacing a plugin the current
+    // session is using (rules/skills providers included) must not start while
+    // DSH is running work we could not rule out.
     const busy = await probeDshBusy(ctx)
     if (busy === 'busy') {
       throw new AdminError('DSH 正在运行任务或存在排队/定时任务，请等任务结束后再更新插件。', 409, 'dsh-busy')
@@ -1380,7 +1341,6 @@ export async function updatePluginFromUi(ctx, options = {}) {
     if (busy !== 'idle') {
       throw new AdminError('无法确认 DSH 当前是否空闲，为避免中断正在进行的任务，暂时不允许更新插件。', 503, 'busy-unknown')
     }
-    setPackageReloadStatus(state, targetName, null)
     const runUpdate = typeof opts.runUpdate === 'function' ? opts.runUpdate : runPnpmUpdateAsync
     const runLocked = () => runUpdate({
       cwd: profileDir,
@@ -1419,55 +1379,19 @@ export async function updatePluginFromUi(ctx, options = {}) {
     }
     const before = typeof result.before === 'string' ? result.before : null
     const after = typeof result.after === 'string' ? result.after : null
-    if (before !== null && after !== null && before === after) {
-      return {
-        statusCode: 200,
-        payload: { ok: true, name: targetName, status: 'up-to-date', before, after, bootId: BOOT_ID },
-        reload: null,
-      }
-    }
-    handoffToReload = true
-    setPackageReloadStatus(state, targetName, { phase: 'reloading', sourceBootId: BOOT_ID })
-    const reload = () => {
-      void Promise.resolve()
-        .then(() => hmr.runExclusive(() => hmr.reconcileProfile()))
-        .then((reconciliation) => {
-          const hasRestartReason = typeof reconciliation?.restartReason === 'string' && reconciliation.restartReason !== ''
-          const hasPending = Array.isArray(reconciliation?.pending) && reconciliation.pending.length > 0
-          if (hasRestartReason || hasPending) {
-            setPackageReloadStatus(state, targetName, {
-              phase: 'restart-required',
-              reason: hasRestartReason ? reconciliation.restartReason : (reconciliation.pending[0]?.reason ?? 'pending-modules'),
-              sourceBootId: BOOT_ID,
-            })
-            ctx?.logger?.warn?.('easydsh: 插件已更新，但需要重启 DSH 才能生效', reconciliation)
-          } else {
-            // Explicit success terminal state: a release that leaves dist/admin.js
-            // untouched keeps BOOT_ID, so the client cannot detect success by
-            // bootId alone and would otherwise report a reload timeout. Updated
-            // packages other than the bundle carry their own version pair and a
-            // post-update reminder: their own sync step or a DSH restart may
-            // still be required, and this plugin never runs it for them.
-            setPackageReloadStatus(state, targetName, targetName === PACKAGE_NAME
-              ? { phase: 'reloaded', sourceBootId: BOOT_ID }
-              : { phase: 'reloaded', sourceBootId: BOOT_ID, before, after, postUpdateHint: true })
-          }
-        })
-        .catch((error) => {
-          setPackageReloadStatus(state, targetName, { phase: 'failed', detail: errorMessage(error), sourceBootId: BOOT_ID })
-          ctx?.logger?.warn?.('easydsh: HMR 重载插件失败', error)
-        })
-        .finally(() => {
-          state.inFlight = false
-        })
-    }
+    const unchanged = before !== null && after !== null && before === after
     return {
-      statusCode: 202,
-      payload: { ok: true, name: targetName, status: 'reloading', before, after, bootId: BOOT_ID },
-      reload,
+      statusCode: 200,
+      payload: {
+        ok: true,
+        name: targetName,
+        status: unchanged ? 'up-to-date' : 'updated',
+        before,
+        after,
+      },
     }
   } finally {
-    if (!handoffToReload) state.inFlight = false
+    state.inFlight = false
   }
 }
 
@@ -1525,27 +1449,6 @@ export async function handleApi(ctx, req, res, peer, options = {}) {
         if (req.method === 'POST') {
           const body = await readOptionalJsonBody(req)
           const outcome = await updatePluginFromUi(ctx, { ...apiOptions, name: body.name })
-          if (typeof outcome.reload === 'function') {
-            let triggered = false
-            const triggerReload = () => {
-              if (triggered) return
-              triggered = true
-              clearTimeout(fallbackTimer)
-              outcome.reload()
-            }
-            const delayMs = typeof apiOptions.reloadDelayMs === 'number' && apiOptions.reloadDelayMs >= 0
-              ? apiOptions.reloadDelayMs
-              : 150
-            const fallbackTimer = setTimeout(triggerReload, delayMs)
-            if (typeof fallbackTimer?.unref === 'function') fallbackTimer.unref()
-            if (typeof res.once === 'function') {
-              res.once('finish', triggerReload)
-              res.once('close', triggerReload)
-            }
-            sendJson(res, outcome.statusCode, outcome.payload)
-            if (typeof res.once !== 'function') triggerReload()
-            return
-          }
           sendJson(res, outcome.statusCode, outcome.payload)
           return
         }
@@ -1630,8 +1533,7 @@ export async function handleApi(ctx, req, res, peer, options = {}) {
       return
     }
     if (req.method === 'GET') {
-      const updateState = isRecord(apiOptions.state) ? apiOptions.state : defaultUpdateState
-      sendJson(res, 200, await describeState(ctx, req.headers, req.socket?.remoteAddress, { updateState }))
+      sendJson(res, 200, await describeState(ctx, req.headers, req.socket?.remoteAddress))
       return
     }
     if (req.method === 'POST') {

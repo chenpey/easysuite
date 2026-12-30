@@ -4,7 +4,7 @@
  * Reads EasyDSH's `package.json` published on raw.githubusercontent.com (a
  * plain static file, no API rate limit) and compares its `version` with the
  * installed package version so the plugin Settings page can offer one-click
- * in-process update & hot-reload when a newer release exists.
+ * update when a newer release exists.
  *
  * Every failure path — offline Host, GitHub hiccup, non-JSON body, malformed
  * version — degrades to a silent answer (`{ current, latest: null,

@@ -4,8 +4,8 @@
  * Shared by the admin HTTP layer (`src/admin.js`) and its tests:
  * - the profile dependency scan behind `GET /easydsh/api/plugins` and the
  *   update allowlist (only dependencies whose spec is `github:chenpey/...`),
- * - the fail-closed DSH busy probe that refuses an in-process plugin update
- *   while DSH is running a task, a background job or a scheduled reminder.
+ * - the fail-closed DSH busy probe that refuses a plugin update while DSH is
+ *   running a task, a background job or a scheduled reminder.
  *
  * Pure Node built-ins plus `scripts/lifecycle-core.mjs` constants only, so the
  * admin Host bundle can inline it without Cordis or Host imports.
@@ -24,8 +24,8 @@ export const OWNED_SPEC_RE = /^github:chenpey\//iu
 /**
  * Plugins that maintain their own update reminder and update flow on their own
  * settings page. EasyDev is mounted through DSH's session preset, so an update
- * only takes effect after a full DSH restart rather than an in-process HMR
- * reconcile; EasyDSH therefore neither lists nor updates it here.
+ * only takes effect after a full DSH restart; EasyDSH therefore neither lists
+ * nor updates it here.
  */
 const SELF_MANAGED_PACKAGES = new Set(['@local/easydev'])
 
@@ -80,7 +80,7 @@ function readService(ctx, name) {
  * - a running or stopping background job (global roster and every live agent),
  * - an armed reminder (`kind === 'schedule'`) in a loaded session.
  * Missing services, malformed shapes and thrown probes all report `unknown`:
- * an in-process plugin reload must never interrupt work it could not rule out.
+ * a plugin update must never interrupt work it could not rule out.
  * @returns 'idle' | 'busy' | 'unknown'.
  */
 export async function probeDshBusy(ctx) {

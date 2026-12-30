@@ -3,9 +3,10 @@
  *
  * These exercise the real public HTTP entry (`handleApi`) rather than internal
  * helpers: the self-authored plugin list (`GET /easydsh/api/plugins`), the
- * per-package update + in-process hot reload (`POST /easydsh/api/update` with an
- * optional `{ name }`), the fail-closed DSH busy gate, and the per-package
- * reload status map (`pluginUpdates`) that keeps two rows from mixing states.
+ * per-package update (`POST /easydsh/api/update` with an optional `{ name }`)
+ * and the fail-closed DSH busy gate. A successful update reports the installed
+ * version pair and takes effect only after a DSH restart, so the host needs no
+ * DSH reload service at all.
  *
  * Fixtures: one throwaway profile whose `dependencies` carry installed
  * `github:chenpey/...` plugins (`easydsh`, `easydev`, and the real-form
@@ -19,7 +20,7 @@ import { EventEmitter } from 'node:events'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { BOOT_ID, handleApi } from '../src/admin.js'
+import { handleApi } from '../src/admin.js'
 
 const FIXTURE_ROOT = await mkdtemp(join(tmpdir(), 'easydsh-plugin-update-'))
 after(() => rm(FIXTURE_ROOT, { recursive: true, force: true }))
@@ -57,23 +58,14 @@ async function makeProfile() {
 }
 
 /**
- * Admin context whose HMR/agents/jobs/waterfall services are injectable.
- * Passing `agents: null` (or `jobs: null`) simulates a host without that service.
+ * Admin context whose agents/jobs/waterfall services are injectable.
+ * Passing `agents: null` (or `jobs: null`) simulates a host without that
+ * service. The context deliberately exposes no `hmr` service: a plugin update
+ * must work without one.
  */
-function makeCtx({ hmr, agents = { list: async () => [] }, jobs = { list: () => [] }, waterfall } = {}) {
-  const calls = []
+function makeCtx({ agents = { list: async () => [] }, jobs = { list: () => [] }, waterfall } = {}) {
   const warnings = []
-  const resolvedHmr = hmr ?? {
-    calls,
-    async runExclusive(fn) {
-      calls.push('runExclusive:start')
-      const result = await fn()
-      calls.push('runExclusive:end')
-      return result
-    },
-    async reconcileProfile() { calls.push('reconcileProfile') },
-  }
-  const services = { hmr: resolvedHmr, agents, jobs }
+  const services = { agents, jobs }
   const ctx = {
     get: (name) => services[name],
     logger: { warn: (...args) => warnings.push(args) },
@@ -90,7 +82,7 @@ function makeCtx({ hmr, agents = { list: async () => [] }, jobs = { list: () => 
     },
     webServer: { getOrigin: () => 'http://127.0.0.1:3080' },
   }
-  return { ctx, hmr: resolvedHmr, calls, warnings }
+  return { ctx, warnings }
 }
 
 function emitterResponse() {
@@ -126,8 +118,6 @@ function jsonRequest(url, body, headers = {}) {
 function bodylessRequest(url, headers = {}) {
   return { url, method: 'POST', headers }
 }
-
-const tick = (ms = 10) => new Promise((resolve) => setTimeout(resolve, ms))
 
 function readConfig(ctx, state, profileDir) {
   const res = apiResponse()
@@ -193,9 +183,9 @@ test('GET /easydsh/api/plugins lists installed self-authored plugins with upstre
   assert.equal(requested.length, 4)
 })
 
-test('POST /easydsh/api/update updates a named owned plugin and reports its own reload status', async () => {
+test('POST /easydsh/api/update updates a named owned plugin and answers with its version pair', async () => {
   const profileDir = await makeProfile()
-  const { ctx, hmr, calls, warnings } = makeCtx()
+  const { ctx, warnings } = makeCtx()
   const state = { inFlight: false }
   const runCalls = []
   const res = emitterResponse()
@@ -204,49 +194,58 @@ test('POST /easydsh/api/update updates a named owned plugin and reports its own 
     state,
     profileDir,
     pnpm: RUNTIME_PNPM,
-    reloadDelayMs: 5000,
     runUpdate: async (opts) => {
       runCalls.push(opts)
       return { ok: true, before: '0.4.0', after: '0.5.0' }
     },
   })
 
-  assert.equal(res.status, 202)
+  assert.equal(res.status, 200)
   assert.deepEqual(JSON.parse(res.body), {
     ok: true,
     name: 'easydev',
-    status: 'reloading',
+    status: 'updated',
     before: '0.4.0',
     after: '0.5.0',
-    bootId: BOOT_ID,
   })
   assert.equal(runCalls.length, 1)
   assert.equal(runCalls[0].packageName, 'easydev')
   assert.equal(runCalls[0].cwd, profileDir)
   assert.equal(runCalls[0].pnpmPath, RUNTIME_PNPM)
-  // The reload waits for the response so the client receives bootId first.
-  assert.deepEqual(hmr.calls, [])
-  assert.equal(state.inFlight, true)
-
-  res.emit('finish')
-  await tick()
-  assert.deepEqual(hmr.calls, ['runExclusive:start', 'reconcileProfile', 'runExclusive:end'])
   assert.equal(state.inFlight, false)
   assert.equal(warnings.length, 0)
-  assert.equal(calls.filter((entry) => typeof entry !== 'string').length, 0)
 
   const payload = await readConfig(ctx, state, profileDir)
-  assert.equal(payload.reloadStatus, null)
-  assert.deepEqual(payload.pluginUpdates.easydev, {
-    phase: 'reloaded',
-    sourceBootId: BOOT_ID,
-    before: '0.4.0',
-    after: '0.5.0',
-    postUpdateHint: true,
-  })
+  assert.equal('bootId' in payload, false)
+  assert.equal('reloadStatus' in payload, false)
+  assert.equal('pluginUpdates' in payload, false)
 })
 
-test('POST /easydsh/api/update without a JSON body still updates easydsh and mirrors reloadStatus', async () => {
+test('POST /easydsh/api/update reports up-to-date for an unchanged installed version', async () => {
+  const profileDir = await makeProfile()
+  const { ctx } = makeCtx()
+  const state = { inFlight: false }
+  const res = emitterResponse()
+
+  await handleApi(ctx, jsonRequest('/easydsh/api/update', { name: 'easydev' }), res, OWNER, {
+    state,
+    profileDir,
+    pnpm: RUNTIME_PNPM,
+    runUpdate: async () => ({ ok: true, before: '0.4.0', after: '0.4.0' }),
+  })
+
+  assert.equal(res.status, 200)
+  assert.deepEqual(JSON.parse(res.body), {
+    ok: true,
+    name: 'easydev',
+    status: 'up-to-date',
+    before: '0.4.0',
+    after: '0.4.0',
+  })
+  assert.equal(state.inFlight, false)
+})
+
+test('POST /easydsh/api/update without a JSON body still updates easydsh', async () => {
   const profileDir = await makeProfile()
   const variants = [
     { label: 'no headers at all', request: bodylessRequest('/easydsh/api/update') },
@@ -255,7 +254,7 @@ test('POST /easydsh/api/update without a JSON body still updates easydsh and mir
   ]
 
   for (const variant of variants) {
-    const { ctx, hmr } = makeCtx()
+    const { ctx } = makeCtx()
     const state = { inFlight: false }
     const runCalls = []
     const res = emitterResponse()
@@ -263,31 +262,26 @@ test('POST /easydsh/api/update without a JSON body still updates easydsh and mir
       state,
       profileDir,
       pnpm: RUNTIME_PNPM,
-      reloadDelayMs: 5000,
       runUpdate: async (opts) => {
         runCalls.push(opts)
         return { ok: true, before: '0.14.0', after: '0.15.0' }
       },
     })
-    assert.equal(res.status, 202, variant.label)
+    assert.equal(res.status, 200, variant.label)
     assert.deepEqual(JSON.parse(res.body), {
       ok: true,
       name: 'easydsh',
-      status: 'reloading',
+      status: 'updated',
       before: '0.14.0',
       after: '0.15.0',
-      bootId: BOOT_ID,
     }, variant.label)
     assert.equal(runCalls[0].packageName, 'easydsh', variant.label)
-    res.emit('finish')
-    await tick()
-    assert.deepEqual(hmr.calls, ['runExclusive:start', 'reconcileProfile', 'runExclusive:end'], variant.label)
     assert.equal(state.inFlight, false, variant.label)
 
     const payload = await readConfig(ctx, state, profileDir)
-    // The v0.14.0 shape is preserved exactly for old clients polling reloadStatus.
-    assert.deepEqual(payload.reloadStatus, { phase: 'reloaded', sourceBootId: BOOT_ID }, variant.label)
-    assert.deepEqual(payload.pluginUpdates.easydsh, { phase: 'reloaded', sourceBootId: BOOT_ID }, variant.label)
+    assert.equal('reloadStatus' in payload, false, variant.label)
+    assert.equal('pluginUpdates' in payload, false, variant.label)
+    assert.equal('bootId' in payload, false, variant.label)
   }
 })
 
@@ -360,7 +354,7 @@ test('POST /easydsh/api/update refuses unsafe names, non-owned plugins and a bus
   ]
 
   for (const entry of cases) {
-    const { ctx, hmr } = makeCtx(entry.busy ?? {})
+    const { ctx } = makeCtx(entry.busy ?? {})
     const state = { inFlight: false }
     const runCalls = []
     const res = emitterResponse()
@@ -378,7 +372,6 @@ test('POST /easydsh/api/update refuses unsafe names, non-owned plugins and a bus
     assert.equal(payload.ok, false, entry.label)
     assert.equal(payload.code, entry.code, entry.label)
     assert.deepEqual(runCalls, [], entry.label)
-    assert.deepEqual(hmr.calls, [], entry.label)
     assert.equal(state.inFlight, false, entry.label)
   }
 })

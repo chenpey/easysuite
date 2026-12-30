@@ -6,10 +6,18 @@
  * installed package version so the plugin Settings page can offer one-click
  * update when a newer release exists.
  *
+ * Every answer reports two local versions: `current` (the version loaded by the
+ * running DSH process) and `installed` (the version on disk right now). pnpm
+ * overwrites `package.json` in place, so after an update the disk already holds
+ * the new release while DSH keeps running the previous one until it restarts;
+ * `restartRequired` flags that state, and `hasUpdate` compares `latest` with
+ * `installed` because a newer release still sitting on disk needs no download.
+ *
  * Every failure path — offline Host, GitHub hiccup, non-JSON body, malformed
- * version — degrades to a silent answer (`{ current, latest: null,
- * hasUpdate: false, checkedAt, error }`), never a throw: a check must never
- * turn into an error banner on page load.
+ * version — degrades to a silent answer (`{ current, installed, latest: null,
+ * hasUpdate: false, restartRequired, checkedAt, error }`) that still carries
+ * the local versions so a pending restart stays visible offline; never a
+ * throw: a check must never turn into an error banner on page load.
  *
  * Answers are cached in the Host process for a single short TTL (60 seconds by
  * default), successful and failed alike; `{ refresh: true }` bypasses and
@@ -53,9 +61,25 @@ export function compareVersions(a, b) {
   return left.prerelease < right.prerelease ? -1 : 1
 }
 
-function defaultReadLocalVersion() {
+function defaultReadInstalledVersion() {
   const manifest = JSON.parse(readFileSync(fileURLToPath(new URL('../package.json', import.meta.url)), 'utf8'))
   return String(manifest?.version ?? '')
+}
+
+// DSH loads this module once, at startup; pnpm overwrites `package.json` in
+// place afterwards. The version read HERE is therefore the running version,
+// while re-reading the file later yields the on-disk installed version.
+const MODULE_VERSION = (() => {
+  try {
+    const manifest = JSON.parse(readFileSync(fileURLToPath(new URL('../package.json', import.meta.url)), 'utf8'))
+    return typeof manifest?.version === 'string' ? manifest.version.trim() : ''
+  } catch {
+    return ''
+  }
+})()
+
+function defaultReadRunningVersion() {
+  return MODULE_VERSION
 }
 
 function shortMessage(error) {
@@ -65,25 +89,61 @@ function shortMessage(error) {
 
 /**
  * Build one update checker over its injected boundaries.
- * `check({ refresh })` returns `{ current, latest, hasUpdate, checkedAt, error? }`.
+ *
+ * `readInstalledVersion` (default: re-read `../package.json`) is the on-disk
+ * installed version; `readRunningVersion` (default: the version captured when
+ * this module loaded) is the version the running DSH process still uses.
+ *
+ * `check({ refresh })` returns `{ current, installed, latest, hasUpdate,
+ * restartRequired, checkedAt, error? }`.
  */
 export function createUpdateChecker(internals = {}) {
   const ttlMs = internals.ttlMs ?? DEFAULT_TTL_MS
   const timeoutMs = internals.timeoutMs ?? DEFAULT_TIMEOUT_MS
   const manifestUrl = internals.manifestUrl ?? UPDATE_MANIFEST_URL
   const now = internals.now ?? Date.now
-  const readLocalVersion = internals.readLocalVersion ?? defaultReadLocalVersion
+  const readInstalledVersion = internals.readInstalledVersion ?? defaultReadInstalledVersion
+  const readRunningVersion = internals.readRunningVersion ?? defaultReadRunningVersion
   let cached = null
 
-  const failed = (checkedAt, current, error) => ({ current, latest: null, hasUpdate: false, checkedAt, error })
+  const failed = (checkedAt, versions, error) => ({
+    current: versions.current,
+    installed: versions.installed,
+    latest: null,
+    hasUpdate: false,
+    restartRequired: versions.restartRequired,
+    checkedAt,
+    error,
+  })
 
   const probe = async checkedAt => {
-    let current
+    let installed = ''
     try {
-      current = readLocalVersion()
+      const value = readInstalledVersion()
+      installed = typeof value === 'string' ? value.trim() : ''
     } catch (error) {
-      return failed(checkedAt, '', shortMessage(error))
+      return failed(checkedAt, { current: '', installed: '', restartRequired: false }, shortMessage(error))
     }
+    let running = ''
+    try {
+      const value = readRunningVersion()
+      running = typeof value === 'string' ? value.trim() : ''
+    } catch {
+      running = ''
+    }
+    // `current` always has a value: the running version when known, else the
+    // installed one (the running read failed or the module was loaded without a
+    // readable manifest).
+    const current = running !== '' ? running : installed
+    let restartRequired = false
+    if (installed !== '' && current !== '') {
+      try {
+        restartRequired = compareVersions(installed, current) > 0
+      } catch (error) {
+        return failed(checkedAt, { current, installed, restartRequired: false }, shortMessage(error))
+      }
+    }
+    const versions = { current, installed, restartRequired }
     const fetchImpl = internals.fetch ?? ((url, init) => globalThis.fetch(url, init))
     try {
       const response = await fetchImpl(manifestUrl, {
@@ -91,21 +151,28 @@ export function createUpdateChecker(internals = {}) {
         headers: { accept: 'application/json' },
       })
       if (!response?.ok) {
-        return failed(checkedAt, current, `manifest request failed with HTTP ${response?.status ?? 'error'}`)
+        return failed(checkedAt, versions, `manifest request failed with HTTP ${response?.status ?? 'error'}`)
       }
       let manifest
       try {
         manifest = await response.json()
       } catch (error) {
-        return failed(checkedAt, current, `manifest is not valid JSON: ${shortMessage(error)}`)
+        return failed(checkedAt, versions, `manifest is not valid JSON: ${shortMessage(error)}`)
       }
       const latest = typeof manifest?.version === 'string' ? manifest.version.trim() : ''
       if (!VERSION_RE.test(latest)) {
-        return failed(checkedAt, current, 'manifest version is missing or not a valid x.y.z version')
+        return failed(checkedAt, versions, 'manifest version is missing or not a valid x.y.z version')
       }
-      return { current, latest, hasUpdate: compareVersions(latest, current) > 0, checkedAt }
+      return {
+        current,
+        installed,
+        latest,
+        hasUpdate: installed !== '' && compareVersions(latest, installed) > 0,
+        restartRequired,
+        checkedAt,
+      }
     } catch (error) {
-      return failed(checkedAt, current, shortMessage(error))
+      return failed(checkedAt, versions, shortMessage(error))
     }
   }
 

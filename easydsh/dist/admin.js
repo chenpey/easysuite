@@ -1671,9 +1671,20 @@ function compareVersions(a, b) {
   if (right.prerelease === null) return -1;
   return left.prerelease < right.prerelease ? -1 : 1;
 }
-function defaultReadLocalVersion() {
+function defaultReadInstalledVersion() {
   const manifest = JSON.parse(readFileSync3(fileURLToPath2(new URL("../package.json", import.meta.url)), "utf8"));
   return String(manifest?.version ?? "");
+}
+var MODULE_VERSION = (() => {
+  try {
+    const manifest = JSON.parse(readFileSync3(fileURLToPath2(new URL("../package.json", import.meta.url)), "utf8"));
+    return typeof manifest?.version === "string" ? manifest.version.trim() : "";
+  } catch {
+    return "";
+  }
+})();
+function defaultReadRunningVersion() {
+  return MODULE_VERSION;
 }
 function shortMessage(error) {
   const text = error instanceof Error ? error.message : String(error);
@@ -1684,16 +1695,43 @@ function createUpdateChecker(internals = {}) {
   const timeoutMs = internals.timeoutMs ?? DEFAULT_TIMEOUT_MS2;
   const manifestUrl = internals.manifestUrl ?? UPDATE_MANIFEST_URL;
   const now = internals.now ?? Date.now;
-  const readLocalVersion = internals.readLocalVersion ?? defaultReadLocalVersion;
+  const readInstalledVersion = internals.readInstalledVersion ?? defaultReadInstalledVersion;
+  const readRunningVersion = internals.readRunningVersion ?? defaultReadRunningVersion;
   let cached = null;
-  const failed = (checkedAt, current, error) => ({ current, latest: null, hasUpdate: false, checkedAt, error });
+  const failed = (checkedAt, versions, error) => ({
+    current: versions.current,
+    installed: versions.installed,
+    latest: null,
+    hasUpdate: false,
+    restartRequired: versions.restartRequired,
+    checkedAt,
+    error
+  });
   const probe = async (checkedAt) => {
-    let current;
+    let installed = "";
     try {
-      current = readLocalVersion();
+      const value = readInstalledVersion();
+      installed = typeof value === "string" ? value.trim() : "";
     } catch (error) {
-      return failed(checkedAt, "", shortMessage(error));
+      return failed(checkedAt, { current: "", installed: "", restartRequired: false }, shortMessage(error));
     }
+    let running = "";
+    try {
+      const value = readRunningVersion();
+      running = typeof value === "string" ? value.trim() : "";
+    } catch {
+      running = "";
+    }
+    const current = running !== "" ? running : installed;
+    let restartRequired = false;
+    if (installed !== "" && current !== "") {
+      try {
+        restartRequired = compareVersions(installed, current) > 0;
+      } catch (error) {
+        return failed(checkedAt, { current, installed, restartRequired: false }, shortMessage(error));
+      }
+    }
+    const versions = { current, installed, restartRequired };
     const fetchImpl = internals.fetch ?? ((url, init) => globalThis.fetch(url, init));
     try {
       const response = await fetchImpl(manifestUrl, {
@@ -1701,21 +1739,28 @@ function createUpdateChecker(internals = {}) {
         headers: { accept: "application/json" }
       });
       if (!response?.ok) {
-        return failed(checkedAt, current, `manifest request failed with HTTP ${response?.status ?? "error"}`);
+        return failed(checkedAt, versions, `manifest request failed with HTTP ${response?.status ?? "error"}`);
       }
       let manifest;
       try {
         manifest = await response.json();
       } catch (error) {
-        return failed(checkedAt, current, `manifest is not valid JSON: ${shortMessage(error)}`);
+        return failed(checkedAt, versions, `manifest is not valid JSON: ${shortMessage(error)}`);
       }
       const latest = typeof manifest?.version === "string" ? manifest.version.trim() : "";
       if (!VERSION_RE.test(latest)) {
-        return failed(checkedAt, current, "manifest version is missing or not a valid x.y.z version");
+        return failed(checkedAt, versions, "manifest version is missing or not a valid x.y.z version");
       }
-      return { current, latest, hasUpdate: compareVersions(latest, current) > 0, checkedAt };
+      return {
+        current,
+        installed,
+        latest,
+        hasUpdate: installed !== "" && compareVersions(latest, installed) > 0,
+        restartRequired,
+        checkedAt
+      };
     } catch (error) {
-      return failed(checkedAt, current, shortMessage(error));
+      return failed(checkedAt, versions, shortMessage(error));
     }
   };
   return {

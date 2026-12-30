@@ -82,6 +82,7 @@ window.__ModuleLoader__.load({
       updatingPlugin: '正在更新插件…',
       pluginUpToDate: '插件已是最新版本，无需重复更新。',
       pluginUpdatedRestart: '插件已更新，必须重启 DSH，新版本才会生效。',
+      pluginInstalledRestart: '已安装版本 {version}，重启 DSH 生效。',
       pluginUpdateFailed: '更新插件失败',
       pluginUpdateInProgress: '插件更新或配置写入正在进行，请稍候再试。',
       pluginUpdateUnavailable: '当前环境无法自动更新插件，请在终端运行 easydsh-update。',
@@ -169,6 +170,7 @@ window.__ModuleLoader__.load({
       updatingPlugin: 'Updating plugin…',
       pluginUpToDate: 'Plugin is already up to date.',
       pluginUpdatedRestart: 'Plugin updated; DSH must be restarted for the new version to take effect.',
+      pluginInstalledRestart: 'Version {version} is installed; restart DSH for it to take effect.',
       pluginUpdateFailed: 'Plugin update failed',
       pluginUpdateInProgress: 'A plugin update or configuration write is already in progress. Try again shortly.',
       pluginUpdateUnavailable: 'Automatic plugin update is unavailable in this environment. Run easydsh-update in a terminal.',
@@ -208,7 +210,7 @@ window.__ModuleLoader__.load({
     // stays readable while the Settings tab scrolls. The <=767px compact layout
     // keeps it in flow: there DSH paints a sticky "back to list" bar in the
     // same top slot, and the banner must not cover its back button.
-    const UPDATE_CSS = '.cfr-update { position: sticky; top: var(--plugin-header-compact-height, 52px); z-index: 4; display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 0; padding: 10px 12px; border-radius: var(--dsw-radius-md, 8px); background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-layer-1)); color: var(--dsw-alias-state-warn-primary); font-size: 12px; line-height: 1.5; } .cfr-update-text { margin: 0; min-width: 0; flex: 1; overflow-wrap: anywhere; white-space: pre-line; } .cfr-update-button { flex: none; white-space: nowrap; } @media (max-width: 767px) { .cfr-update { position: static; } } @media (max-width: 520px) { .cfr-update { flex-direction: column; align-items: stretch; } .cfr-update-button { width: 100%; } }'
+    const UPDATE_CSS = '.cfr-update { position: sticky; top: var(--plugin-header-compact-height, 52px); z-index: 4; display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 0; padding: 10px 12px; border-radius: var(--dsw-radius-md, 8px); background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-layer-1)); color: var(--dsw-alias-state-warn-primary); font-size: 12px; line-height: 1.5; } .cfr-update-lines { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1; } .cfr-update-text { margin: 0; min-width: 0; overflow-wrap: anywhere; white-space: pre-line; } .cfr-update-error { color: var(--dsw-alias-state-error-primary); } .cfr-update-ok { color: var(--dsw-alias-state-success-primary); } .cfr-update-button { flex: none; white-space: nowrap; } @media (max-width: 767px) { .cfr-update { position: static; } } @media (max-width: 520px) { .cfr-update { flex-direction: column; align-items: stretch; } .cfr-update-button { width: 100%; } }'
 
     const STYLE = String.raw`
 .cfr-root { display: flex; flex-direction: column; gap: 24px; max-width: 720px; font-size: 13px; line-height: 1.5; color: var(--dsw-alias-label-primary); }
@@ -418,8 +420,17 @@ ${UPDATE_CSS}
               data = null
             }
             if (!active || data === null || typeof data !== 'object') return
-            if (data.ok === true && data.hasUpdate === true && typeof data.latest === 'string' && data.latest !== '') {
-              setUpdate({ latest: data.latest, current: typeof data.current === 'string' ? data.current : '' })
+            const latest = typeof data.latest === 'string' ? data.latest : ''
+            const hasUpdate = data.hasUpdate === true && latest !== ''
+            const restartRequired = data.restartRequired === true
+            if (data.ok === true && (hasUpdate || restartRequired)) {
+              setUpdate({
+                latest,
+                current: typeof data.current === 'string' ? data.current : '',
+                installed: typeof data.installed === 'string' ? data.installed : '',
+                hasUpdate,
+                restartRequired,
+              })
             }
           } catch {
             // Offline host, abort, network failure: a reminder must never surface as an error.
@@ -435,21 +446,53 @@ ${UPDATE_CSS}
       return { update, clearUpdate }
     }
 
-    function updateBanner(t, update, { updatePhase, busy, onUpdate }) {
-      if (update === null) return null
+    // Rendered as the first visible node of the Settings page so every EasyDSH
+    // update outcome (available, restart pending, up to date, failed) shows in
+    // the same top banner instead of at the bottom of the page.
+    function updateBanner(t, update, result, { updatePhase, busy, onUpdate }) {
+      const lines = []
+      let isError = false
+      let isOk = false
+      if (result?.kind === 'error') {
+        isError = true
+        lines.push(result.text)
+      }
+      const offering = update !== null && (result === null || result.kind === 'error')
+      if (offering) {
+        if (update.restartRequired === true && update.installed !== '') {
+          lines.push(t('pluginInstalledRestart').replace('{version}', update.installed))
+        }
+        if (update.hasUpdate === true) {
+          lines.push(t('updateAvailable').replace('{latest}', update.latest).replace('{current}', update.current))
+        }
+      }
+      if (result?.kind === 'restart') {
+        lines.push(result.version !== ''
+          ? t('pluginInstalledRestart').replace('{version}', result.version)
+          : t('pluginUpdatedRestart'))
+      }
+      if (result?.kind === 'uptodate') {
+        isOk = true
+        lines.push(t('pluginUpToDate'))
+      }
+      if (lines.length === 0) return null
+      const tone = isError ? ' cfr-update-error' : isOk ? ' cfr-update-ok' : ''
+      const offerUpdate = update !== null && update.hasUpdate === true && (result === null || result.kind === 'error')
       const label = updatePhase === 'updating'
         ? t('updatingPlugin')
         : t('updateNow')
-      return h('div', { className: 'cfr-update', role: 'status' },
-        h('p', { className: 'cfr-update-text' },
-          t('updateAvailable').replace('{latest}', update.latest).replace('{current}', update.current),
+      return h('div', { className: `cfr-update${tone}`, role: isError ? 'alert' : 'status' },
+        h('div', { className: 'cfr-update-lines' },
+          lines.map((text, index) => h('p', { key: index, className: 'cfr-update-text' }, text)),
         ),
-        h('button', {
-          type: 'button',
-          className: 'cfr-button cfr-update-button',
-          disabled: busy,
-          onClick: onUpdate,
-        }, label),
+        offerUpdate
+          ? h('button', {
+            type: 'button',
+            className: 'cfr-button cfr-update-button',
+            disabled: busy,
+            onClick: onUpdate,
+          }, label)
+          : null,
       )
     }
 
@@ -494,8 +537,9 @@ ${UPDATE_CSS}
     }
 
     // Background list of the profile's self-authored plugins: one silent GET on
-    // a full page view, silent on every failure, plus a silent refetch that
-    // keeps the locally known versions when it cannot adopt a response.
+    // a full page view, silent on every failure. The list is never refetched
+    // after an update, so the versions shown stay the ones DSH loaded until the
+    // restart.
     function useOwnedPlugins(view) {
       const [plugins, setPlugins] = useState([])
       const listLoaded = useRef(false)
@@ -539,9 +583,6 @@ ${UPDATE_CSS}
         listController.current = null
         if (controller !== null && typeof controller.abort === 'function') controller.abort()
       }, [])
-      const setPluginVersion = useCallback((name, version) => {
-        setPlugins((prev) => prev.map((pkg) => (pkg.name === name ? { ...pkg, version } : pkg)))
-      }, [])
       useEffect(() => {
         if (view === 'page' && !listLoaded.current) {
           listLoaded.current = true
@@ -549,7 +590,7 @@ ${UPDATE_CSS}
         }
         return cancelFetch
       }, [view, fetchPlugins, cancelFetch])
-      return { plugins, fetchPlugins, setPluginVersion }
+      return { plugins }
     }
 
     // Rendered in the EasyDSH bundle detail page's "Settings" tab by DSH's
@@ -568,6 +609,7 @@ ${UPDATE_CSS}
       const [provisioning, setProvisioning] = useState(false)
       const [cleaningUp, setCleaningUp] = useState(false)
       const [updatePhase, setUpdatePhase] = useState('')
+      const [updateResult, setUpdateResult] = useState(null)
       const [notice, setNotice] = useState(null)
       const [rowUpdate, setRowUpdate] = useState(null)
       const [rowNotices, setRowNotices] = useState({})
@@ -773,7 +815,7 @@ ${UPDATE_CSS}
       }, [applyServer, beginGet, beginGetTimeout, isCurrentGet, isCurrentWrite])
 
       const { update, clearUpdate } = useUpdateReminder(view)
-      const { plugins: ownedPlugins, fetchPlugins: refreshPlugins, setPluginVersion } = useOwnedPlugins(view)
+      const { plugins: ownedPlugins } = useOwnedPlugins(view)
 
       if (view === 'summary') return t('summary')
 
@@ -1017,7 +1059,7 @@ ${UPDATE_CSS}
         const seq = updateSeq.current
         activeUpdate.current = seq
         setUpdatePhase('updating')
-        setNotice({ kind: 'ok', text: t('updatingPlugin') })
+        setUpdateResult(null)
         const isCurrent = () => activeUpdate.current === seq && onPage.current === true
         const release = () => {
           const activeController = updateController.current
@@ -1059,7 +1101,7 @@ ${UPDATE_CSS}
           if (updateController.current === controller) updateController.current = null
           if (!isCurrent()) return
           release()
-          setNotice({
+          setUpdateResult({
             kind: 'error',
             text: submitTimedOut ? t('requestTimeout') : `${t('pluginUpdateFailed')}: ${errorText(error)}`,
           })
@@ -1071,23 +1113,29 @@ ${UPDATE_CSS}
         if (!isCurrent()) return
         if (!isRecord(submitData) || submitData.ok !== true) {
           release()
-          setNotice({ kind: 'error', text: pluginUpdateErrorText(t, submitStatus, submitData) })
+          setUpdateResult({ kind: 'error', text: pluginUpdateErrorText(t, submitStatus, submitData) })
           return
         }
         if (submitStatus === 200 && submitData.status === 'up-to-date') {
           release()
+          const after = typeof submitData.after === 'string' && submitData.after !== '' ? submitData.after : ''
+          const running = update !== null && typeof update.current === 'string' ? update.current : ''
+          // 磁盘安装版本与运行中版本不同：包已装好，但必须重启 DSH 才生效
+          setUpdateResult(after !== '' && running !== '' && after !== running
+            ? { kind: 'restart', version: after }
+            : { kind: 'uptodate' })
           clearUpdate()
-          setNotice({ kind: 'ok', text: t('pluginUpToDate') })
           return
         }
         if (submitStatus === 200 && submitData.status === 'updated') {
           release()
+          const after = typeof submitData.after === 'string' && submitData.after !== '' ? submitData.after : ''
           clearUpdate()
-          setNotice({ kind: 'ok', text: t('pluginUpdatedRestart') })
+          setUpdateResult({ kind: 'restart', version: after })
           return
         }
         release()
-        setNotice({ kind: 'error', text: `${t('pluginUpdateFailed')} (HTTP ${submitStatus})` })
+        setUpdateResult({ kind: 'error', text: `${t('pluginUpdateFailed')} (HTTP ${submitStatus})` })
       }
 
       const setRowNotice = (name, value) => {
@@ -1171,10 +1219,9 @@ ${UPDATE_CSS}
         }
         if (submitStatus === 200 && submitData.status === 'updated') {
           release()
-          const after = typeof submitData.after === 'string' && submitData.after !== '' ? submitData.after : ''
-          if (after !== '') setPluginVersion(pkg.name, after)
+          // The row keeps showing the version DSH loaded at startup until the
+          // restart; no list refetch so no version display changes before it.
           setRowNotice(pkg.name, { kind: 'ok', text: t('ownedPluginUpdated') })
-          void refreshPlugins()
           return
         }
         release()
@@ -1228,7 +1275,7 @@ ${UPDATE_CSS}
             server.localOrigin ? ` ${server.localOrigin}` : '',
           )
           : null,
-        updateBanner(t, update, {
+        updateBanner(t, update, updateResult, {
           updatePhase,
           busy,
           onUpdate: () => { void updatePlugin() },

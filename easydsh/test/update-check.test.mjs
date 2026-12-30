@@ -55,15 +55,97 @@ test('UPDATE_MANIFEST_URL points at easydsh/package.json on the main branch', ()
 })
 
 test('createUpdateChecker reports newer, equal and older manifests over injected boundaries', async () => {
-  const newer = createUpdateChecker({ readLocalVersion: () => '0.10.8', now: () => 42, fetch: async () => manifestResponse('0.11.0') })
-  assert.deepEqual(await newer.check(), { current: '0.10.8', latest: '0.11.0', hasUpdate: true, checkedAt: 42 })
-  const same = createUpdateChecker({ readLocalVersion: () => '0.10.8', fetch: async () => manifestResponse('0.10.8') })
-  assert.equal((await same.check()).hasUpdate, false)
-  const older = createUpdateChecker({ readLocalVersion: () => '0.10.8', fetch: async () => manifestResponse('0.10.7') })
+  const versions = { readInstalledVersion: () => '0.10.8', readRunningVersion: () => '0.10.8' }
+  const newer = createUpdateChecker({ ...versions, now: () => 42, fetch: async () => manifestResponse('0.11.0') })
+  assert.deepEqual(await newer.check(), { current: '0.10.8', installed: '0.10.8', latest: '0.11.0', hasUpdate: true, restartRequired: false, checkedAt: 42 })
+  const same = createUpdateChecker({ ...versions, fetch: async () => manifestResponse('0.10.8') })
+  const sameResult = await same.check()
+  assert.equal(sameResult.hasUpdate, false)
+  assert.equal(sameResult.restartRequired, false)
+  const older = createUpdateChecker({ ...versions, fetch: async () => manifestResponse('0.10.7') })
   const olderResult = await older.check()
   assert.equal(olderResult.hasUpdate, false)
   assert.equal(olderResult.latest, '0.10.7')
   assert.equal(olderResult.error, undefined)
+})
+
+test('createUpdateChecker separates the running version from the installed version and flags a pending restart', async () => {
+  // Running 0.15.2 with 0.15.3 already on disk and upstream: nothing left to download, restart pending.
+  const restartOnly = createUpdateChecker({
+    now: () => 11,
+    readInstalledVersion: () => '0.15.3',
+    readRunningVersion: () => '0.15.2',
+    fetch: async () => manifestResponse('0.15.3'),
+  })
+  assert.deepEqual(await restartOnly.check(), {
+    current: '0.15.2',
+    installed: '0.15.3',
+    latest: '0.15.3',
+    hasUpdate: false,
+    restartRequired: true,
+    checkedAt: 11,
+  })
+
+  // Running 0.15.2, disk 0.15.3, upstream 0.15.4: both a pending restart and a newer download.
+  const restartAndUpdate = createUpdateChecker({
+    now: () => 12,
+    readInstalledVersion: () => '0.15.3',
+    readRunningVersion: () => '0.15.2',
+    fetch: async () => manifestResponse('0.15.4'),
+  })
+  assert.deepEqual(await restartAndUpdate.check(), {
+    current: '0.15.2',
+    installed: '0.15.3',
+    latest: '0.15.4',
+    hasUpdate: true,
+    restartRequired: true,
+    checkedAt: 12,
+  })
+
+  // Offline or a failing upstream keeps the local versions so the restart is still surfaced.
+  for (const [label, fetch] of [
+    ['offline', async () => { throw new Error('offline') }],
+    ['HTTP 500', async () => ({ ok: false, status: 500 })],
+  ]) {
+    const offline = createUpdateChecker({
+      now: () => 13,
+      readInstalledVersion: () => '0.15.3',
+      readRunningVersion: () => '0.15.2',
+      fetch,
+    })
+    const result = await offline.check()
+    assert.equal(result.current, '0.15.2', label)
+    assert.equal(result.installed, '0.15.3', label)
+    assert.equal(result.latest, null, label)
+    assert.equal(result.hasUpdate, false, label)
+    assert.equal(result.restartRequired, true, label)
+    assert.equal(typeof result.error, 'string', label)
+  }
+
+  // Disk equals running: no restart is pending.
+  const noRestart = createUpdateChecker({
+    now: () => 14,
+    readInstalledVersion: () => '0.15.3',
+    readRunningVersion: () => '0.15.3',
+    fetch: async () => manifestResponse('0.15.3'),
+  })
+  const noRestartResult = await noRestart.check()
+  assert.equal(noRestartResult.restartRequired, false)
+  assert.equal(noRestartResult.current, '0.15.3')
+  assert.equal(noRestartResult.installed, '0.15.3')
+
+  // An unreadable running version falls back to the installed version for `current`.
+  const fallback = createUpdateChecker({
+    now: () => 15,
+    readInstalledVersion: () => '0.15.3',
+    readRunningVersion: () => { throw new Error('no module version') },
+    fetch: async () => manifestResponse('0.15.3'),
+  })
+  const fallbackResult = await fallback.check()
+  assert.equal(fallbackResult.current, '0.15.3')
+  assert.equal(fallbackResult.installed, '0.15.3')
+  assert.equal(fallbackResult.restartRequired, false)
+  assert.equal(fallbackResult.error, undefined)
 })
 
 test('createUpdateChecker caches within the TTL, re-fetches after it, and refresh bypasses the cache', async () => {
@@ -72,7 +154,8 @@ test('createUpdateChecker caches within the TTL, re-fetches after it, and refres
   const checker = createUpdateChecker({
     ttlMs: 600_000,
     now: clock.now,
-    readLocalVersion: () => '0.10.8',
+    readInstalledVersion: () => '0.10.8',
+    readRunningVersion: () => '0.10.8',
     fetch: async () => { fetches += 1; return manifestResponse('0.11.0') },
   })
   const first = await checker.check()
@@ -101,7 +184,8 @@ test('successful and failed checks are both cached for the TTL and re-fetched af
     const checker = createUpdateChecker({
       ttlMs: 60_000,
       now: clock.now,
-      readLocalVersion: () => '0.10.8',
+      readInstalledVersion: () => '0.10.8',
+      readRunningVersion: () => '0.10.8',
       fetch: async () => { fetches += 1; return scenario.fetch() },
     })
     const first = await checker.check()
@@ -132,7 +216,8 @@ test('the default TTL is one minute for both successful and failed checks', asyn
     let fetches = 0
     const checker = createUpdateChecker({
       now: clock.now,
-      readLocalVersion: () => '0.10.8',
+      readInstalledVersion: () => '0.10.8',
+      readRunningVersion: () => '0.10.8',
       fetch: async () => { fetches += 1; return scenario.fetch() },
     })
     const first = await checker.check()
@@ -159,13 +244,16 @@ test('createUpdateChecker degrades every failure to a cached, non-throwing silen
     let fetches = 0
     const checker = createUpdateChecker({
       now: () => 7,
-      readLocalVersion: () => '0.10.8',
+      readInstalledVersion: () => '0.10.8',
+      readRunningVersion: () => '0.10.8',
       fetch: async (...args) => { fetches += 1; return scenario.fetch(...args) },
     })
     const result = await checker.check()
     assert.equal(result.current, '0.10.8', scenario.name)
+    assert.equal(result.installed, '0.10.8', scenario.name)
     assert.equal(result.latest, null, scenario.name)
     assert.equal(result.hasUpdate, false, scenario.name)
+    assert.equal(result.restartRequired, false, scenario.name)
     assert.equal(result.checkedAt, 7, scenario.name)
     assert.equal(typeof result.error, 'string', scenario.name)
     assert.ok(result.error.length > 0 && result.error.length <= 200, scenario.name)
@@ -177,24 +265,28 @@ test('createUpdateChecker degrades every failure to a cached, non-throwing silen
   const brokenLocal = createUpdateChecker({
     now: () => 9,
     fetch: async () => { throw new Error('must not fetch when the local version is unreadable') },
-    readLocalVersion: () => { localReads += 1; throw new Error('package.json is unreadable') },
+    readInstalledVersion: () => { localReads += 1; throw new Error('package.json is unreadable') },
   })
   const broken = await brokenLocal.check()
   assert.equal(broken.current, '')
+  assert.equal(broken.installed, '')
   assert.equal(broken.latest, null)
   assert.equal(broken.hasUpdate, false)
+  assert.equal(broken.restartRequired, false)
   assert.equal(broken.checkedAt, 9)
   assert.match(broken.error, /package\.json/)
   await brokenLocal.check()
   assert.equal(localReads, 1, 'local read failure is cached too')
 })
 
-test('the default readLocalVersion reads the installed easydsh package version', async () => {
+test('the default version readers both see the installed easydsh package version until a restart', async () => {
   const checker = createUpdateChecker({ fetch: async () => manifestResponse('999.0.0') })
   const result = await checker.check()
   assert.equal(result.current, PACKAGE_VERSION)
+  assert.equal(result.installed, PACKAGE_VERSION)
   assert.equal(result.latest, '999.0.0')
   assert.equal(result.hasUpdate, true)
+  assert.equal(result.restartRequired, false)
 })
 
 test('the update API is owner-only, supports GET and POST, and caches GET across requests at module scope', async () => {
@@ -226,6 +318,8 @@ test('the update API is owner-only, supports GET and POST, and caches GET across
     assert.equal(first.hasUpdate, true)
     assert.equal(first.latest, '999.0.0')
     assert.equal(first.current, PACKAGE_VERSION)
+    assert.equal(first.installed, PACKAGE_VERSION)
+    assert.equal(first.restartRequired, false)
     assert.equal(typeof first.checkedAt, 'number')
     const secondRes = apiResponse()
     await handleApi(undefined, { url: '/easydsh/api/update', method: 'GET', headers: {} }, secondRes, owner)
@@ -249,8 +343,10 @@ test('the bundled dist admin resolves ../package.json from dist and serves /upda
     const payload = JSON.parse(res.body)
     assert.equal(payload.ok, true)
     assert.equal(payload.current, PACKAGE_VERSION)
+    assert.equal(payload.installed, PACKAGE_VERSION)
     assert.equal(payload.latest, '999.0.0')
     assert.equal(payload.hasUpdate, true)
+    assert.equal(payload.restartRequired, false)
     assert.equal(fetches, 1)
   } finally {
     globalThis.fetch = originalFetch

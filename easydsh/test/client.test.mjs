@@ -2383,9 +2383,9 @@ test('polling distinguishes the same-boot timeout from the total timeout', async
     offline.advanceClock(2500)
     await offline.fireTimer(offline.pendingTimers()[0].id)
     polls += 1
-    assert.ok(polls <= 120, 'total polling must stop on its own')
+    assert.ok(polls <= 140, 'total polling must stop on its own')
   }
-  assert.equal(polls, 96, '240s / 2.5s polls when the host cannot be reached')
+  assert.equal(polls, 108, '270s / 2.5s polls when the host cannot be reached')
   assert.equal(noticeOf(offline).props.children, offline.dictionaries.zh.restartTotalTimeout)
 })
 

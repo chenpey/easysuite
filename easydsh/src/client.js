@@ -34,10 +34,12 @@ window.__ModuleLoader__.load({
     const RESTART_SAME_BOOT_TIMEOUT_MS = 45000
     // Cover the helper's own ceiling: 1.5s settle + 120s pnpm update + 20s quit/exit poll.
     const UPDATE_SAME_BOOT_TIMEOUT_MS = 160000
-    // The helper may spend ~103 s on quit + two relaunch attempts before it reports.
-    const RESTART_TOTAL_TIMEOUT_MS = 120000
+    // Worst case before the helper reports: 1.5s settle + up to 20s quit/exit
+    // polling + the 75s relaunch retry window + probe overhead, so keep waiting
+    // well past that instead of giving up first.
+    const RESTART_TOTAL_TIMEOUT_MS = 150000
     // Update mode adds up to 120 s of pnpm on top of the restart budget.
-    const UPDATE_TOTAL_TIMEOUT_MS = 240000
+    const UPDATE_TOTAL_TIMEOUT_MS = 270000
 
     const zh = {
       summary: 'EasyDSH：从手机、平板或另一台电脑远程连接并访问你的 DSH。',

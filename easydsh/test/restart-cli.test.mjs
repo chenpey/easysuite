@@ -13,6 +13,9 @@ import {
   DSH_BUNDLE_ID,
   HELPER_SETTLE_MS,
   isPackageName,
+  LAUNCH_ATTEMPT_LIMIT,
+  LAUNCH_MAX_ATTEMPTS,
+  LAUNCH_RETRY_WINDOW_MS,
   LAUNCH_SETTLE_MS,
   LAUNCH_VERIFY_INTERVAL_MS,
   LAUNCH_VERIFY_LIMIT,
@@ -102,7 +105,11 @@ function run({
     if (spawnImpl !== undefined) return spawnImpl(file, args, options)
     return { pid: 4242, unrefed: false, unref() { this.unrefed = true } }
   }
-  const clock = now ?? Date.now
+  // Wall-clock-sensitive phases (the macOS relaunch retries over a 75 s window)
+  // need time to advance with each sleep; tests that inject their own `now`
+  // keep full control of the clock.
+  let virtualNow = 1_000_000
+  const clock = now ?? (() => virtualNow)
   const code = runRestart(argv, {
     platform,
     env,
@@ -121,6 +128,7 @@ function run({
     ...(readCmdline === undefined ? {} : { readCmdline }),
     sleep: (ms) => {
       sleeps.push(ms)
+      virtualNow += ms
     },
     stdout: (line) => stdout.push(line),
     stderr: (line) => stderr.push(line),
@@ -147,7 +155,7 @@ function recorder(handlers) {
     if (file === OSASCRIPT && script === PROBE_QUERY) return handlers.probe()
     if (file === OSASCRIPT && script === QUIT_SCRIPT) return handlers.quit?.() ?? osascriptResult()
     if (file === OSASCRIPT && script === ACTIVATE_SCRIPT) return handlers.activate?.() ?? osascriptResult()
-    if (file === OPEN) return handlers.open?.() ?? openResult()
+    if (file === OPEN) return handlers.open?.(file, args, options) ?? openResult()
     if (args[1] === 'update') return handlers.update?.(file, args, options) ?? osascriptResult()
     throw new Error(`unexpected command: ${file} ${args.join(' ')}`)
   }
@@ -452,8 +460,10 @@ test('macBundlePath derives the bundle directory only from an executable inside 
   }
 })
 
-test('easydsh-restart tries the app bundle, then the bundle id, and never claims success unverified', () => {
-  // DSH is not running and neither attempt ever probes as running.
+test('easydsh-restart keeps retrying the bundle and the bundle id until the relaunch window ends', () => {
+  // DSH is not running and no attempt ever probes as running: the helper must
+  // keep alternating bundle path and bundle id for the whole relaunch window
+  // instead of giving up after one round, and must never claim success unverified.
   const { exec, calls } = recorder({
     probe: () => osascriptResult({ stdout: 'false\n' }),
     open: () => openResult(),
@@ -466,25 +476,71 @@ test('easydsh-restart tries the app bundle, then the bundle id, and never claims
   })
   assert.equal(result.code, 1)
   assert.deepEqual(result.stdout, [], 'no opened/restarted line is printed without a verified launch')
-  assert.deepEqual(calls.filter((call) => call.file === OPEN).map((call) => call.args), [
-    ['-n', APP_BUNDLE],
-    ['-n', '-b', DSH_BUNDLE_ID],
-  ])
+  const opens = calls.filter((call) => call.file === OPEN).map((call) => call.args)
+  assert.equal(opens.length, LAUNCH_MAX_ATTEMPTS, 'the whole window is retried')
+  assert.deepEqual(opens, Array.from({ length: LAUNCH_MAX_ATTEMPTS }, (_, index) => (
+    index % 2 === 0 ? ['-n', APP_BUNDLE] : ['-n', '-b', DSH_BUNDLE_ID]
+  )), 'the bundle path and the bundle id alternate')
   assert.equal(calls.some((call) => call.args[1] === ACTIVATE_SCRIPT), false, 'nothing is activated on failure')
-  // One initial probe, then the full verify budget for each attempt.
-  assert.equal(calls.filter((call) => call.args[1] === PROBE_QUERY).length, 1 + 2 * LAUNCH_VERIFY_LIMIT)
+  // The window is bounded by the wall clock, not by the attempt count alone:
+  // six full 12 s attempts, then the remainder of the 75 s window.
+  const attemptTicks = LAUNCH_ATTEMPT_LIMIT
+  const tailTicks = (LAUNCH_RETRY_WINDOW_MS - (LAUNCH_MAX_ATTEMPTS - 1) * attemptTicks * LAUNCH_VERIFY_INTERVAL_MS) / LAUNCH_VERIFY_INTERVAL_MS
+  const verifyTicks = (LAUNCH_MAX_ATTEMPTS - 1) * attemptTicks + tailTicks
+  assert.equal(calls.filter((call) => call.args[1] === PROBE_QUERY).length, 1 + verifyTicks)
   assert.deepEqual(result.sleeps, [
     HELPER_SETTLE_MS,
     LAUNCH_SETTLE_MS,
-    ...Array.from({ length: 2 * LAUNCH_VERIFY_LIMIT }, () => LAUNCH_VERIFY_INTERVAL_MS),
+    ...Array.from({ length: verifyTicks }, () => LAUNCH_VERIFY_INTERVAL_MS),
   ])
   const log = result.stderr.join('\n')
+  assert.match(log, /第 7 次打开请求后仍未确认 DSH 正在运行/u, 'each failed attempt is logged with its ordinal')
   assert.match(log, /未能自动重新打开，请手动启动 DSH/)
   assert.doesNotMatch(log, /已重新启动|已打开/)
   assert.equal(log.includes(APP_BUNDLE), false, 'the bundle path never reaches the log')
   assert.equal(log.includes('/Applications'), false, 'the log never records absolute paths')
   assert.deepEqual(result.statuses.map((status) => status.phase), ['restarting', 'failed'])
   assert.equal(result.statuses.at(-1).code, 'open-failed')
+})
+
+test('easydsh-restart reports success when DSH only comes up late in the relaunch window', () => {
+  // The machine that motivated the retry window: the first launch attempts are
+  // swallowed (the previous instance still held its single-instance lock) and
+  // DSH only reports running about a minute after the quit, which is the sixth
+  // `open` call here. Reporting that as `open-failed` left DSH closed.
+  let probes = 0
+  const { exec, calls } = recorder({
+    probe: () => {
+      probes += 1
+      if (probes === 1) return osascriptResult({ stdout: 'true\n' })
+      if (probes === 2) return osascriptResult({ stdout: 'false\n' })
+      // Five full attempts never see DSH, the sixth one does.
+      return osascriptResult({ stdout: probes > 2 + 5 * LAUNCH_ATTEMPT_LIMIT ? 'true\n' : 'false\n' })
+    },
+  })
+  const result = run({
+    env: { DSH_DESKTOP_NODE_EXECUTABLE: APP_NODE },
+    execPath: '/usr/bin/node',
+    exists: bundleExists,
+    exec,
+  })
+  assert.equal(result.code, 0)
+  assert.deepEqual(result.stdout, ['EasyDSH: 已退出 DSH，正在重新打开…', 'EasyDSH: DSH 已重新启动'])
+  const opens = calls.filter((call) => call.file === OPEN).map((call) => call.args)
+  assert.equal(opens.length, 6, 'the relaunch is retried until DSH reports running')
+  assert.deepEqual(opens, [
+    ['-n', APP_BUNDLE],
+    ['-n', '-b', DSH_BUNDLE_ID],
+    ['-n', APP_BUNDLE],
+    ['-n', '-b', DSH_BUNDLE_ID],
+    ['-n', APP_BUNDLE],
+    ['-n', '-b', DSH_BUNDLE_ID],
+  ], 'the bundle path and the bundle id alternate on every retry')
+  assert.deepEqual(calls.at(-1), { file: OSASCRIPT, args: ['-e', ACTIVATE_SCRIPT], timeoutMs: ACTIVATE_TIMEOUT_MS })
+  const log = result.stderr.join('\n')
+  assert.match(log, /第 5 次打开请求后仍未确认 DSH 正在运行（已等待 60 秒）/u, 'the swallowed attempts are logged with their ordinals')
+  assert.doesNotMatch(log, /未能自动重新打开/u)
+  assert.deepEqual(result.statuses.map((status) => status.phase), ['restarting', 'done'])
 })
 
 test('easydsh-restart reports success once the bundle-id fallback brings DSH up', () => {
@@ -580,6 +636,44 @@ test('easydsh-restart logs a failed open and still succeeds when the next attemp
     assert.equal(log.includes(APP_BUNDLE), false, failure.label)
     assert.deepEqual(result.statuses.map((status) => status.phase), ['restarting', 'done'], failure.label)
   }
+})
+
+test('easydsh-restart keeps retrying the working variant while the other keeps failing', () => {
+  // The bundle path is rejected by LaunchServices every time while the bundle id
+  // opens fine but is swallowed twice: the failing variant must not cut the
+  // working one's window short.
+  let probes = 0
+  const { exec, calls } = recorder({
+    probe: () => {
+      probes += 1
+      if (probes === 1) return osascriptResult({ stdout: 'false\n' })
+      // Every bundle-id attempt is swallowed until the third one.
+      return osascriptResult({ stdout: probes > 2 + 2 * LAUNCH_ATTEMPT_LIMIT ? 'true\n' : 'false\n' })
+    },
+    open: (file, args) => (args[1] === APP_BUNDLE
+      ? openResult({ status: 1, stderr: 'Unable to find application\n' })
+      : openResult()),
+  })
+  const result = run({
+    env: { DSH_DESKTOP_NODE_EXECUTABLE: APP_NODE },
+    execPath: '/usr/bin/node',
+    exists: bundleExists,
+    exec,
+  })
+  assert.equal(result.code, 0)
+  assert.deepEqual(result.stdout, ['EasyDSH: DSH 未在运行，已打开'])
+  assert.deepEqual(calls.filter((call) => call.file === OPEN).map((call) => call.args), [
+    ['-n', APP_BUNDLE],
+    ['-n', '-b', DSH_BUNDLE_ID],
+    ['-n', APP_BUNDLE],
+    ['-n', '-b', DSH_BUNDLE_ID],
+    ['-n', APP_BUNDLE],
+    ['-n', '-b', DSH_BUNDLE_ID],
+  ], 'the rejected bundle path never stops the bundle-id retries')
+  const log = result.stderr.join('\n')
+  assert.equal((log.match(/无法自动打开 DSH/g) ?? []).length, 3, 'every rejected open is still logged')
+  assert.match(log, /第 4 次打开请求后仍未确认 DSH 正在运行/u, 'the swallowed bundle-id attempts are logged too')
+  assert.deepEqual(result.statuses.map((status) => status.phase), ['restarting', 'done'])
 })
 
 test('easydsh-restart retries an unreadable probe instead of opening a second instance', () => {

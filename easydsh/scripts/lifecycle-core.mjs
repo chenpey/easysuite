@@ -353,9 +353,23 @@ const EXIT_POLL_LIMIT = 80
  * app's single-instance lock and its loopback port are released first.
  */
 export const LAUNCH_SETTLE_MS = 1500
-/** Poll cadence and budget for verifying a relaunch (macOS, Windows, Linux): 250 ms * 80 = 20 s. */
+/** Poll cadence for verifying a relaunch (macOS, Windows, Linux). */
 export const LAUNCH_VERIFY_INTERVAL_MS = 250
+/** Poll budget for verifying a relaunch (macOS, Windows, Linux): 250 ms * 80 = 20 s. */
 export const LAUNCH_VERIFY_LIMIT = 80
+/** Verification window of one macOS `open` attempt: 250 ms * 48 = 12 s. */
+export const LAUNCH_ATTEMPT_LIMIT = 48
+/**
+ * Wall-clock budget for the macOS relaunch, counted from the first `open` call:
+ * a `open` that exits 0 does not prove a start (LaunchServices may hand the
+ * request to an app that is still quitting, and the new instance then loses the
+ * single-instance race and exits silently), so the relaunch is retried across
+ * this window. Retrying is safe: DSH takes its own single-instance lock, so a
+ * second `open` can never run two instances.
+ */
+export const LAUNCH_RETRY_WINDOW_MS = 75_000
+/** Attempts are capped independently of the wall clock, so a stopped clock can never loop. */
+export const LAUNCH_MAX_ATTEMPTS = 7
 /** Path segment that marks a macOS app executable inside its bundle. */
 const MAC_BUNDLE_SUFFIX = '/Contents/MacOS/'
 const NOT_AUTHORIZED_RE = /-1743|errAEEventNotPermitted|Not authorized/u
@@ -422,18 +436,15 @@ export function macBundlePath(appExecutable, { exists = existsSync } = {}) {
 }
 
 /**
- * Wait up to 20 s for a relaunched DSH to report running.
- * A single unreadable probe is retried (cold starts are slow), and a window that
- * ends while still unreadable reports `unknown` so the caller never opens a
- * second instance of an app it cannot see.
+ * Wait for a relaunched DSH to report running until `deadline` (wall clock, at
+ * most `limit` polls). A single unreadable probe is retried (cold starts are
+ * slow), and a window that ends while still unreadable reports `unknown` so the
+ * caller never opens a second instance of an app it cannot see.
  * @returns 'running' | 'stopped' | 'unknown'.
  */
-function waitForDshLaunch(exec, sleep, env, now) {
+function waitForDshLaunch(exec, sleep, env, now, deadline, limit = LAUNCH_VERIFY_LIMIT) {
   let last = 'unknown'
-  // A wall-clock deadline, not just a tick count: one probe may itself wait
-  // PROBE_TIMEOUT_MS, so 80 slow probes would otherwise last minutes.
-  const deadline = now() + LAUNCH_VERIFY_LIMIT * LAUNCH_VERIFY_INTERVAL_MS
-  for (let tick = 0; tick < LAUNCH_VERIFY_LIMIT; tick += 1) {
+  for (let tick = 0; tick < limit; tick += 1) {
     sleep(LAUNCH_VERIFY_INTERVAL_MS)
     last = probeDshState(exec, env)
     if (last === 'running') return 'running'
@@ -477,10 +488,14 @@ function activateMacDsh(exec, env, stderr) {
 /**
  * Reopen DSH on macOS and confirm it is really running. `open` exiting 0 only
  * means LaunchServices accepted the request: it may just raise the instance
- * that is still quitting, or the new instance may die on the old instance's
- * single-instance lock or port, so nothing is reported as a success until the
- * bundle reports running. The app's own bundle path is tried first, then the
- * bundle id; every attempt polls for up to 20 s.
+ * that is still quitting, or the new instance may exit at once on the old
+ * instance's single-instance lock, so nothing is reported as a success until
+ * the bundle probes as running. One `open` is therefore not enough: the app's
+ * bundle path and its bundle id are retried alternately for
+ * LAUNCH_RETRY_WINDOW_MS, each attempt verifying for up to LAUNCH_ATTEMPT_LIMIT polls,
+ * and the restart only fails once that whole window never saw DSH running.
+ * Retrying is safe because DSH takes its own single-instance lock, so a second
+ * `open` can only raise the instance that is already there.
  * @returns 'running' | 'stopped' | 'unknown'; `unknown` never triggers another
  *   open, so the helper cannot start a second instance of an app it cannot see.
  */
@@ -491,13 +506,19 @@ function launchMacDsh({ env, exec, execPath, exists, sleep, stderr, now }) {
   const attempts = bundlePath === ''
     ? [['-n', '-b', DSH_BUNDLE_ID]]
     : [['-n', bundlePath], ['-n', '-b', DSH_BUNDLE_ID]]
-  for (const args of attempts) {
-    const opened = exec(OPEN, args, { timeoutMs: OPEN_TIMEOUT_MS, env })
+  const startedAt = now()
+  const deadline = startedAt + LAUNCH_RETRY_WINDOW_MS
+  for (let attempt = 0; attempt < LAUNCH_MAX_ATTEMPTS; attempt += 1) {
+    const opened = exec(OPEN, attempts[attempt % attempts.length], { timeoutMs: OPEN_TIMEOUT_MS, env })
     if (opened.timedOut === true || opened.errorCode || opened.status !== 0) {
+      // A rejected `open` says nothing about the other launch variant, so the
+      // remaining attempts and the rest of the window are still used.
       stderr(`easydsh: 无法自动打开 DSH（${openFailureText(opened, { bundlePath })}）`)
+      if (now() >= deadline) break
       continue
     }
-    const verified = waitForDshLaunch(exec, sleep, env, now)
+    const verified = waitForDshLaunch(exec, sleep, env, now,
+      Math.min(deadline, now() + LAUNCH_ATTEMPT_LIMIT * LAUNCH_VERIFY_INTERVAL_MS), LAUNCH_ATTEMPT_LIMIT)
     if (verified === 'running') {
       activateMacDsh(exec, env, stderr)
       return 'running'
@@ -506,7 +527,8 @@ function launchMacDsh({ env, exec, execPath, exists, sleep, stderr, now }) {
       stderr('easydsh: 已请求打开 DSH，但无法确认它是否已启动；请检查 DSH 或手动打开')
       return 'unknown'
     }
-    stderr('easydsh: 已请求打开 DSH，但未确认 DSH 正在运行')
+    stderr(`easydsh: 第 ${attempt + 1} 次打开请求后仍未确认 DSH 正在运行（已等待 ${Math.round((now() - startedAt) / 1000)} 秒）`)
+    if (now() >= deadline) break
   }
   return 'stopped'
 }

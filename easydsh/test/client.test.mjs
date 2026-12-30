@@ -2364,9 +2364,9 @@ test('polling distinguishes the same-boot timeout from the total timeout', async
     same.advanceClock(2500)
     await same.fireTimer(same.pendingTimers()[0].id)
     polls += 1
-    assert.ok(polls <= 40, 'same-boot polling must stop on its own')
+    assert.ok(polls <= 120, 'same-boot polling must stop on its own')
   }
-  assert.equal(polls, 18, '45s / 2.5s polls while the same boot keeps answering')
+  assert.equal(polls, 64, '160s / 2.5s polls while the same boot keeps answering')
   assert.equal(noticeOf(same).props.children, same.dictionaries.zh.restartSameBootTimeout)
 
   const offline = await mountMaintenance(maintenanceState({ bootId: 'boot-1' }), {
@@ -2383,9 +2383,9 @@ test('polling distinguishes the same-boot timeout from the total timeout', async
     offline.advanceClock(2500)
     await offline.fireTimer(offline.pendingTimers()[0].id)
     polls += 1
-    assert.ok(polls <= 140, 'total polling must stop on its own')
+    assert.ok(polls <= 200, 'total polling must stop on its own')
   }
-  assert.equal(polls, 108, '270s / 2.5s polls when the host cannot be reached')
+  assert.equal(polls, 168, '420s / 2.5s polls when the host cannot be reached')
   assert.equal(noticeOf(offline).props.children, offline.dictionaries.zh.restartTotalTimeout)
 })
 

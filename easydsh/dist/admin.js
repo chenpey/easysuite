@@ -1214,7 +1214,7 @@ import { dirname as dirname2, join as join2 } from "node:path";
 import { fileURLToPath } from "node:url";
 
 // scripts/lifecycle-core.mjs
-import { chmodSync, existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, readlinkSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 var RESTART_PLATFORMS = ["darwin", "win32", "linux"];
 var MAX_PACKAGE_NAME_LENGTH = 214;
@@ -1311,6 +1311,9 @@ function buildRestartBusyMarker({ bootId = "", state, at } = {}) {
 function writeRestartBusyMarker(dir, payload) {
   return writeAtomicJsonFile(dir, RESTART_BUSY_FILENAME, payload);
 }
+var EXIT_POLL_INTERVAL_MS = 250;
+var EXIT_WAIT_MS = 12e4;
+var EXIT_WAIT_LIMIT = EXIT_WAIT_MS / EXIT_POLL_INTERVAL_MS;
 var NODE_RUNTIME_BASENAMES = /* @__PURE__ */ new Set(["node", "node.exe", "nodejs", "nodejs.exe", "electron", "electron.exe"]);
 function looksLikeDesktopApp(file) {
   if (typeof file !== "string") return false;

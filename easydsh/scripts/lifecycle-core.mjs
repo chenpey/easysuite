@@ -1,5 +1,6 @@
 import { spawn as spawnProcess, spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, readFileSync, readlinkSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 
 export const PACKAGE_NAME = 'easydsh'
@@ -346,8 +347,15 @@ const QUIT_TIMEOUT_MS = 20_000
 const OPEN_TIMEOUT_MS = 10_000
 const ACTIVATE_TIMEOUT_MS = 10_000
 const EXIT_POLL_INTERVAL_MS = 250
-/** Poll budget: 250 ms * 80 = 20 s of waiting for DSH to exit. */
-const EXIT_POLL_LIMIT = 80
+/**
+ * Wall-clock budget for waiting until DSH really exited on macOS. The
+ * LaunchServices view goes "not running" as soon as the app starts terminating,
+ * while the process itself has been observed tearing down for well over a
+ * minute, so the wait is measured on the process, not on that view.
+ */
+export const EXIT_WAIT_MS = 120_000
+/** Poll budget of the macOS exit wait (EXIT_WAIT_MS at EXIT_POLL_INTERVAL_MS). */
+const EXIT_WAIT_LIMIT = EXIT_WAIT_MS / EXIT_POLL_INTERVAL_MS
 /**
  * Settle after DSH exited and before it is reopened, so LaunchServices, the
  * app's single-instance lock and its loopback port are released first.
@@ -357,19 +365,23 @@ export const LAUNCH_SETTLE_MS = 1500
 export const LAUNCH_VERIFY_INTERVAL_MS = 250
 /** Poll budget for verifying a relaunch (macOS, Windows, Linux): 250 ms * 80 = 20 s. */
 export const LAUNCH_VERIFY_LIMIT = 80
-/** Verification window of one macOS `open` attempt: 250 ms * 48 = 12 s. */
-export const LAUNCH_ATTEMPT_LIMIT = 48
+/**
+ * Verification window of one macOS `open` attempt: 250 ms * 100 = 25 s, longer
+ * than the 20×1 s Chromium devotes to notifying a previous instance before it
+ * takes the lock over, so one attempt always gets its full chance.
+ */
+export const LAUNCH_ATTEMPT_LIMIT = 100
 /**
  * Wall-clock budget for the macOS relaunch, counted from the first `open` call:
- * a `open` that exits 0 does not prove a start (LaunchServices may hand the
+ * an `open` that exits 0 does not prove a start (LaunchServices may hand the
  * request to an app that is still quitting, and the new instance then loses the
  * single-instance race and exits silently), so the relaunch is retried across
  * this window. Retrying is safe: DSH takes its own single-instance lock, so a
  * second `open` can never run two instances.
  */
-export const LAUNCH_RETRY_WINDOW_MS = 75_000
+export const LAUNCH_RETRY_WINDOW_MS = 100_000
 /** Attempts are capped independently of the wall clock, so a stopped clock can never loop. */
-export const LAUNCH_MAX_ATTEMPTS = 7
+export const LAUNCH_MAX_ATTEMPTS = 4
 /** Path segment that marks a macOS app executable inside its bundle. */
 const MAC_BUNDLE_SUFFIX = '/Contents/MacOS/'
 const NOT_AUTHORIZED_RE = /-1743|errAEEventNotPermitted|Not authorized/u
@@ -409,15 +421,81 @@ function probeDshState(exec, env) {
   return 'unknown'
 }
 
-/** Wait up to 20 s for DSH to exit after the quit AppleEvent. */
+/**
+ * Which pid currently holds the desktop app's Electron single-instance lock, or
+ * null when nothing holds it. The lock is a symlink to `<hostname>-<pid>` in the
+ * app's Electron userData directory, so its holder is exactly the instance that
+ * would turn a relaunch into a silent exit.
+ * shortcut: the userData directory name is the packaged product name of the app;
+ * widen this lookup if DSH ever ships under another product name.
+ */
+export function readDshSingletonPid({ home = homedir(), readLink = readlinkSync } = {}) {
+  try {
+    const target = String(readLink(join(home, 'Library', 'Application Support', '@deepseek-ai', 'dsh-desktop', 'SingletonLock')))
+    const pid = Number.parseInt(target.slice(target.lastIndexOf('-') + 1), 10)
+    return Number.isSafeInteger(pid) && pid > 0 ? pid : null
+  } catch {
+    return null
+  }
+}
+
+/** Wait up to 20 s for DSH to exit after the quit AppleEvent, on the LaunchServices view alone. */
 function waitForDshExit(exec, sleep, env) {
-  for (let tick = 0; tick < EXIT_POLL_LIMIT; tick += 1) {
+  for (let tick = 0; tick < LAUNCH_VERIFY_LIMIT; tick += 1) {
     sleep(EXIT_POLL_INTERVAL_MS)
     const state = probeDshState(exec, env)
     if (state === 'stopped') return 'stopped'
     if (state === 'unknown') return 'unknown'
   }
   return 'timeout'
+}
+
+/**
+ * Whether the kernel still knows this pid. A missing pid (`ESRCH`) is the only
+ * evidence that DSH really exited: the LaunchServices view flips to "not
+ * running" while the app can still be tearing down for over a minute, and any
+ * relaunch inside that window dies on the app's own single-instance lock.
+ * A permission error means the pid exists, so it counts as running.
+ */
+function defaultIsProcessAlive(pid) {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return error?.code !== 'ESRCH'
+  }
+}
+
+/**
+ * Wait for the macOS app process to really exit after the quit AppleEvent.
+ * The Host hands its own parent (the app main process) over as
+ * `EASYDSH_RESTART_PID`, and the Electron single-instance lock names the
+ * instance that would reject a relaunch; the lock holder wins when the two
+ * disagree, because a intermediate wrapper process can outlive or precede the
+ * real main process. Without either pid the LaunchServices view is the only
+ * signal available, and the caller keeps its old fail-closed handling of an
+ * unreadable probe.
+ * @returns `{ state: 'stopped' | 'timeout' | 'unknown', tracked, waitedMs }`.
+ */
+function waitForMacDshExit({ env, exec, sleep, now, isProcessAlive, readSingletonPid, stderr }) {
+  const startedAt = now()
+  const provided = parseRestartPid(typeof env?.EASYDSH_RESTART_PID === 'string' ? env.EASYDSH_RESTART_PID : '')
+  const lockPid = readSingletonPid()
+  let pid = provided ?? lockPid
+  if (provided !== null && lockPid !== null && provided !== lockPid) {
+    stderr(`easydsh: 宿主导入的进程 pid 与单实例锁持有进程不一致（${provided} ≠ ${lockPid}），按单实例锁为准`)
+    pid = lockPid
+  }
+  if (pid === null) {
+    return { state: waitForDshExit(exec, sleep, env), tracked: false, waitedMs: now() - startedAt }
+  }
+  const deadline = startedAt + EXIT_WAIT_MS
+  for (let tick = 0; tick < EXIT_WAIT_LIMIT; tick += 1) {
+    sleep(EXIT_POLL_INTERVAL_MS)
+    if (isProcessAlive(pid) === false) return { state: 'stopped', tracked: true, waitedMs: now() - startedAt }
+    if (now() >= deadline) break
+  }
+  return { state: 'timeout', tracked: true, waitedMs: now() - startedAt }
 }
 
 /**
@@ -499,7 +577,7 @@ function activateMacDsh(exec, env, stderr) {
  * @returns 'running' | 'stopped' | 'unknown'; `unknown` never triggers another
  *   open, so the helper cannot start a second instance of an app it cannot see.
  */
-function launchMacDsh({ env, exec, execPath, exists, sleep, stderr, now }) {
+function launchMacDsh({ env, exec, execPath, exists, sleep, stderr, now, readSingletonPid = readDshSingletonPid }) {
   if (LAUNCH_SETTLE_MS > 0) sleep(LAUNCH_SETTLE_MS)
   const override = typeof env?.DSH_DESKTOP_NODE_EXECUTABLE === 'string' ? env.DSH_DESKTOP_NODE_EXECUTABLE.trim() : ''
   const bundlePath = macBundlePath(override !== '' ? override : execPath, { exists })
@@ -527,7 +605,12 @@ function launchMacDsh({ env, exec, execPath, exists, sleep, stderr, now }) {
       stderr('easydsh: 已请求打开 DSH，但无法确认它是否已启动；请检查 DSH 或手动打开')
       return 'unknown'
     }
-    stderr(`easydsh: 第 ${attempt + 1} 次打开请求后仍未确认 DSH 正在运行（已等待 ${Math.round((now() - startedAt) / 1000)} 秒）`)
+    // Which process holds the single-instance lock tells the next diagnosis
+    // apart: a lock holder means a started instance exited on that lock, while
+    // no holder means no instance got as far as taking it.
+    const lockPid = readSingletonPid()
+    const lockText = lockPid === null ? '无' : String(lockPid)
+    stderr(`easydsh: 第 ${attempt + 1} 次打开请求后仍未确认 DSH 正在运行（已等待 ${Math.round((now() - startedAt) / 1000)} 秒，单实例锁持有进程：${lockText}）`)
     if (now() >= deadline) break
   }
   return 'stopped'
@@ -1079,12 +1162,16 @@ function runPlatformRestart(platform, {
  * Restart the DSH desktop app: quit it, wait until the old process is really
  * gone, then reopen it.
  *
- * macOS sends the quit AppleEvent, waits for the bundle to stop, then reopens
- * it with `open` (by bundle path when the app executable is known, else by
- * bundle id) and only reports success once the bundle probes as running; when
- * neither attempt brings DSH up it reports `open-failed` and asks for a manual
- * start. DSH is never force-quit there, so a pending quit confirmation dialog
- * times out with a hint. Windows and Linux have no external equivalent of a
+ * macOS sends the quit AppleEvent, waits for the app process to really exit
+ * (`EASYDSH_RESTART_PID` until the kernel reports it gone, because the
+ * LaunchServices `is running` view flips to false while the process still tears
+ * down), then reopens it with `open` (by bundle path when the app executable is
+ * known, else by bundle id) and only reports success once the bundle probes as
+ * running; the relaunch is retried across LAUNCH_RETRY_WINDOW_MS, and when it
+ * still never comes up the run reports `open-failed` and asks for a manual
+ * start. DSH is never force-quit there, so a quit that does not complete within
+ * EXIT_WAIT_MS reports `quit-timeout` and never starts a doomed instance.
+ * Windows and Linux have no external equivalent of a
  * menu Quit, so they follow the staged path: request quit (Windows
  * `taskkill` without `/F`, Linux `kill -TERM`), poll the PID for up to 10 s,
  * force-end only the parent process when it is still alive (the Host child
@@ -1128,6 +1215,8 @@ export function runRestart(argv = [], {
   writeStatus = (payload) => writeRestartStatus(cwd, payload),
   writeSummary = (payload) => writeRestartSummary(cwd, payload),
   readBusyMarker = (dir, expectedBootId) => readRestartBusyMarker(dir, undefined, expectedBootId),
+  isProcessAlive = defaultIsProcessAlive,
+  readSingletonPid = readDshSingletonPid,
   now = Date.now,
 } = {}) {
   if (argv.length > 0) {
@@ -1198,22 +1287,25 @@ export function runRestart(argv = [], {
       report('failed', 'automation-denied')
       return 1
     }
-    // A quit timeout only gives up on osascript; the poll below still checks
-    // whether DSH actually exited.
-    const exit = waitForDshExit(exec, sleep, env)
-    if (exit === 'unknown') {
+    // A quit timeout only gives up on osascript; the wait below still checks
+    // whether DSH actually exited, on the process rather than the LS view.
+    const exit = waitForMacDshExit({ env, exec, sleep, now, isProcessAlive, readSingletonPid, stderr })
+    if (exit.state === 'unknown') {
       stderr('easydsh: 无法确认 DSH 是否已退出（osascript 探测失败）；请重试或手动退出后重新打开 DSH')
       report('failed', 'unknown')
       return 1
     }
-    if (exit !== 'stopped') {
-      stderr('easydsh: DSH 仍在运行，可能停在退出确认框或自动化授权框；请在 DSH 里确认后重试，本命令不会强制结束 DSH')
+    if (exit.state !== 'stopped') {
+      stderr(`easydsh: DSH 仍在退出中（已等待 ${Math.round(exit.waitedMs / 1000)} 秒，旧进程尚未结束）；本次不会强制结束 DSH，请稍后重试或手动打开`)
       report('failed', 'quit-timeout')
       return 1
     }
+    // The real exit is the number that matters for the next diagnosis: it tells
+    // a slow DSH shutdown apart from a relaunch that never reached the app.
+    if (exit.tracked) stderr(`easydsh: 旧进程在 ${Math.round(exit.waitedMs / 1000)} 秒后退出`)
     stdout('EasyDSH: 已退出 DSH，正在重新打开…')
   }
-  const launched = launchMacDsh({ env, exec, execPath, exists, sleep, stderr, now })
+  const launched = launchMacDsh({ env, exec, execPath, exists, sleep, stderr, now, readSingletonPid })
   if (launched !== 'running') {
     stderr('easydsh: DSH 未能自动重新打开，请手动启动 DSH')
     report('failed', 'open-failed')

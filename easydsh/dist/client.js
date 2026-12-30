@@ -31,15 +31,18 @@ window.__ModuleLoader__.load({
     const RESTART_SUBMIT_TIMEOUT_MS = 15000
     const RESTART_POLL_INTERVAL_MS = 2500
     const RESTART_POLL_TIMEOUT_MS = 5000
-    const RESTART_SAME_BOOT_TIMEOUT_MS = 45000
-    // Cover the helper's own ceiling: 1.5s settle + 120s pnpm update + 20s quit/exit poll.
-    const UPDATE_SAME_BOOT_TIMEOUT_MS = 160000
-    // Worst case before the helper reports: 1.5s settle + up to 20s quit/exit
-    // polling + the 75s relaunch retry window + probe overhead, so keep waiting
-    // well past that instead of giving up first.
-    const RESTART_TOTAL_TIMEOUT_MS = 150000
+    // The helper may legitimately wait up to 120 s for the app process to exit
+    // (the LS view goes false long before the process does), so the page must
+    // outlast that instead of reporting a timeout while the restart still runs.
+    const RESTART_SAME_BOOT_TIMEOUT_MS = 160000
+    // Cover the helper's own ceiling: 1.5s settle + 120s pnpm update + 120s exit wait.
+    const UPDATE_SAME_BOOT_TIMEOUT_MS = 280000
+    // Worst case before the helper reports: 1.5s settle + up to 120s waiting for
+    // the app process to really exit + the 100s relaunch retry window + probe
+    // overhead, so keep waiting well past that instead of giving up first.
+    const RESTART_TOTAL_TIMEOUT_MS = 300000
     // Update mode adds up to 120 s of pnpm on top of the restart budget.
-    const UPDATE_TOTAL_TIMEOUT_MS = 270000
+    const UPDATE_TOTAL_TIMEOUT_MS = 420000
 
     const zh = {
       summary: 'EasyDSH：从手机、平板或另一台电脑远程连接并访问你的 DSH。',

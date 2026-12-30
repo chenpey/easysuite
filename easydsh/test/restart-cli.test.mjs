@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { chmod as chmodAsync, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { chmod as chmodAsync, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -11,6 +11,7 @@ import {
   buildRestartStatus,
   buildRestartSummary,
   DSH_BUNDLE_ID,
+  EXIT_WAIT_MS,
   HELPER_SETTLE_MS,
   isPackageName,
   LAUNCH_ATTEMPT_LIMIT,
@@ -24,6 +25,7 @@ import {
   parseRestartPackages,
   parseRestartPid,
   probeAppLiveness,
+  readDshSingletonPid,
   readRestartBusyMarker,
   RESTART_BUSY_FILENAME,
   RESTART_BUSY_STALE_MS,
@@ -51,7 +53,8 @@ const ACTIVATE_SCRIPT = `tell application id "${DSH_BUNDLE_ID}" to activate`
 const PROBE_TIMEOUT_MS = 10_000
 const QUIT_TIMEOUT_MS = 20_000
 const ACTIVATE_TIMEOUT_MS = 10_000
-const EXIT_WAIT_MS = 20_000
+/** Budget of the AppleScript-only exit wait, used when the Host provides no pid. */
+const APPLE_SCRIPT_EXIT_WAIT_MS = 20_000
 const POLL_INTERVAL_MS = 250
 const POLL_LIMIT = 80
 const PLATFORM_POLL_INTERVAL_MS = 250
@@ -92,6 +95,8 @@ function run({
   readCmdline,
   readBusyMarker,
   now,
+  isProcessAlive,
+  readSingletonPid,
   spawn: spawnImpl,
 }) {
   const stdout = []
@@ -126,6 +131,12 @@ function run({
     ...(cwd === undefined ? {} : { cwd }),
     ...(readStat === undefined ? {} : { readStat }),
     ...(readCmdline === undefined ? {} : { readCmdline }),
+    ...(isProcessAlive === undefined ? {} : { isProcessAlive }),
+    // Neither probe may touch the machine running the tests: by default no
+    // instance holds a lock and every pid counts as alive, so tests that care
+    // about the exit wait inject their own readers.
+    readSingletonPid: readSingletonPid ?? (() => null),
+    isProcessAlive: isProcessAlive ?? (() => true),
     sleep: (ms) => {
       sleeps.push(ms)
       virtualNow += ms
@@ -374,18 +385,120 @@ test('easydsh-restart gives up without reopening when DSH stays in the quit conf
   assert.equal(result.code, 1)
   assert.deepEqual(result.stdout, [])
   assert.equal(result.stderr.length, 1)
-  assert.match(result.stderr[0], /DSH 仍在运行/)
-  assert.match(result.stderr[0], /退出确认框/)
-  assert.match(result.stderr[0], /确认后重试/)
+  assert.match(result.stderr[0], /DSH 仍在退出中/)
+  assert.match(result.stderr[0], /旧进程尚未结束/)
   assert.match(result.stderr[0], /不会强制结束 DSH/)
   assert.equal(result.sleeps.length, POLL_LIMIT + 1)
   assert.equal(result.sleeps[0], HELPER_SETTLE_MS)
   assert.equal(result.sleeps.slice(1).every((ms) => ms === POLL_INTERVAL_MS), true)
-  assert.ok(result.sleeps.slice(1).reduce((sum, ms) => sum + ms, 0) <= EXIT_WAIT_MS)
+  assert.ok(result.sleeps.slice(1).reduce((sum, ms) => sum + ms, 0) <= APPLE_SCRIPT_EXIT_WAIT_MS)
   assert.equal(calls.length, 2 + POLL_LIMIT)
   assert.equal(calls.some((call) => call.file === OPEN), false)
   assert.deepEqual(calls[1], { file: OSASCRIPT, args: ['-e', QUIT_SCRIPT], timeoutMs: QUIT_TIMEOUT_MS })
   assert.equal(result.statuses.at(-1).code, 'quit-timeout')
+})
+
+test('easydsh-restart waits for the app process to really exit before reopening', () => {
+  // The LaunchServices view flips to "not running" at once (probes 2+ below),
+  // while the process keeps tearing down for another ~10 s. Only the kernel
+  // signal may decide that DSH exited, so no relaunch happens until it is gone.
+  const polls = [0]
+  let probes = 0
+  const { exec, calls } = recorder({
+    probe: () => {
+      probes += 1
+      // DSH runs, is asked to quit, and reports running again once relaunched.
+      return osascriptResult({ stdout: 'true\n' })
+    },
+  })
+  const result = run({
+    env: { DSH_DESKTOP_NODE_EXECUTABLE: APP_NODE, EASYDSH_RESTART_PID: '4242' },
+    execPath: '/usr/bin/node',
+    exists: bundleExists,
+    exec,
+    isProcessAlive: () => {
+      polls[0] += 1
+      return polls[0] <= 40
+    },
+  })
+  assert.equal(result.code, 0)
+  assert.deepEqual(result.stdout, ['EasyDSH: 已退出 DSH，正在重新打开…', 'EasyDSH: DSH 已重新启动'])
+  // 41 polls × 250 ms = 10.25 s of waiting on the process before the first open.
+  assert.equal(polls[0], 41)
+  assert.deepEqual(result.sleeps.slice(0, 2), [HELPER_SETTLE_MS, POLL_INTERVAL_MS], 'settle, then the exit wait')
+  assert.equal(result.sleeps.slice(1, 42).every((ms) => ms === POLL_INTERVAL_MS), true, 'only the exit wait sleeps here')
+  assert.equal(result.sleeps[42], LAUNCH_SETTLE_MS, 'the relaunch only starts once the process is gone')
+  assert.deepEqual(calls.filter((call) => call.file === OPEN).map((call) => call.args), [['-n', APP_BUNDLE]], 'one verified launch')
+  // The LS view is only read once (to learn whether DSH was running at all).
+  assert.equal(probes, 2, 'the exit is decided on the process, not on the repeated LS query')
+  assert.match(result.stderr.join('\n'), /旧进程在 10 秒后退出/u, 'the real exit duration is logged for the next diagnosis')
+  assert.deepEqual(result.statuses.map((status) => status.phase), ['restarting', 'done'])
+})
+
+test('easydsh-restart reports quit-timeout and never reopens while the process keeps tearing down', () => {
+  // The AppleEvent was accepted and the LS view even says stopped, but the
+  // process never goes away inside the wait budget: DSH is still shutting down,
+  // so opening another instance would only be swallowed by its own lock.
+  const { exec, calls } = recorder({
+    probe: () => osascriptResult({ stdout: 'true\n' }),
+  })
+  const result = run({
+    env: { DSH_DESKTOP_NODE_EXECUTABLE: APP_NODE, EASYDSH_RESTART_PID: '4242' },
+    execPath: '/usr/bin/node',
+    exists: bundleExists,
+    exec,
+    isProcessAlive: () => true,
+  })
+  assert.equal(result.code, 1)
+  assert.equal(calls.some((call) => call.file === OPEN), false, 'no instance is opened while the old one is alive')
+  assert.equal(result.sleeps.filter((ms) => ms === POLL_INTERVAL_MS).length, EXIT_WAIT_MS / POLL_INTERVAL_MS)
+  assert.match(result.stderr.join('\n'), /DSH 仍在退出中（已等待 120 秒，旧进程尚未结束）/u)
+  assert.equal(result.statuses.at(-1).code, 'quit-timeout')
+})
+
+test('easydsh-restart tracks the single-instance lock holder when the Host pid disagrees', () => {
+  // The Host reports a pid that is not the app main process (a wrapping process
+  // that outlives it). The lock holder is the instance that would reject the
+  // relaunch, so waiting on it is what keeps the quit wait from ending early.
+  const polls = [0]
+  const queried = []
+  const { exec } = recorder({
+    probe: () => osascriptResult({ stdout: 'true\n' }),
+  })
+  const result = run({
+    env: { DSH_DESKTOP_NODE_EXECUTABLE: APP_NODE, EASYDSH_RESTART_PID: '999' },
+    execPath: '/usr/bin/node',
+    exists: bundleExists,
+    exec,
+    readSingletonPid: () => 4242,
+    isProcessAlive: (pid) => {
+      queried.push(pid)
+      assert.equal(pid, 4242, 'only the lock holder is polled')
+      polls[0] += 1
+      return polls[0] <= 8
+    },
+  })
+  assert.equal(result.code, 0)
+  assert.equal(queried.length, 9)
+  assert.match(result.stderr.join('\n'), /宿主导入的进程 pid 与单实例锁持有进程不一致（999 ≠ 4242），按单实例锁为准/u)
+  assert.match(result.stderr.join('\n'), /旧进程在 2 秒后退出/u)
+})
+
+test('readDshSingletonPid reads the pid out of the Electron lock symlink', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'easydsh-singleton-'))
+  try {
+    const userData = join(home, 'Library', 'Application Support', '@deepseek-ai', 'dsh-desktop')
+    await mkdir(userData, { recursive: true })
+    await symlink('nova.local-17912', join(userData, 'SingletonLock'))
+    assert.equal(readDshSingletonPid({ home }), 17912, 'the trailing pid is read from `<host>-<pid>`')
+    assert.equal(readDshSingletonPid({ home: join(home, 'missing') }), null, 'a missing lock is not a pid')
+    await rm(join(userData, 'SingletonLock'))
+    assert.equal(readDshSingletonPid({ home }), null, 'a released lock is not a pid')
+    await symlink('nova.local', join(userData, 'SingletonLock'))
+    assert.equal(readDshSingletonPid({ home }), null, 'a lock without a pid is rejected')
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
 })
 
 test('easydsh-restart explains the Automation permission when osascript is not authorized', () => {
@@ -494,7 +607,7 @@ test('easydsh-restart keeps retrying the bundle and the bundle id until the rela
     ...Array.from({ length: verifyTicks }, () => LAUNCH_VERIFY_INTERVAL_MS),
   ])
   const log = result.stderr.join('\n')
-  assert.match(log, /第 7 次打开请求后仍未确认 DSH 正在运行/u, 'each failed attempt is logged with its ordinal')
+  assert.match(log, /第 4 次打开请求后仍未确认 DSH 正在运行/u, 'each failed attempt is logged with its ordinal')
   assert.match(log, /未能自动重新打开，请手动启动 DSH/)
   assert.doesNotMatch(log, /已重新启动|已打开/)
   assert.equal(log.includes(APP_BUNDLE), false, 'the bundle path never reaches the log')
@@ -506,7 +619,7 @@ test('easydsh-restart keeps retrying the bundle and the bundle id until the rela
 test('easydsh-restart reports success when DSH only comes up late in the relaunch window', () => {
   // The machine that motivated the retry window: the first launch attempts are
   // swallowed (the previous instance still held its single-instance lock) and
-  // DSH only reports running about a minute after the quit, which is the sixth
+  // DSH only reports running about a minute after the quit, which is the third
   // `open` call here. Reporting that as `open-failed` left DSH closed.
   let probes = 0
   const { exec, calls } = recorder({
@@ -514,8 +627,8 @@ test('easydsh-restart reports success when DSH only comes up late in the relaunc
       probes += 1
       if (probes === 1) return osascriptResult({ stdout: 'true\n' })
       if (probes === 2) return osascriptResult({ stdout: 'false\n' })
-      // Five full attempts never see DSH, the sixth one does.
-      return osascriptResult({ stdout: probes > 2 + 5 * LAUNCH_ATTEMPT_LIMIT ? 'true\n' : 'false\n' })
+      // Two full attempts never see DSH, the third one does.
+      return osascriptResult({ stdout: probes > 2 + 2 * LAUNCH_ATTEMPT_LIMIT ? 'true\n' : 'false\n' })
     },
   })
   const result = run({
@@ -523,22 +636,24 @@ test('easydsh-restart reports success when DSH only comes up late in the relaunc
     execPath: '/usr/bin/node',
     exists: bundleExists,
     exec,
+    readSingletonPid: () => 4242,
+    // The lock holder is the tracked process here; it is gone at once, so the
+    // exit wait does not add time to this test.
+    isProcessAlive: () => false,
   })
   assert.equal(result.code, 0)
   assert.deepEqual(result.stdout, ['EasyDSH: 已退出 DSH，正在重新打开…', 'EasyDSH: DSH 已重新启动'])
   const opens = calls.filter((call) => call.file === OPEN).map((call) => call.args)
-  assert.equal(opens.length, 6, 'the relaunch is retried until DSH reports running')
+  assert.equal(opens.length, 3, 'the relaunch is retried until DSH reports running')
   assert.deepEqual(opens, [
     ['-n', APP_BUNDLE],
     ['-n', '-b', DSH_BUNDLE_ID],
     ['-n', APP_BUNDLE],
-    ['-n', '-b', DSH_BUNDLE_ID],
-    ['-n', APP_BUNDLE],
-    ['-n', '-b', DSH_BUNDLE_ID],
   ], 'the bundle path and the bundle id alternate on every retry')
   assert.deepEqual(calls.at(-1), { file: OSASCRIPT, args: ['-e', ACTIVATE_SCRIPT], timeoutMs: ACTIVATE_TIMEOUT_MS })
   const log = result.stderr.join('\n')
-  assert.match(log, /第 5 次打开请求后仍未确认 DSH 正在运行（已等待 60 秒）/u, 'the swallowed attempts are logged with their ordinals')
+  assert.match(log, /第 2 次打开请求后仍未确认 DSH 正在运行（已等待 50 秒/u, 'the swallowed attempts are logged with their ordinals')
+  assert.match(log, /单实例锁持有进程：4242/u, 'the log names the process that rejected the relaunch')
   assert.doesNotMatch(log, /未能自动重新打开/u)
   assert.deepEqual(result.statuses.map((status) => status.phase), ['restarting', 'done'])
 })
@@ -552,7 +667,7 @@ test('easydsh-restart reports success once the bundle-id fallback brings DSH up'
       // 83: the fallback attempt is verified running.
       if (probes === 1) return osascriptResult({ stdout: 'true\n' })
       if (probes === 2) return osascriptResult({ stdout: 'false\n' })
-      return osascriptResult({ stdout: probes > 2 + LAUNCH_VERIFY_LIMIT ? 'true\n' : 'false\n' })
+      return osascriptResult({ stdout: probes > 2 + LAUNCH_ATTEMPT_LIMIT ? 'true\n' : 'false\n' })
     },
   })
   const result = run({
@@ -647,8 +762,8 @@ test('easydsh-restart keeps retrying the working variant while the other keeps f
     probe: () => {
       probes += 1
       if (probes === 1) return osascriptResult({ stdout: 'false\n' })
-      // Every bundle-id attempt is swallowed until the third one.
-      return osascriptResult({ stdout: probes > 2 + 2 * LAUNCH_ATTEMPT_LIMIT ? 'true\n' : 'false\n' })
+      // Every bundle-id attempt is swallowed until the second one.
+      return osascriptResult({ stdout: probes > 2 + LAUNCH_ATTEMPT_LIMIT ? 'true\n' : 'false\n' })
     },
     open: (file, args) => (args[1] === APP_BUNDLE
       ? openResult({ status: 1, stderr: 'Unable to find application\n' })
@@ -667,12 +782,10 @@ test('easydsh-restart keeps retrying the working variant while the other keeps f
     ['-n', '-b', DSH_BUNDLE_ID],
     ['-n', APP_BUNDLE],
     ['-n', '-b', DSH_BUNDLE_ID],
-    ['-n', APP_BUNDLE],
-    ['-n', '-b', DSH_BUNDLE_ID],
   ], 'the rejected bundle path never stops the bundle-id retries')
   const log = result.stderr.join('\n')
-  assert.equal((log.match(/无法自动打开 DSH/g) ?? []).length, 3, 'every rejected open is still logged')
-  assert.match(log, /第 4 次打开请求后仍未确认 DSH 正在运行/u, 'the swallowed bundle-id attempts are logged too')
+  assert.equal((log.match(/无法自动打开 DSH/g) ?? []).length, 2, 'every rejected open is still logged')
+  assert.match(log, /第 2 次打开请求后仍未确认 DSH 正在运行/u, 'the swallowed bundle-id attempt is logged too')
   assert.deepEqual(result.statuses.map((status) => status.phase), ['restarting', 'done'])
 })
 
@@ -851,8 +964,8 @@ test('easydsh-restart caps verification by wall clock when every probe times out
   })
   assert.equal(result.code, 1)
   assert.equal(calls.filter((call) => call.file === OPEN).length, 1, 'a single attempt, no second instance')
-  // 20 s budget at 2 s clock steps = at most a handful of probes, not 80.
-  assert.ok(probes.length <= 12, `verification stopped on the wall clock (${probes.length} probes)`)
+  // One 25 s attempt window at 2 s clock steps = at most a handful of probes.
+  assert.ok(probes.length <= 14, `verification stopped on the wall clock (${probes.length} probes)`)
   assert.match(result.stderr.join('\n'), /无法确认它是否已启动/)
   assert.equal(result.statuses.at(-1).code, 'open-failed')
 })

@@ -4,7 +4,7 @@
 - **端口自动同步**：DSH 每次启动换用新的本地端口时，自动更新共享 Tunnel 的 ingress 指向。
 - **凭据安全**：Token 保存在 DSH Credentials，不写入明文配置、不回显、不记日志。
 - **会话菜单永久删除**：在会话右键菜单新增红色「删除会话」，二次确认后永久删除该会话及其子代理/侧边对话历史，不可恢复；删除成功后自动刷新侧边栏列表，手机、平板与电脑浏览器经 Cloudflare Access 远程访问同样可用，适用于 DSH JSONL 会话存储且会话未被当前 DSH 进程占用的场景（被占用时重启 DSH 后再试）。
-- **设置页重启与更新**：在 **DSH 设置页 → 重启与更新** 页面，点「仅重启」直接重启 DSH；每个你安装的自写插件（`github:chenpey/...`）各有一行「更新并重启」，也可以点「全部更新并重启」一次性更新全部自写插件；支持 macOS / Windows / Linux：macOS 请求 DSH 优雅退出，Windows 与 Linux 先请求退出、超过宽限期仍存活则强制结束 DSH 主进程再重新打开（强杀前会复查是否又有任务在运行，macOS 在请求退出前也会先复查）；手机、平板与电脑经 Cloudflare Access 远程访问同样可用；有运行中任务或定时提醒时保持当前状态并提示，更新失败时不会重启 DSH；日志写入 `easydsh-restart.log`。
+- **设置页重启与更新**：在 **DSH 设置页 → 重启与更新** 页面，点「仅重启」直接重启 DSH；每个你安装的自写插件（`github:chenpey/...`）各有一行「更新并重启」，也可以点「全部更新并重启」一次性更新全部自写插件；支持 macOS / Windows / Linux：macOS 请求 DSH 优雅退出、确认退出后先按应用包路径（`.app`）再按 bundle id 重新打开并轮询确认 DSH 已启动（都起不来时报 `open-failed` 并提示手动启动），Windows 与 Linux 先请求退出、超过宽限期仍存活则强制结束 DSH 主进程再重新打开（强杀前会复查是否又有任务在运行，macOS 在请求退出前也会先复查）；手机、平板与电脑经 Cloudflare Access 远程访问同样可用；有运行中任务或定时提醒时保持当前状态并提示，更新失败时不会重启 DSH；日志写入 `easydsh-restart.log`。
 - **开始使用**：按 [前置准备手册](preparation-guide.md) 准备域名、API Token 与本机 `cloudflared`，再从下方入口打开 EasyDSH 包详情页的「设置」页签完成配置。
 
 ![EasyDSH 配置入口：在 EasyDSH 包详情页的「设置」页签中填写公网主机名与 Cloudflare API Token](config-entry.svg)
@@ -18,4 +18,4 @@ dsh plugin --profile desktop exec easydsh-uninstall --apply
 dsh plugin --profile desktop exec easydsh-restart
 ```
 
-四条命令分别完成首次安装、更新、完全卸载与重启 DSH。重启命令支持 macOS / Windows / Linux：macOS 请求 DSH 优雅退出，确认旧进程退出后再重新打开；Windows 与 Linux 先请求 DSH 退出，超过宽限期仍存活则强制结束 DSH 主进程（强杀前会复查是否又有任务在运行），确认旧进程退出后重新打开；DSH 有运行中任务或定时提醒时会保持当前状态并提示；失败原因见 profile 目录的 `easydsh-restart.log`；macOS 首次使用需在 系统设置 → 隐私与安全性 → 自动化 中允许当前终端控制「DeepSeek Harness」。其余命令执行后重启 DSH，新会话生效。
+四条命令分别完成首次安装、更新、完全卸载与重启 DSH。重启命令支持 macOS / Windows / Linux：macOS 请求 DSH 优雅退出，确认旧进程退出后先按应用包路径（`.app`）再按 bundle id 重新打开，并轮询确认 DSH 真的已启动才算成功（都起不来时报 `open-failed` 并提示手动启动 DSH）；Windows 与 Linux 先请求 DSH 退出，超过宽限期仍存活则强制结束 DSH 主进程（强杀前会复查是否又有任务在运行），确认旧进程退出后重新打开；DSH 有运行中任务或定时提醒时会保持当前状态并提示；失败原因见 profile 目录的 `easydsh-restart.log`；macOS 首次使用需在 系统设置 → 隐私与安全性 → 自动化 中允许当前终端控制「DeepSeek Harness」。其余命令执行后重启 DSH，新会话生效。

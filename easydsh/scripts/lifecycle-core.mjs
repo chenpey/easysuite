@@ -320,9 +320,20 @@ const OPEN = '/usr/bin/open'
 const PROBE_TIMEOUT_MS = 10_000
 const QUIT_TIMEOUT_MS = 20_000
 const OPEN_TIMEOUT_MS = 10_000
+const ACTIVATE_TIMEOUT_MS = 10_000
 const EXIT_POLL_INTERVAL_MS = 250
 /** Poll budget: 250 ms * 80 = 20 s of waiting for DSH to exit. */
 const EXIT_POLL_LIMIT = 80
+/**
+ * Settle after DSH exited and before it is reopened, so LaunchServices, the
+ * app's single-instance lock and its loopback port are released first.
+ */
+export const LAUNCH_SETTLE_MS = 1500
+/** Poll cadence and budget for verifying a macOS relaunch: 250 ms * 80 = 20 s. */
+export const LAUNCH_VERIFY_INTERVAL_MS = 250
+export const LAUNCH_VERIFY_LIMIT = 80
+/** Path segment that marks a macOS app executable inside its bundle. */
+const MAC_BUNDLE_SUFFIX = '/Contents/MacOS/'
 const NOT_AUTHORIZED_RE = /-1743|errAEEventNotPermitted|Not authorized/u
 /** AppleScript cannot resolve the bundle id, so the app is not installed or not registered. */
 const UNKNOWN_APPLICATION_RE = /-1728|Can['’]t get application/iu
@@ -369,6 +380,111 @@ function waitForDshExit(exec, sleep, env) {
     if (state === 'unknown') return 'unknown'
   }
   return 'timeout'
+}
+
+/**
+ * Bundle directory (`.../X.app`) of a macOS app executable
+ * (`.../X.app/Contents/MacOS/<binary>`); '' when the path is not inside such a
+ * bundle or the bundle itself does not exist. `exists` is injectable so the
+ * check stays testable off macOS.
+ */
+export function macBundlePath(appExecutable, { exists = existsSync } = {}) {
+  if (typeof appExecutable !== 'string') return ''
+  const trimmed = appExecutable.trim()
+  const index = trimmed.lastIndexOf(MAC_BUNDLE_SUFFIX)
+  if (index <= 0) return ''
+  const bundle = trimmed.slice(0, index)
+  return exists(bundle) ? bundle : ''
+}
+
+/**
+ * Wait up to 20 s for a relaunched DSH to report running.
+ * A single unreadable probe is retried (cold starts are slow), and a window that
+ * ends while still unreadable reports `unknown` so the caller never opens a
+ * second instance of an app it cannot see.
+ * @returns 'running' | 'stopped' | 'unknown'.
+ */
+function waitForDshLaunch(exec, sleep, env, now) {
+  let last = 'unknown'
+  // A wall-clock deadline, not just a tick count: one probe may itself wait
+  // PROBE_TIMEOUT_MS, so 80 slow probes would otherwise last minutes.
+  const deadline = now() + LAUNCH_VERIFY_LIMIT * LAUNCH_VERIFY_INTERVAL_MS
+  for (let tick = 0; tick < LAUNCH_VERIFY_LIMIT; tick += 1) {
+    sleep(LAUNCH_VERIFY_INTERVAL_MS)
+    last = probeDshState(exec, env)
+    if (last === 'running') return 'running'
+    if (now() >= deadline) break
+  }
+  return last === 'unknown' ? 'unknown' : 'stopped'
+}
+
+/** Replace absolute paths (and the app bundle we passed) with placeholders. */
+function redactPathText(text, extra = []) {
+  let redacted = String(text ?? '')
+  for (const value of extra) {
+    if (typeof value === 'string' && value !== '') redacted = redacted.split(value).join('<app>')
+  }
+  // Any remaining absolute path (open echoes the bundle path on failure).
+  redacted = redacted.replace(/\/(?:Users|Applications|Volumes|private|opt|tmp)[^\s'"]*/gu, '<path>')
+  return redacted
+}
+
+/** Why one `open` call failed, for the restart log; paths are redacted. */
+function openFailureText(result, { bundlePath = '' } = {}) {
+  if (result.timedOut === true) return `超时（${Math.round(OPEN_TIMEOUT_MS / 1000)} 秒）`
+  if (result.errorCode) return `无法启动（${result.errorCode}）`
+  const errText = truncateText(redactPathText(result.stderr, [bundlePath]), MAX_STDERR_CHARS)
+  const outText = truncateText(redactPathText(result.stdout, [bundlePath]), MAX_STDERR_CHARS)
+  const output = errText !== '' ? errText : outText
+  return `退出码 ${result.status ?? 'null'}${output === '' ? '' : `：${output}`}`
+}
+
+/** Bring the reopened app to the front; a failure only goes to the log. */
+function activateMacDsh(exec, env, stderr) {
+  const result = exec(OSASCRIPT, ['-e', `tell application id "${DSH_BUNDLE_ID}" to activate`], {
+    timeoutMs: ACTIVATE_TIMEOUT_MS,
+    env,
+  })
+  if (result.timedOut === true || result.errorCode || result.status !== 0) {
+    stderr('easydsh: DSH 已重新打开，但未能激活到前台')
+  }
+}
+
+/**
+ * Reopen DSH on macOS and confirm it is really running. `open` exiting 0 only
+ * means LaunchServices accepted the request: it may just raise the instance
+ * that is still quitting, or the new instance may die on the old instance's
+ * single-instance lock or port, so nothing is reported as a success until the
+ * bundle reports running. The app's own bundle path is tried first, then the
+ * bundle id; every attempt polls for up to 20 s.
+ * @returns 'running' | 'stopped' | 'unknown'; `unknown` never triggers another
+ *   open, so the helper cannot start a second instance of an app it cannot see.
+ */
+function launchMacDsh({ env, exec, execPath, exists, sleep, stderr, now }) {
+  if (LAUNCH_SETTLE_MS > 0) sleep(LAUNCH_SETTLE_MS)
+  const override = typeof env?.DSH_DESKTOP_NODE_EXECUTABLE === 'string' ? env.DSH_DESKTOP_NODE_EXECUTABLE.trim() : ''
+  const bundlePath = macBundlePath(override !== '' ? override : execPath, { exists })
+  const attempts = bundlePath === ''
+    ? [['-n', '-b', DSH_BUNDLE_ID]]
+    : [['-n', bundlePath], ['-n', '-b', DSH_BUNDLE_ID]]
+  for (const args of attempts) {
+    const opened = exec(OPEN, args, { timeoutMs: OPEN_TIMEOUT_MS, env })
+    if (opened.timedOut === true || opened.errorCode || opened.status !== 0) {
+      stderr(`easydsh: 无法自动打开 DSH（${openFailureText(opened, { bundlePath })}）`)
+      continue
+    }
+    const verified = waitForDshLaunch(exec, sleep, env, now)
+    if (verified === 'running') {
+      activateMacDsh(exec, env, stderr)
+      return 'running'
+    }
+    if (verified === 'unknown') {
+      stderr('easydsh: 已请求打开 DSH，但无法确认它是否已启动；请检查 DSH 或手动打开')
+      return 'unknown'
+    }
+    stderr('easydsh: 已请求打开 DSH，但未确认 DSH 正在运行')
+  }
+  return 'stopped'
 }
 
 // --- non-macOS restart (Windows / Linux) ------------------------------------
@@ -666,12 +782,13 @@ function waitForPlatformExit(platform, pid, { env, exec, exists, sleep }) {
  * asynchronously as `error`, so the listener turns it into `open-failed`
  * instead of crashing the helper.
  */
-function launchPlatformDsh({ platform, env, execPath, spawn, stderr, onAsyncError }) {
+function launchPlatformDsh({ platform, env, execPath, spawn, sleep, stderr, onAsyncError }) {
   const launchExec = resolveAppExecutable({ platform, env, execPath })
   if (launchExec === null) {
     stderr('easydsh: 无法确定 DSH 桌面应用可执行文件，请手动启动 DSH')
     return false
   }
+  if (LAUNCH_SETTLE_MS > 0) sleep(LAUNCH_SETTLE_MS)
   try {
     const child = spawn(launchExec, [], { detached: true, stdio: 'ignore', env: buildLaunchEnv(env) })
     if (typeof child?.on === 'function') child.on('error', () => { onAsyncError?.() })
@@ -748,7 +865,7 @@ function runPlatformRestart(platform, {
     }
     stdout('EasyDSH: 已退出 DSH，正在重新打开…')
   }
-  if (!launchPlatformDsh({ platform, env, execPath, spawn, stderr, onAsyncError: () => {
+  if (!launchPlatformDsh({ platform, env, execPath, spawn, sleep, stderr, onAsyncError: () => {
     stderr('easydsh: 无法自动重新打开 DSH，请手动启动 DSH 应用')
     report('failed', 'open-failed')
   } })) {
@@ -764,10 +881,13 @@ function runPlatformRestart(platform, {
  * Restart the DSH desktop app: quit it, wait until the old process is really
  * gone, then reopen it.
  *
- * macOS sends the quit AppleEvent, waits for the bundle to stop and reopens it
- * with `open`; DSH is never force-quit there, so a pending quit confirmation
- * dialog times out with a hint. Windows and Linux have no external equivalent
- * of a menu Quit, so they follow the staged path: request quit (Windows
+ * macOS sends the quit AppleEvent, waits for the bundle to stop, then reopens
+ * it with `open` (by bundle path when the app executable is known, else by
+ * bundle id) and only reports success once the bundle probes as running; when
+ * neither attempt brings DSH up it reports `open-failed` and asks for a manual
+ * start. DSH is never force-quit there, so a pending quit confirmation dialog
+ * times out with a hint. Windows and Linux have no external equivalent of a
+ * menu Quit, so they follow the staged path: request quit (Windows
  * `taskkill` without `/F`, Linux `kill -TERM`), poll the PID for up to 10 s,
  * force-end only the parent process when it is still alive (the Host child
  * shuts itself down on `disconnect`), poll again, and relaunch detached.
@@ -888,9 +1008,9 @@ export function runRestart(argv = [], {
     }
     stdout('EasyDSH: 已退出 DSH，正在重新打开…')
   }
-  const opened = exec(OPEN, ['-b', DSH_BUNDLE_ID], { timeoutMs: OPEN_TIMEOUT_MS, env })
-  if (opened.timedOut === true || opened.errorCode || opened.status !== 0) {
-    stderr('easydsh: 无法自动打开 DSH，请手动执行 open -a "DeepSeek Harness" 重新打开')
+  const launched = launchMacDsh({ env, exec, execPath, exists, sleep, stderr, now })
+  if (launched !== 'running') {
+    stderr('easydsh: DSH 未能自动重新打开，请手动启动 DSH')
     report('failed', 'open-failed')
     return 1
   }

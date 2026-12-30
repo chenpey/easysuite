@@ -12,7 +12,11 @@ import {
   DSH_BUNDLE_ID,
   HELPER_SETTLE_MS,
   isPackageName,
+  LAUNCH_SETTLE_MS,
+  LAUNCH_VERIFY_INTERVAL_MS,
+  LAUNCH_VERIFY_LIMIT,
   looksLikeDesktopApp,
+  macBundlePath,
   parseRestartPackages,
   parseRestartPid,
   readRestartBusyMarker,
@@ -35,8 +39,10 @@ const OSASCRIPT = '/usr/bin/osascript'
 const OPEN = '/usr/bin/open'
 const PROBE_QUERY = `application id "${DSH_BUNDLE_ID}" is running`
 const QUIT_SCRIPT = `quit app id "${DSH_BUNDLE_ID}"`
+const ACTIVATE_SCRIPT = `tell application id "${DSH_BUNDLE_ID}" to activate`
 const PROBE_TIMEOUT_MS = 10_000
 const QUIT_TIMEOUT_MS = 20_000
+const ACTIVATE_TIMEOUT_MS = 10_000
 const EXIT_WAIT_MS = 20_000
 const POLL_INTERVAL_MS = 250
 const POLL_LIMIT = 80
@@ -51,8 +57,9 @@ const WIN_IMAGE = 'DeepSeek Harness.exe'
 const WIN_ROOT = 'C:\\Windows'
 const WIN_TASKLIST = join(WIN_ROOT, 'System32', 'tasklist.exe')
 const WIN_TASKKILL = join(WIN_ROOT, 'System32', 'taskkill.exe')
-const APP_NODE = '/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness'
-const APP_PNPM = '/Applications/DeepSeek Harness.app/Contents/Resources/runtime/primary-runtime/dependencies/pnpm/bin/pnpm.mjs'
+const APP_BUNDLE = '/Applications/DeepSeek Harness.app'
+const APP_NODE = `${APP_BUNDLE}/Contents/MacOS/DeepSeek Harness`
+const APP_PNPM = `${APP_BUNDLE}/Contents/Resources/runtime/primary-runtime/dependencies/pnpm/bin/pnpm.mjs`
 
 function osascriptResult({ stdout = '', stderr = '', status = 0, timedOut = false, errorCode = null } = {}) {
   return { stdout, stderr, status, timedOut, errorCode }
@@ -128,6 +135,7 @@ function recorder(handlers) {
     const script = file === OSASCRIPT ? args[1] : undefined
     if (file === OSASCRIPT && script === PROBE_QUERY) return handlers.probe()
     if (file === OSASCRIPT && script === QUIT_SCRIPT) return handlers.quit?.() ?? osascriptResult()
+    if (file === OSASCRIPT && script === ACTIVATE_SCRIPT) return handlers.activate?.() ?? osascriptResult()
     if (file === OPEN) return handlers.open?.() ?? openResult()
     if (args[1] === 'update') return handlers.update?.(file, args, options) ?? osascriptResult()
     throw new Error(`unexpected command: ${file} ${args.join(' ')}`)
@@ -137,6 +145,11 @@ function recorder(handlers) {
 
 function appExists(candidate) {
   return candidate === APP_PNPM
+}
+
+/** Fake `exists` for the app bundle: the `.app` directory is there, nothing else is asked for. */
+function bundleExists(candidate) {
+  return candidate === APP_BUNDLE
 }
 
 /** Generic command result for the platform fakes. */
@@ -216,16 +229,25 @@ test('easydsh-restart opens DSH directly when it is not running', () => {
     () => osascriptResult({ stdout: 'false\n' }),
     () => osascriptResult({ status: 1, stderr: 'execution error: Can’t get application id "com.deepseek.dsh". (-1728)\n' }),
   ]
-  for (const probe of probes) {
-    const { exec, calls } = recorder({ probe })
+  for (const first of probes) {
+    let probeCount = 0
+    const { exec, calls } = recorder({
+      probe: () => {
+        probeCount += 1
+        // The relaunch is only reported once the bundle probes as running.
+        return probeCount === 1 ? first() : osascriptResult({ stdout: 'true\n' })
+      },
+    })
     const result = run({ exec })
     assert.equal(result.code, 0)
     assert.deepEqual(result.stdout, ['EasyDSH: DSH 未在运行，已打开'])
     assert.deepEqual(result.stderr, [])
-    assert.deepEqual(result.sleeps, [HELPER_SETTLE_MS])
+    assert.deepEqual(result.sleeps, [HELPER_SETTLE_MS, LAUNCH_SETTLE_MS, LAUNCH_VERIFY_INTERVAL_MS])
     assert.deepEqual(calls, [
       { file: OSASCRIPT, args: ['-e', PROBE_QUERY], timeoutMs: PROBE_TIMEOUT_MS },
-      { file: OPEN, args: ['-b', DSH_BUNDLE_ID], timeoutMs: calls[1].timeoutMs },
+      { file: OPEN, args: ['-n', '-b', DSH_BUNDLE_ID], timeoutMs: calls[1].timeoutMs },
+      { file: OSASCRIPT, args: ['-e', PROBE_QUERY], timeoutMs: PROBE_TIMEOUT_MS },
+      { file: OSASCRIPT, args: ['-e', ACTIVATE_SCRIPT], timeoutMs: ACTIVATE_TIMEOUT_MS },
     ])
     assert.ok(calls[1].timeoutMs > 0)
   }
@@ -269,28 +291,38 @@ test('easydsh-restart refuses to reopen when a poll cannot confirm the exit', ()
   assert.equal(result.statuses.at(-1).code, 'unknown')
 })
 
-test('easydsh-restart quits, waits for DSH to exit and reopens the bundle', () => {
+test('easydsh-restart quits, waits for DSH to exit, reopens and verifies DSH is running', () => {
   let probes = 0
   const { exec, calls } = recorder({
     probe: () => {
       probes += 1
-      return osascriptResult({ stdout: probes <= 3 ? 'true\n' : 'false\n' })
+      // The 4th probe confirms the old process is gone; the 5th verifies the relaunch.
+      return osascriptResult({ stdout: probes === 4 ? 'false\n' : 'true\n' })
     },
   })
   const result = run({ exec })
   assert.equal(result.code, 0)
   assert.deepEqual(result.stdout, ['EasyDSH: 已退出 DSH，正在重新打开…', 'EasyDSH: DSH 已重新启动'])
   assert.deepEqual(result.stderr, [])
-  assert.deepEqual(result.sleeps, [HELPER_SETTLE_MS, POLL_INTERVAL_MS, POLL_INTERVAL_MS, POLL_INTERVAL_MS])
+  assert.deepEqual(result.sleeps, [
+    HELPER_SETTLE_MS,
+    POLL_INTERVAL_MS,
+    POLL_INTERVAL_MS,
+    POLL_INTERVAL_MS,
+    LAUNCH_SETTLE_MS,
+    LAUNCH_VERIFY_INTERVAL_MS,
+  ])
   assert.deepEqual(calls[0], { file: OSASCRIPT, args: ['-e', PROBE_QUERY], timeoutMs: PROBE_TIMEOUT_MS })
   assert.deepEqual(calls[1], { file: OSASCRIPT, args: ['-e', QUIT_SCRIPT], timeoutMs: QUIT_TIMEOUT_MS })
-  assert.equal(calls.length, 6)
+  assert.equal(calls.length, 8)
   for (const call of calls.slice(2, 5)) {
     assert.deepEqual(call, { file: OSASCRIPT, args: ['-e', PROBE_QUERY], timeoutMs: PROBE_TIMEOUT_MS })
   }
   assert.equal(calls[5].file, OPEN)
-  assert.deepEqual(calls[5].args, ['-b', DSH_BUNDLE_ID])
+  assert.deepEqual(calls[5].args, ['-n', '-b', DSH_BUNDLE_ID])
   assert.ok(calls[5].timeoutMs > 0)
+  assert.deepEqual(calls[6], { file: OSASCRIPT, args: ['-e', PROBE_QUERY], timeoutMs: PROBE_TIMEOUT_MS })
+  assert.deepEqual(calls[7], { file: OSASCRIPT, args: ['-e', ACTIVATE_SCRIPT], timeoutMs: ACTIVATE_TIMEOUT_MS })
 })
 
 test('easydsh-restart keeps waiting when the quit AppleEvent itself times out', () => {
@@ -298,16 +330,21 @@ test('easydsh-restart keeps waiting when the quit AppleEvent itself times out', 
   const { exec, calls } = recorder({
     probe: () => {
       probes += 1
-      return osascriptResult({ stdout: probes === 1 ? 'true\n' : 'false\n' })
+      // 1: DSH runs, 2: it exited, 3: the relaunch is confirmed running.
+      return osascriptResult({ stdout: probes === 2 ? 'false\n' : 'true\n' })
     },
     quit: () => osascriptResult({ status: null, timedOut: true }),
   })
   const result = run({ exec })
   assert.equal(result.code, 0)
-  assert.deepEqual(result.sleeps, [HELPER_SETTLE_MS, POLL_INTERVAL_MS])
+  assert.deepEqual(result.sleeps, [HELPER_SETTLE_MS, POLL_INTERVAL_MS, LAUNCH_SETTLE_MS, LAUNCH_VERIFY_INTERVAL_MS])
   assert.deepEqual(result.stdout, ['EasyDSH: 已退出 DSH，正在重新打开…', 'EasyDSH: DSH 已重新启动'])
   assert.deepEqual(result.stderr, [])
-  assert.deepEqual(calls.at(-1), { file: OPEN, args: ['-b', DSH_BUNDLE_ID], timeoutMs: calls.at(-1).timeoutMs })
+  const openCalls = calls.filter((call) => call.file === OPEN)
+  assert.equal(openCalls.length, 1)
+  assert.deepEqual(openCalls[0].args, ['-n', '-b', DSH_BUNDLE_ID])
+  assert.ok(openCalls[0].timeoutMs > 0)
+  assert.deepEqual(calls.at(-1), { file: OSASCRIPT, args: ['-e', ACTIVATE_SCRIPT], timeoutMs: ACTIVATE_TIMEOUT_MS })
 })
 
 test('easydsh-restart gives up without reopening when DSH stays in the quit confirmation dialog', () => {
@@ -354,33 +391,285 @@ test('easydsh-restart explains the Automation permission when osascript is not a
   }
 })
 
-test('easydsh-restart reports how to reopen DSH by hand when open fails', () => {
+test('easydsh-restart reports open-failed with a manual-start hint when open never succeeds', () => {
   const failures = [
-    openResult({ status: 1, stderr: 'Unable to find application\n' }),
-    openResult({ status: null, timedOut: true }),
-    openResult({ status: null, stderr: '', errorCode: 'ENOENT' }),
+    { open: openResult({ status: 1, stderr: 'Unable to find application\n' }), reason: /退出码 1：Unable to find application/u },
+    { open: openResult({ status: null, timedOut: true }), reason: /超时/u },
+    { open: openResult({ status: null, stderr: '', errorCode: 'ENOENT' }), reason: /ENOENT/u },
   ]
-  for (const open of failures) {
+  for (const failure of failures) {
     const { exec, calls } = recorder({
       probe: () => osascriptResult({ stdout: 'false\n' }),
-      open: () => open,
+      open: () => failure.open,
     })
     const result = run({ exec })
     assert.equal(result.code, 1)
     assert.deepEqual(result.stdout, [])
-    assert.match(result.stderr.join('\n'), /open -a "DeepSeek Harness"/)
+    assert.deepEqual(result.sleeps, [HELPER_SETTLE_MS, LAUNCH_SETTLE_MS])
+    const log = result.stderr.join('\n')
+    assert.match(log, failure.reason, 'the log keeps the open failure for diagnosis')
+    assert.match(log, /DSH 未能自动重新打开，请手动启动 DSH/)
+    assert.doesNotMatch(log, /已重新启动|已打开/)
+    assert.equal(log.includes('/Applications'), false, 'the log never records absolute paths')
+    assert.equal(log.includes(OPEN), false, 'the log never records absolute paths')
     assert.equal(calls.at(-1).file, OPEN)
+    assert.deepEqual(calls.at(-1).args, ['-n', '-b', DSH_BUNDLE_ID])
+    assert.equal(result.statuses.map((status) => status.phase).at(-1), 'failed')
     assert.equal(result.statuses.at(-1).code, 'open-failed')
   }
 })
 
-test('easydsh-restart settles once before the first AppleEvent probe and reports phases for the boot', () => {
+test('macBundlePath derives the bundle directory only from an executable inside a bundle', () => {
+  assert.equal(macBundlePath(APP_NODE, { exists: () => true }), APP_BUNDLE)
+  assert.equal(macBundlePath(` ${APP_NODE} `, { exists: () => true }), APP_BUNDLE)
+  assert.equal(macBundlePath(APP_NODE, { exists: bundleExists }), APP_BUNDLE)
+  assert.equal(macBundlePath(APP_NODE, { exists: () => false }), '', 'a missing bundle is not opened by path')
+  for (const value of [
+    '/usr/bin/node',
+    'node',
+    '',
+    '   ',
+    `${APP_BUNDLE}/Contents/MacOS`,
+    'Contents/MacOS/DeepSeek Harness',
+    '/Contents/MacOS/bin',
+    `${APP_BUNDLE}/Contents/Resources/runtime/bin/node`,
+    undefined,
+    null,
+    42,
+  ]) {
+    assert.equal(macBundlePath(value, { exists: () => true }), '', JSON.stringify(value))
+  }
+})
+
+test('easydsh-restart tries the app bundle, then the bundle id, and never claims success unverified', () => {
+  // DSH is not running and neither attempt ever probes as running.
+  const { exec, calls } = recorder({
+    probe: () => osascriptResult({ stdout: 'false\n' }),
+    open: () => openResult(),
+  })
+  const result = run({
+    env: { DSH_DESKTOP_NODE_EXECUTABLE: APP_NODE },
+    execPath: '/usr/bin/node',
+    exists: bundleExists,
+    exec,
+  })
+  assert.equal(result.code, 1)
+  assert.deepEqual(result.stdout, [], 'no opened/restarted line is printed without a verified launch')
+  assert.deepEqual(calls.filter((call) => call.file === OPEN).map((call) => call.args), [
+    ['-n', APP_BUNDLE],
+    ['-n', '-b', DSH_BUNDLE_ID],
+  ])
+  assert.equal(calls.some((call) => call.args[1] === ACTIVATE_SCRIPT), false, 'nothing is activated on failure')
+  // One initial probe, then the full verify budget for each attempt.
+  assert.equal(calls.filter((call) => call.args[1] === PROBE_QUERY).length, 1 + 2 * LAUNCH_VERIFY_LIMIT)
+  assert.deepEqual(result.sleeps, [
+    HELPER_SETTLE_MS,
+    LAUNCH_SETTLE_MS,
+    ...Array.from({ length: 2 * LAUNCH_VERIFY_LIMIT }, () => LAUNCH_VERIFY_INTERVAL_MS),
+  ])
+  const log = result.stderr.join('\n')
+  assert.match(log, /未能自动重新打开，请手动启动 DSH/)
+  assert.doesNotMatch(log, /已重新启动|已打开/)
+  assert.equal(log.includes(APP_BUNDLE), false, 'the bundle path never reaches the log')
+  assert.equal(log.includes('/Applications'), false, 'the log never records absolute paths')
+  assert.deepEqual(result.statuses.map((status) => status.phase), ['restarting', 'failed'])
+  assert.equal(result.statuses.at(-1).code, 'open-failed')
+})
+
+test('easydsh-restart reports success once the bundle-id fallback brings DSH up', () => {
+  let probes = 0
+  const { exec, calls } = recorder({
+    probe: () => {
+      probes += 1
+      // 1: DSH runs, 2: it exited, 3..82: the bundle attempt never comes up,
+      // 83: the fallback attempt is verified running.
+      if (probes === 1) return osascriptResult({ stdout: 'true\n' })
+      if (probes === 2) return osascriptResult({ stdout: 'false\n' })
+      return osascriptResult({ stdout: probes > 2 + LAUNCH_VERIFY_LIMIT ? 'true\n' : 'false\n' })
+    },
+  })
+  const result = run({
+    env: { DSH_DESKTOP_NODE_EXECUTABLE: APP_NODE },
+    execPath: '/usr/bin/node',
+    exists: bundleExists,
+    exec,
+  })
+  assert.equal(result.code, 0)
+  assert.deepEqual(result.stdout, ['EasyDSH: 已退出 DSH，正在重新打开…', 'EasyDSH: DSH 已重新启动'])
+  assert.deepEqual(calls.filter((call) => call.file === OPEN).map((call) => call.args), [
+    ['-n', APP_BUNDLE],
+    ['-n', '-b', DSH_BUNDLE_ID],
+  ])
+  assert.deepEqual(calls.at(-1), { file: OSASCRIPT, args: ['-e', ACTIVATE_SCRIPT], timeoutMs: ACTIVATE_TIMEOUT_MS })
+  assert.match(result.stderr.join('\n'), /未确认 DSH 正在运行/, 'the failed bundle attempt is logged')
+  assert.equal(result.stderr.join('\n').includes(APP_BUNDLE), false, 'the bundle path never reaches the log')
+  assert.deepEqual(result.statuses.map((status) => status.phase), ['restarting', 'done'])
+  assert.equal(Object.hasOwn(result.statuses.at(-1), 'code'), false)
+})
+
+test('easydsh-restart skips the bundle attempt when the executable is not inside an existing app bundle', () => {
+  for (const scenario of [
+    { label: 'node execPath', env: {}, execPath: '/usr/bin/node', exists: () => true },
+    { label: 'missing bundle', env: { DSH_DESKTOP_NODE_EXECUTABLE: APP_NODE }, execPath: '/usr/bin/node', exists: () => false },
+    { label: 'bare app binary', env: { DSH_DESKTOP_NODE_EXECUTABLE: '/opt/DeepSeek Harness/DeepSeek Harness' }, execPath: '/usr/bin/node', exists: () => true },
+    { label: 'blank override', env: { DSH_DESKTOP_NODE_EXECUTABLE: '   ' }, execPath: '/usr/bin/node', exists: () => true },
+  ]) {
+    let probeCount = 0
+    const { exec, calls } = recorder({
+      probe: () => {
+        probeCount += 1
+        return osascriptResult({ stdout: probeCount === 1 ? 'false\n' : 'true\n' })
+      },
+    })
+    const result = run({
+      env: scenario.env,
+      execPath: scenario.execPath,
+      exists: scenario.exists,
+      exec,
+    })
+    assert.equal(result.code, 0, scenario.label)
+    assert.deepEqual(result.stdout, ['EasyDSH: DSH 未在运行，已打开'], scenario.label)
+    assert.deepEqual(calls.filter((call) => call.file === OPEN).map((call) => call.args), [['-n', '-b', DSH_BUNDLE_ID]], scenario.label)
+  }
+})
+
+test('easydsh-restart logs a failed open and still succeeds when the next attempt brings DSH up', () => {
+  for (const failure of [
+    { label: 'timeout', open: openResult({ status: null, timedOut: true }), reason: /超时/u },
+    { label: 'non-zero exit', open: openResult({ status: 1, stderr: 'Unable to find application\n' }), reason: /退出码 1/u },
+  ]) {
+    let opens = 0
+    let probeCount = 0
+    const { exec, calls } = recorder({
+      probe: () => {
+        probeCount += 1
+        return osascriptResult({ stdout: probeCount === 1 ? 'false\n' : 'true\n' })
+      },
+      open: () => {
+        opens += 1
+        return opens === 1 ? failure.open : openResult()
+      },
+    })
+    const result = run({
+      env: { DSH_DESKTOP_NODE_EXECUTABLE: APP_NODE },
+      execPath: '/usr/bin/node',
+      exists: bundleExists,
+      exec,
+    })
+    assert.equal(result.code, 0, failure.label)
+    assert.deepEqual(result.stdout, ['EasyDSH: DSH 未在运行，已打开'], failure.label)
+    assert.deepEqual(calls.filter((call) => call.file === OPEN).map((call) => call.args), [
+      ['-n', APP_BUNDLE],
+      ['-n', '-b', DSH_BUNDLE_ID],
+    ], failure.label)
+    // A failed open is never followed by verification polling of that attempt.
+    assert.deepEqual(result.sleeps, [HELPER_SETTLE_MS, LAUNCH_SETTLE_MS, LAUNCH_VERIFY_INTERVAL_MS], failure.label)
+    const log = result.stderr.join('\n')
+    assert.match(log, failure.reason, failure.label)
+    assert.equal(log.includes(APP_BUNDLE), false, failure.label)
+    assert.deepEqual(result.statuses.map((status) => status.phase), ['restarting', 'done'], failure.label)
+  }
+})
+
+test('easydsh-restart retries an unreadable probe instead of opening a second instance', () => {
+  let probes = 0
+  const { exec, calls } = recorder({
+    probe: () => {
+      probes += 1
+      if (probes === 1) return osascriptResult({ stdout: 'false\n' })
+      if (probes === 2) return osascriptResult({ stdout: '', timedOut: true })
+      return osascriptResult({ stdout: 'true\n' })
+    },
+  })
+  const result = run({
+    env: { DSH_DESKTOP_NODE_EXECUTABLE: APP_NODE },
+    execPath: '/usr/bin/node',
+    exists: bundleExists,
+    exec,
+  })
+  assert.equal(result.code, 0)
+  assert.deepEqual(result.stdout, ['EasyDSH: DSH 未在运行，已打开'])
+  // The unreadable probe is retried inside the same window, so no second open.
+  assert.equal(probes, 3)
+  assert.deepEqual(result.sleeps, [HELPER_SETTLE_MS, LAUNCH_SETTLE_MS, LAUNCH_VERIFY_INTERVAL_MS, LAUNCH_VERIFY_INTERVAL_MS])
+  assert.deepEqual(calls.filter((call) => call.file === OPEN).map((call) => call.args), [['-n', APP_BUNDLE]])
+  assert.deepEqual(result.statuses.map((status) => status.phase), ['restarting', 'done'])
+})
+
+test('easydsh-restart never opens a second instance when the probe stays unreadable', () => {
+  let probes = 0
+  const { exec, calls } = recorder({
+    probe: () => {
+      probes += 1
+      if (probes === 1) return osascriptResult({ stdout: 'false\n' })
+      return osascriptResult({ stdout: '', timedOut: true })
+    },
+  })
+  const result = run({
+    env: { DSH_DESKTOP_NODE_EXECUTABLE: APP_NODE },
+    execPath: '/usr/bin/node',
+    exists: bundleExists,
+    exec,
+  })
+  assert.equal(result.code, 1)
+  assert.deepEqual(result.stdout, [])
+  assert.deepEqual(calls.filter((call) => call.file === OPEN).map((call) => call.args), [['-n', APP_BUNDLE]])
+  assert.match(result.stderr.join('\n'), /无法确认它是否已启动/)
+  assert.deepEqual(result.statuses.map((status) => status.phase), ['restarting', 'failed'])
+  assert.equal(result.statuses.at(-1).code, 'open-failed')
+})
+
+test('easydsh-restart redacts bundle paths from the open failure log', () => {
+  const { exec } = recorder({
+    probe: () => osascriptResult({ stdout: 'false\n' }),
+    open: () => openResult({ status: 1, stderr: `The application ${APP_BUNDLE} cannot be opened.\n` }),
+  })
+  const result = run({
+    env: { DSH_DESKTOP_NODE_EXECUTABLE: APP_NODE },
+    execPath: '/usr/bin/node',
+    exists: bundleExists,
+    exec,
+  })
+  assert.equal(result.code, 1)
+  const log = result.stderr.join('\n')
+  assert.match(log, /无法自动打开 DSH/)
+  assert.equal(log.includes(APP_BUNDLE), false, 'the bundle path never reaches the log')
+  assert.equal(log.includes('/Applications'), false, 'the log never records absolute paths')
+  assert.match(log, /<path>|<app>/, 'the failure keeps a redacted trace')
+})
+
+test('easydsh-restart logs an activation failure without changing the restart result', () => {
+  let probes = 0
+  const { exec } = recorder({
+    probe: () => {
+      probes += 1
+      return osascriptResult({ stdout: probes === 1 ? 'false\n' : 'true\n' })
+    },
+    activate: () => osascriptResult({ status: 1, stderr: 'execution error: Not authorized to send Apple events\n' }),
+  })
+  const result = run({ exec })
+  assert.equal(result.code, 0)
+  assert.deepEqual(result.stdout, ['EasyDSH: DSH 未在运行，已打开'])
+  assert.match(result.stderr.join('\n'), /未能激活到前台/)
+  assert.deepEqual(result.statuses.map((status) => status.phase), ['restarting', 'done'])
+})
+
+test('easydsh-restart settles before the probe and before launch, verifies DSH runs and reports phases for the boot', () => {
   const events = []
   const statuses = []
   let stamp = 1000
+  let probes = 0
   const exec = (file, args) => {
-    events.push(file === OSASCRIPT ? `osascript:${args[1] === PROBE_QUERY ? 'probe' : 'quit'}` : 'open')
-    if (file === OSASCRIPT && args[1] === PROBE_QUERY) return osascriptResult({ stdout: 'false\n' })
+    if (file !== OSASCRIPT) {
+      events.push('open')
+      return osascriptResult()
+    }
+    if (args[1] === PROBE_QUERY) {
+      probes += 1
+      events.push(`osascript:probe:${probes}`)
+      return osascriptResult({ stdout: probes === 1 ? 'false\n' : 'true\n' })
+    }
+    events.push(args[1] === QUIT_SCRIPT ? 'osascript:quit' : 'osascript:activate')
     return osascriptResult()
   }
   const code = runRestart([], {
@@ -402,15 +691,56 @@ test('easydsh-restart settles once before the first AppleEvent probe and reports
     },
   })
   assert.equal(code, 0)
-  assert.deepEqual(events, [`sleep:${HELPER_SETTLE_MS}`, 'osascript:probe', 'open'])
+  assert.deepEqual(events, [
+    `sleep:${HELPER_SETTLE_MS}`,
+    'osascript:probe:1',
+    `sleep:${LAUNCH_SETTLE_MS}`,
+    'open',
+    `sleep:${LAUNCH_VERIFY_INTERVAL_MS}`,
+    'osascript:probe:2',
+    'osascript:activate',
+  ])
   assert.deepEqual(statuses.map((status) => status.phase), ['restarting', 'done'])
   assert.equal(statuses[0].bootId, 'boot-1')
   assert.equal(statuses[0].startedAt, 1010)
   assert.equal(Object.hasOwn(statuses[0], 'finishedAt'), false)
   assert.equal(statuses[1].bootId, 'boot-1')
   assert.equal(statuses[1].startedAt, 1010)
-  assert.equal(statuses[1].finishedAt, 1020)
+  assert.ok(statuses[1].finishedAt >= statuses[1].startedAt + 10, 'the deadline check costs a clock read')
   assert.equal(Object.hasOwn(statuses[1], 'code'), false)
+})
+
+test('easydsh-restart caps verification by wall clock when every probe times out', () => {
+  let clock = 0
+  const probes = []
+  let first = true
+  const { exec, calls } = recorder({
+    probe: () => {
+      probes.push(clock)
+      if (first) {
+        first = false
+        return osascriptResult({ stdout: 'false\n' })
+      }
+      return osascriptResult({ stdout: '', timedOut: true })
+    },
+    open: () => openResult(),
+  })
+  const result = run({
+    env: { DSH_DESKTOP_NODE_EXECUTABLE: APP_NODE },
+    execPath: '/usr/bin/node',
+    exists: bundleExists,
+    exec,
+    now: () => {
+      clock += 2_000
+      return clock
+    },
+  })
+  assert.equal(result.code, 1)
+  assert.equal(calls.filter((call) => call.file === OPEN).length, 1, 'a single attempt, no second instance')
+  // 20 s budget at 2 s clock steps = at most a handful of probes, not 80.
+  assert.ok(probes.length <= 12, `verification stopped on the wall clock (${probes.length} probes)`)
+  assert.match(result.stderr.join('\n'), /无法确认它是否已启动/)
+  assert.equal(result.statuses.at(-1).code, 'open-failed')
 })
 
 test('the helper updates the requested packages through the bundled pnpm, then quits and reopens', () => {
@@ -419,7 +749,8 @@ test('the helper updates the requested packages through the bundled pnpm, then q
   const { exec, calls, envs } = recorder({
     probe: () => {
       probes += 1
-      return osascriptResult({ stdout: probes === 1 ? 'true\n' : 'false\n' })
+      // 1: DSH runs, 2: it exited, 3: the relaunch is confirmed running.
+      return osascriptResult({ stdout: probes === 2 ? 'false\n' : 'true\n' })
     },
     update: () => {
       version = '0.11.13'
@@ -439,12 +770,13 @@ test('the helper updates the requested packages through the bundled pnpm, then q
   assert.deepEqual(calls[0], { file: APP_NODE, args: [APP_PNPM, 'update', 'easydsh'], timeoutMs: UPDATE_TIMEOUT_MS })
   assert.equal(envs[0].ELECTRON_RUN_AS_NODE, '1')
   assert.match(result.stdout.join('\n'), /0\.11\.12 → 0\.11\.13/)
-  assert.deepEqual(result.sleeps, [HELPER_SETTLE_MS, POLL_INTERVAL_MS])
+  assert.deepEqual(result.sleeps, [HELPER_SETTLE_MS, POLL_INTERVAL_MS, LAUNCH_SETTLE_MS, LAUNCH_VERIFY_INTERVAL_MS])
   assert.equal(calls[1].file, OSASCRIPT)
   assert.deepEqual(calls[1].args, ['-e', PROBE_QUERY])
   assert.equal(calls[2].file, OSASCRIPT)
   assert.deepEqual(calls[2].args, ['-e', QUIT_SCRIPT])
-  assert.equal(calls.at(-1).file, OPEN)
+  assert.deepEqual(calls.filter((call) => call.file === OPEN).map((call) => call.args), [['-n', '-b', DSH_BUNDLE_ID]])
+  assert.deepEqual(calls.at(-1), { file: OSASCRIPT, args: ['-e', ACTIVATE_SCRIPT], timeoutMs: ACTIVATE_TIMEOUT_MS })
   assert.deepEqual(result.statuses.map((status) => status.phase), ['updating', 'restarting', 'done'])
 })
 
@@ -454,7 +786,7 @@ test('the helper updates every named package in one pnpm call and trims the env 
   const { exec, calls } = recorder({
     probe: () => {
       probes += 1
-      return osascriptResult({ stdout: probes === 1 ? 'true\n' : 'false\n' })
+      return osascriptResult({ stdout: probes === 2 ? 'false\n' : 'true\n' })
     },
     update: (file, args) => {
       for (const name of args.slice(2)) versions.set(name, `${name === 'alpha' ? '1.1.0' : '2.1.0'}`)
@@ -476,7 +808,8 @@ test('the helper updates every named package in one pnpm call and trims the env 
   assert.match(result.stdout.join('\n'), /alpha 已更新：1\.0\.0 → 1\.1\.0/)
   assert.match(result.stdout.join('\n'), /@scope\/plugin 已更新：2\.0\.0 → 2\.1\.0/)
   assert.deepEqual(result.statuses.map((status) => status.phase), ['updating', 'restarting', 'done'])
-  assert.equal(calls.at(-1).file, OPEN)
+  assert.deepEqual(calls.filter((call) => call.file === OPEN).map((call) => call.args), [['-n', '-b', DSH_BUNDLE_ID]])
+  assert.deepEqual(calls.at(-1), { file: OSASCRIPT, args: ['-e', ACTIVATE_SCRIPT], timeoutMs: ACTIVATE_TIMEOUT_MS })
 })
 
 test('the helper only restarts when the package list is empty or the mode is restart', () => {
@@ -486,8 +819,13 @@ test('the helper only restarts when the package list is empty or the mode is res
     { label: 'missing variable', mode: 'update-and-restart', env: {} },
     { label: 'restart mode with names', mode: 'restart', env: { EASYDSH_RESTART_PACKAGES: 'easydsh' } },
   ]) {
+    let probes = 0
     const { exec, calls } = recorder({
-      probe: () => osascriptResult({ stdout: 'false\n' }),
+      probe: () => {
+        probes += 1
+        // 1: not running, 2: the relaunch is confirmed running.
+        return osascriptResult({ stdout: probes === 1 ? 'false\n' : 'true\n' })
+      },
     })
     const result = run({
       mode: scenario.mode,
@@ -500,7 +838,12 @@ test('the helper only restarts when the package list is empty or the mode is res
     assert.equal(result.code, 0, scenario.label)
     assert.equal(calls.some((call) => call.args[1] === 'update'), false, `${scenario.label} must not run pnpm update`)
     assert.deepEqual(result.statuses.map((status) => status.phase), ['restarting', 'done'], scenario.label)
-    assert.equal(calls.at(-1).file, OPEN, scenario.label)
+    assert.deepEqual(
+      calls.filter((call) => call.file === OPEN).map((call) => call.args),
+      [['-n', '-b', DSH_BUNDLE_ID]],
+      scenario.label,
+    )
+    assert.deepEqual(calls.at(-1), { file: OSASCRIPT, args: ['-e', ACTIVATE_SCRIPT], timeoutMs: ACTIVATE_TIMEOUT_MS }, scenario.label)
   }
 })
 
@@ -714,9 +1057,10 @@ test('win32: tasklist probe, graceful taskkill without /F, forced parent kill, t
   assert.ok(result.stderr.some((line) => /优雅请求/.test(line)), 'logs the graceful request step')
   assert.ok(result.stderr.some((line) => line.includes('已强制结束 DSH 主进程，依赖 Host 自行收尾')), 'logs the forced parent kill')
   assert.deepEqual(result.statuses.map((status) => status.phase), ['restarting', 'done'])
-  assert.equal(result.sleeps.length, 1 + PLATFORM_POLL_LIMIT + 1)
+  assert.equal(result.sleeps.length, 1 + PLATFORM_POLL_LIMIT + 1 + 1)
   assert.equal(result.sleeps[0], HELPER_SETTLE_MS)
-  assert.equal(result.sleeps.slice(1).every((ms) => ms === PLATFORM_POLL_INTERVAL_MS), true)
+  assert.equal(result.sleeps.slice(1, -1).every((ms) => ms === PLATFORM_POLL_INTERVAL_MS), true)
+  assert.equal(result.sleeps.at(-1), LAUNCH_SETTLE_MS, 'settles once before the relaunch')
 
   const tasklistCalls = calls.filter((call) => call.file === WIN_TASKLIST)
   const taskkillCalls = calls.filter((call) => call.file === WIN_TASKKILL)
@@ -767,7 +1111,7 @@ test('win32: a graceful exit never forces the process and uses bare tool names w
   })
   assert.equal(result.code, 0)
   assert.deepEqual(result.stdout, ['EasyDSH: 已退出 DSH，正在重新打开…', 'EasyDSH: DSH 已重新启动'])
-  assert.deepEqual(result.sleeps, [HELPER_SETTLE_MS, 250, 250, 250])
+  assert.deepEqual(result.sleeps, [HELPER_SETTLE_MS, 250, 250, 250, LAUNCH_SETTLE_MS])
   assert.equal(result.stderr.some((line) => /优雅请求/.test(line)), true)
   assert.equal(result.stderr.some((line) => /强制/.test(line)), false)
   assert.equal(calls.every((call) => call.file === 'tasklist' || call.file === 'taskkill'), true)
@@ -970,9 +1314,10 @@ test('linux: kill -0 probe, kill -TERM, forced parent kill -KILL, then detached 
   assert.equal(result.code, 0)
   assert.deepEqual(result.stdout, ['EasyDSH: 已退出 DSH，正在重新打开…', 'EasyDSH: DSH 已重新启动'])
   assert.ok(result.stderr.some((line) => line.includes('已强制结束 DSH 主进程，依赖 Host 自行收尾')))
-  assert.equal(result.sleeps.length, 1 + PLATFORM_POLL_LIMIT + 1)
+  assert.equal(result.sleeps.length, 1 + PLATFORM_POLL_LIMIT + 1 + 1)
   assert.equal(result.sleeps[0], HELPER_SETTLE_MS)
-  assert.equal(result.sleeps.slice(1).every((ms) => ms === PLATFORM_POLL_INTERVAL_MS), true)
+  assert.equal(result.sleeps.slice(1, -1).every((ms) => ms === PLATFORM_POLL_INTERVAL_MS), true)
+  assert.equal(result.sleeps.at(-1), LAUNCH_SETTLE_MS, 'settles once before the relaunch')
   assert.deepEqual(signals, [['-TERM', String(pid)], ['-KILL', String(pid)]])
   assert.deepEqual(calls[0], { file: LINUX_KILL, args: ['-0', String(pid)], timeoutMs: PLATFORM_COMMAND_TIMEOUT_MS })
   assert.deepEqual(calls[1], { file: LINUX_KILL, args: ['-TERM', String(pid)], timeoutMs: PLATFORM_COMMAND_TIMEOUT_MS })
@@ -1009,7 +1354,7 @@ test('linux: a SIGTERM exit skips the forced kill', () => {
   })
   assert.equal(result.code, 0)
   assert.deepEqual(result.stdout, ['EasyDSH: 已退出 DSH，正在重新打开…', 'EasyDSH: DSH 已重新启动'])
-  assert.deepEqual(result.sleeps, [HELPER_SETTLE_MS, 250, 250, 250])
+  assert.deepEqual(result.sleeps, [HELPER_SETTLE_MS, 250, 250, 250, LAUNCH_SETTLE_MS])
   assert.ok(result.stderr.some((line) => /优雅请求/.test(line)))
   assert.equal(result.stderr.some((line) => /强制/.test(line)), false)
   assert.equal(calls.some((call) => call.args.includes('-KILL')), false)
@@ -1805,7 +2150,8 @@ test('a terminal CLI run has no busy marker and keeps its existing behaviour', (
   const { exec, calls } = recorder({
     probe: () => {
       probes += 1
-      return osascriptResult({ stdout: probes === 1 ? 'true\n' : 'false\n' })
+      // 1: DSH runs, 2: it exited, 3: the relaunch is confirmed running.
+      return osascriptResult({ stdout: probes === 2 ? 'false\n' : 'true\n' })
     },
   })
   const result = run({
@@ -1819,7 +2165,8 @@ test('a terminal CLI run has no busy marker and keeps its existing behaviour', (
   assert.equal(result.code, 0)
   assert.deepEqual(result.stdout, ['EasyDSH: 已退出 DSH，正在重新打开…', 'EasyDSH: DSH 已重新启动'])
   assert.equal(calls.some((call) => call.args[1] === QUIT_SCRIPT), true)
-  assert.equal(calls.at(-1).file, OPEN)
+  assert.equal(calls.some((call) => call.file === OPEN), true)
+  assert.deepEqual(calls.at(-1), { file: OSASCRIPT, args: ['-e', ACTIVATE_SCRIPT], timeoutMs: ACTIVATE_TIMEOUT_MS })
   assert.deepEqual(result.statuses.map((status) => status.phase), ['restarting', 'done'])
 })
 

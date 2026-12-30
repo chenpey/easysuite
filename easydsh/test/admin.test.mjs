@@ -21,11 +21,21 @@ import {
   defaultRestartState,
   listOwnedPackages,
   profileDirFromModuleFile,
+  readRestartSummary,
   resolveHelperScript,
   resolveProfileDir,
   sanitizeRestartStatus,
+  sanitizeRestartSummary,
 } from '../src/restart-control.js'
-import { buildRestartStatus, readRestartBusyMarker, RESTART_BUSY_FILENAME, writeRestartStatus } from '../scripts/lifecycle-core.mjs'
+import {
+  buildRestartStatus,
+  buildRestartSummary,
+  readRestartBusyMarker,
+  RESTART_BUSY_FILENAME,
+  RESTART_LAST_FILENAME,
+  writeRestartStatus,
+  writeRestartSummary,
+} from '../scripts/lifecycle-core.mjs'
 function apiResponse() {
   return {
     headersSent: false,
@@ -1199,6 +1209,7 @@ test('GET /maintenance reports platform, boot-scoped status and owned packages w
     platformCanRestart: true,
     bootId: BOOT_ID,
     restart: { phase: 'updating', code: 'quit-timeout' },
+    lastRestart: null,
     packages: [
       { name: 'easydsh', version: null, spec: 'github:chenpey/easysuite#main&path:/easydsh', updatable: false },
     ],
@@ -1214,18 +1225,45 @@ test('GET /maintenance reports platform, boot-scoped status and owned packages w
   await handleApi(undefined, maintenanceRequest(), unsupported, OWNER_PEER, { ...options, platform: 'freebsd' })
   assert.equal(JSON.parse(unsupported.body).platformCanRestart, false)
 
-  // A status written by another boot is never shown.
+  // A status written by another boot is never shown; the boot-independent
+  // last-restart summary still is, so the new process can explain a failure.
   const otherBoot = new Map(files)
   otherBoot.set(join(virtualDir, 'easydsh-restart-status.json'), JSON.stringify({ bootId: 'other-boot', phase: 'failed', code: 'update-failed' }))
+  otherBoot.set(join(virtualDir, RESTART_LAST_FILENAME), JSON.stringify({
+    phase: 'failed',
+    code: 'quit-timeout',
+    startedAt: 100,
+    finishedAt: 200,
+    bootId: 'other-boot',
+    log: '/Users/alice/easydsh-restart.log',
+  }))
+  const readOtherBoot = (file) => {
+    if (!otherBoot.has(file)) throw new Error('ENOENT')
+    return otherBoot.get(file)
+  }
   const stale = apiResponse()
-  await handleApi(undefined, maintenanceRequest(), stale, OWNER_PEER, {
-    ...options,
-    readFile: (file) => {
-      if (!otherBoot.has(file)) throw new Error('ENOENT')
-      return otherBoot.get(file)
-    },
-  })
-  assert.equal(JSON.parse(stale.body).restart, null)
+  await handleApi(undefined, maintenanceRequest(), stale, OWNER_PEER, { ...options, readFile: readOtherBoot })
+  const staleBody = JSON.parse(stale.body)
+  assert.equal(staleBody.restart, null)
+  assert.deepEqual(staleBody.lastRestart, { phase: 'failed', code: 'quit-timeout', startedAt: 100, finishedAt: 200 })
+  assert.equal(stale.body.includes('/Users/alice'), false, 'the summary never leaks a path')
+  assert.equal(stale.body.includes('other-boot'), false, 'the summary never leaks a boot id')
+
+  // A damaged summary is ignored instead of breaking the panel.
+  for (const corrupt of ['{', '[]', 'null', JSON.stringify({ phase: 'bogus', startedAt: 1, finishedAt: 2 })]) {
+    const damaged = new Map(otherBoot)
+    damaged.set(join(virtualDir, RESTART_LAST_FILENAME), corrupt)
+    const res2 = apiResponse()
+    await handleApi(undefined, maintenanceRequest(), res2, OWNER_PEER, {
+      ...options,
+      readFile: (file) => {
+        if (!damaged.has(file)) throw new Error('ENOENT')
+        return damaged.get(file)
+      },
+    })
+    assert.equal(res2.status, 200, corrupt)
+    assert.equal(JSON.parse(res2.body).lastRestart, null, corrupt)
+  }
 
   // No profile directory: the panel still answers with an empty package list.
   const empty = apiResponse()
@@ -1240,6 +1278,7 @@ test('GET /maintenance reports platform, boot-scoped status and owned packages w
     platformCanRestart: true,
     bootId: BOOT_ID,
     restart: null,
+    lastRestart: null,
     packages: [],
   })
 })
@@ -1272,6 +1311,7 @@ test('GET /maintenance is owner-only, GET-only and lists installed owned package
       platformCanRestart: true,
       bootId: BOOT_ID,
       restart: null,
+      lastRestart: null,
       packages: expectedPackages,
     })
     assert.equal(res.body.includes(profileDir), false)
@@ -1283,13 +1323,23 @@ test('GET /maintenance is owner-only, GET-only and lists installed owned package
     startedAt: 10,
     finishedAt: 20,
   })), true)
+  assert.equal(writeRestartSummary(profileDir, buildRestartSummary({
+    phase: 'failed',
+    code: 'update-failed',
+    startedAt: 10,
+    finishedAt: 20,
+  })), true)
   const withStatus = apiResponse()
   await handleApi(undefined, maintenanceRequest(), withStatus, OWNER_PEER, options)
   assert.deepEqual(JSON.parse(withStatus.body).restart, { phase: 'failed', code: 'update-failed' })
+  assert.deepEqual(JSON.parse(withStatus.body).lastRestart, { phase: 'failed', code: 'update-failed', startedAt: 10, finishedAt: 20 })
   await writeFile(join(profileDir, 'easydsh-restart-status.json'), JSON.stringify({ bootId: 'other-boot', phase: 'failed', code: 'update-failed' }))
   const otherBoot = apiResponse()
   await handleApi(undefined, maintenanceRequest(), otherBoot, OWNER_PEER, options)
+  // Only the boot-scoped status is dropped; the summary is boot-independent.
   assert.equal(JSON.parse(otherBoot.body).restart, null)
+  assert.deepEqual(JSON.parse(otherBoot.body).lastRestart, { phase: 'failed', code: 'update-failed', startedAt: 10, finishedAt: 20 })
+  assert.equal(otherBoot.body.includes(profileDir), false, 'the panel never returns a path')
 
   const denied = apiResponse()
   await handleApi(undefined, maintenanceRequest(), denied, { principal: { kind: 'share-viewer' } }, options)
@@ -1551,4 +1601,57 @@ test('profile resolution penetrates the pnpm store and the helper prefers the in
   assert.equal(sanitizeRestartStatus(null, BOOT_ID), null)
   assert.equal(sanitizeRestartStatus({ bootId: BOOT_ID, phase: 'done' }, ''), null)
   assert.deepEqual(sanitizeRestartStatus({ bootId: BOOT_ID, phase: 'done' }, BOOT_ID), { phase: 'done', code: null })
+
+  // The boot-independent summary keeps the same whitelist and nothing else.
+  assert.deepEqual(sanitizeRestartSummary({
+    phase: 'failed',
+    code: 'open-failed',
+    startedAt: 10,
+    finishedAt: 20,
+    bootId: BOOT_ID,
+    log: '/Users/alice/easydsh-restart.log',
+  }), { phase: 'failed', code: 'open-failed', startedAt: 10, finishedAt: 20 })
+  // A successful restart carries no code at all.
+  assert.deepEqual(sanitizeRestartSummary({ phase: 'done', startedAt: 10, finishedAt: 20 }), { phase: 'done', startedAt: 10, finishedAt: 20 })
+  assert.equal(Object.hasOwn(sanitizeRestartSummary({ phase: 'done', startedAt: 10, finishedAt: 20 }), 'code'), false)
+  // An unknown code is dropped, not passed through.
+  assert.deepEqual(sanitizeRestartSummary({ phase: 'failed', code: 'rm -rf /', startedAt: 10, finishedAt: 20 }), {
+    phase: 'failed',
+    startedAt: 10,
+    finishedAt: 20,
+  })
+  // An interrupted restart has no finish time: the phase alone still reports it.
+  assert.deepEqual(sanitizeRestartSummary({ phase: 'failed', startedAt: 10 }), { phase: 'failed', startedAt: 10 })
+  assert.deepEqual(sanitizeRestartSummary({ phase: 'updating', startedAt: 10 }), { phase: 'updating', startedAt: 10 })
+  for (const raw of [
+    null,
+    'failed',
+    [],
+    { phase: 'bogus', startedAt: 10, finishedAt: 20 },
+    { phase: 'failed', startedAt: '10', finishedAt: 20 },
+    { phase: 'failed', finishedAt: 20 },
+    { phase: 'failed', startedAt: Number.NaN, finishedAt: 20 },
+  ]) {
+    assert.equal(sanitizeRestartSummary(raw), null, JSON.stringify(raw))
+  }
+
+  // The reader is injectable: a missing, unreadable or damaged file is null.
+  assert.equal(readRestartSummary('', () => '{}'), null)
+  assert.equal(readRestartSummary(undefined, () => '{}'), null)
+  assert.equal(readRestartSummary('/profile', () => { throw new Error('ENOENT') }), null)
+  assert.equal(readRestartSummary('/profile', () => '{'), null)
+  assert.deepEqual(readRestartSummary('/profile', (file) => {
+    assert.equal(file, join('/profile', RESTART_LAST_FILENAME))
+    return JSON.stringify({ phase: 'failed', code: 'busy-again', startedAt: 10, finishedAt: 20 })
+  }), { phase: 'failed', code: 'busy-again', startedAt: 10, finishedAt: 20 })
+
+  // A real file written by the helper reads back with the same whitelist.
+  const summaryProfile = await makeProfile()
+  assert.equal(writeRestartSummary(summaryProfile, buildRestartSummary({
+    phase: 'failed',
+    code: 'quit-timeout',
+    startedAt: 1,
+    finishedAt: 2,
+  })), true)
+  assert.deepEqual(readRestartSummary(summaryProfile), { phase: 'failed', code: 'quit-timeout', startedAt: 1, finishedAt: 2 })
 })

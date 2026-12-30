@@ -170,6 +170,8 @@ test('browser module id, bundle settings slot key, locale namespace and API rout
   assert.match(client, /const CLEANUP_API = 'easydsh\/api\/cleanup'/)
   assert.match(client, /const MAINTENANCE_API = 'easydsh\/api\/maintenance'/)
   assert.match(client, /const RESTART_API = 'easydsh\/api\/restart'/)
+  assert.match(client, /const LAST_RESTART_PHASES = \['done', 'failed', 'updating', 'restarting'\]/)
+  assert.match(client, /const LAST_RESTART_CODES = \['update-failed', 'pnpm-missing', 'automation-denied', 'quit-timeout', 'open-failed', 'busy-again', 'unknown'\]/)
   assert.match(client, /const UPDATE_API = 'easydsh\/api\/update'/)
   assert.match(client, /const DELETE_SESSION_API = 'easydsh\/api\/sessions\/delete'/)
   assert.match(client, /slots\.inject\('settings\.section'/, 'the maintenance page is a global DSH Settings section')

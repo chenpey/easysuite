@@ -32,6 +32,12 @@ export const RESTART_LOG_FILENAME = 'easydsh-restart.log'
 export const RESTART_STATUS_FILENAME = 'easydsh-restart-status.json'
 /** Profile-dir file the Host refreshes while it holds the restart lock. */
 export const RESTART_BUSY_FILENAME = 'easydsh-restart-busy.json'
+/**
+ * Profile-dir file holding the outcome of the last restart regardless of the
+ * Host boot, so the next Host process can still explain a restart that never
+ * finished. Same whitelist as the status file, without `bootId`.
+ */
+export const RESTART_LAST_FILENAME = 'easydsh-restart-last.json'
 /** Fixed startup settle so the HTTP 202 response flushes before any AppleEvent. */
 export const HELPER_SETTLE_MS = 1500
 /** Upper bound for `pnpm update easydsh` inside the helper. */
@@ -161,6 +167,19 @@ export function buildRestartStatus({ bootId = '', phase, code, startedAt, finish
   return payload
 }
 
+/**
+ * Build the fixed-shape cross-boot summary written to `easydsh-restart-last.json`:
+ * the same phase/code/time whitelist as the boot-scoped status file, minus
+ * `bootId` (and never paths or output), so it stays meaningful across boots.
+ */
+export function buildRestartSummary({ phase, code, startedAt, finishedAt } = {}) {
+  const payload = { phase: RESTART_STATUS_PHASES.includes(phase) ? phase : 'failed' }
+  if (typeof code === 'string' && RESTART_STATUS_CODES.includes(code)) payload.code = code
+  if (Number.isFinite(startedAt)) payload.startedAt = startedAt
+  if (Number.isFinite(finishedAt)) payload.finishedAt = finishedAt
+  return payload
+}
+
 /** Atomically replace one profile-dir JSON file (temp + rename) with mode 0o600. */
 function writeAtomicJsonFile(dir, filename, payload) {
   const target = join(dir, filename)
@@ -180,6 +199,11 @@ function writeAtomicJsonFile(dir, filename, payload) {
 /** Atomically replace the status file (temp + rename) with mode 0o600. */
 export function writeRestartStatus(dir, payload) {
   return writeAtomicJsonFile(dir, RESTART_STATUS_FILENAME, payload)
+}
+
+/** Atomically replace the last-restart summary (temp + rename) with mode 0o600. */
+export function writeRestartSummary(dir, payload) {
+  return writeAtomicJsonFile(dir, RESTART_LAST_FILENAME, payload)
 }
 
 /**
@@ -329,7 +353,7 @@ const EXIT_POLL_LIMIT = 80
  * app's single-instance lock and its loopback port are released first.
  */
 export const LAUNCH_SETTLE_MS = 1500
-/** Poll cadence and budget for verifying a macOS relaunch: 250 ms * 80 = 20 s. */
+/** Poll cadence and budget for verifying a relaunch (macOS, Windows, Linux): 250 ms * 80 = 20 s. */
 export const LAUNCH_VERIFY_INTERVAL_MS = 250
 export const LAUNCH_VERIFY_LIMIT = 80
 /** Path segment that marks a macOS app executable inside its bundle. */
@@ -776,29 +800,172 @@ function waitForPlatformExit(platform, pid, { env, exec, exists, sleep }) {
   return 'timeout'
 }
 
+/** Trimmed string value of an env-like field; '' for anything else. */
+function trimmedText(value) {
+  return typeof value === 'string' ? value.trim() : ''
+}
+
+/** A Linux AppImage relaunch cannot be matched by its own path once it runs. */
+const APPIMAGE_SUFFIX_RE = /\.appimage$/iu
+
 /**
- * Relaunch DSH detached; false when no desktop app executable is known or the
- * spawn itself fails. A spawn failure (e.g. ENOENT) is also reported
- * asynchronously as `error`, so the listener turns it into `open-failed`
- * instead of crashing the helper.
+ * How to ask the platform whether a relaunched DSH is alive, or null when no
+ * trustworthy probe can be built:
+ * - Windows lists the `tasklist` CSV rows of the launched image name.
+ * - Linux matches the launched executable path with `pgrep -f`.
+ * An AppImage relaunch cannot be verified from here: every start mounts a new
+ * random directory and exports its own `$APPDIR`, so the `$APPDIR` inherited
+ * from the old instance never matches the new one. The probe is therefore null
+ * and the caller logs the start as unverified instead of guessing (and never
+ * starts a second instance).
  */
-function launchPlatformDsh({ platform, env, execPath, spawn, sleep, stderr, onAsyncError }) {
+function buildLivenessProbe(platform, { env, exists, launchExec, execPath }) {
+  const target = trimmedText(launchExec) !== '' ? trimmedText(launchExec) : trimmedText(execPath)
+  if (target === '') return null
+  if (platform === 'win32') {
+    const image = target.split(/[\\/]/u).pop()
+    if (image === '') return null
+    return {
+      tool: resolveWindowsSystemTool('tasklist', { env, exists }),
+      args: ['/FI', `IMAGENAME eq ${image}`, '/FO', 'CSV', '/NH'],
+    }
+  }
+  // shortcut: an AppImage start stays unverified; upgrade by reading the new
+  // mount directory from the started process's own logs or a health endpoint.
+  if (APPIMAGE_SUFFIX_RE.test(target) || (trimmedText(env?.APPIMAGE) !== '' && trimmedText(env?.APPIMAGE) === target)) return null
+  return { tool: 'pgrep', args: ['-f', escapeRegex(target)] }
+}
+
+/**
+ * Whether a relaunched DSH is alive, read from the platform process table
+ * (`tasklist` CSV rows on Windows, `pgrep -f` on Linux). Every process in
+ * `excludePids` — the old DSH main process, the helper itself and its ancestors
+ * — is ignored, so a lingering old instance or the helper can never pose as a
+ * fresh launch. A probe that cannot be built, times out or fails is `unknown`,
+ * never `stopped`: the caller must not launch again over an instance it cannot
+ * see. Shortcut: no child filtering here (Chromium renderers carry the same
+ * image name and the same mount directory), upgrade if a leftover child of the
+ * old instance ever reads as a fresh launch.
+ * @returns 'running' | 'stopped' | 'unknown'.
+ */
+export function probeAppLiveness(platform, {
+  env, exec, exists = existsSync, execPath = '', launchExec = '', excludePids,
+} = {}) {
+  const probe = buildLivenessProbe(platform, { env, exists, launchExec, execPath })
+  if (probe === null) return 'unknown'
+  const result = exec(probe.tool, probe.args, { timeoutMs: PLATFORM_COMMAND_TIMEOUT_MS, env })
+  if (result.timedOut === true || result.errorCode) return 'unknown'
+  // pgrep exits 0 with matches and 1 without; tasklist exits 0 on a clean
+  // listing. Any other status (or a missing one) is a probe failure.
+  const okStatuses = platform === 'win32' ? [0] : [0, 1]
+  if (!okStatuses.includes(result.status)) return 'unknown'
+  const excluded = new Set(excludePids ?? [])
+  excluded.add(process.pid)
+  for (const raw of String(result.stdout ?? '').split(/\r?\n/u)) {
+    const line = raw.trim()
+    if (line === '') continue
+    let pid = null
+    if (platform === 'win32') {
+      const fields = parseTasklistCsvLine(line)
+      if (fields === null) continue
+      pid = parseRestartPid(fields[1] ?? '')
+    } else {
+      pid = parseRestartPid(line)
+    }
+    if (pid !== null && !excluded.has(pid)) return 'running'
+  }
+  return 'stopped'
+}
+
+/**
+ * Wait up to 20 s for a relaunched DSH to show up in the process table.
+ * The budget is a wall-clock deadline, not just a tick count: one probe may
+ * itself wait PLATFORM_COMMAND_TIMEOUT_MS, so 80 slow probes would otherwise
+ * last minutes. A single unreadable probe is retried inside the same window (a
+ * cold start is slow), and a window that ends unreadable reports `unknown` so
+ * the caller never launches a second instance of an app it cannot see.
+ * @returns 'running' | 'stopped' | 'unknown'.
+ */
+export function waitForAppLaunch(platform, {
+  env, exec, exists, execPath, launchExec, excludePids, sleep, now,
+}) {
+  let last = 'unknown'
+  const deadline = now() + LAUNCH_VERIFY_LIMIT * LAUNCH_VERIFY_INTERVAL_MS
+  for (let tick = 0; tick < LAUNCH_VERIFY_LIMIT; tick += 1) {
+    sleep(LAUNCH_VERIFY_INTERVAL_MS)
+    last = probeAppLiveness(platform, { env, exec, exists, execPath, launchExec, excludePids })
+    if (last === 'running') return 'running'
+    if (now() >= deadline) break
+  }
+  return last === 'unknown' ? 'unknown' : 'stopped'
+}
+
+/**
+ * Relaunch DSH detached and confirm it is really running; false when no desktop
+ * app executable is known, the spawn fails or the app never shows up.
+ *
+ * `spawn` exiting is not a launch: the new process can die at once on the old
+ * instance's single-instance lock or loopback port, on an AppImage that fails
+ * to mount or on a session without a display. Sequence: settle, spawn, poll for
+ * up to 20 s. `running` succeeds; `stopped` settles again and retries the spawn
+ * exactly once, and a second `stopped` fails. An unreadable probe (`unknown`)
+ * fails closed without a second spawn, because it cannot be told apart from an
+ * instance that is already up. When no trustworthy probe can be built at all
+ * (every Linux AppImage relaunch mounts a new random directory, so the inherited
+ * `$APPDIR` never matches) one log line records that the start stayed unverified
+ * and the launch is accepted, so such a start is never blocked:
+ * shortcut: unverified AppImage launches count as started, upgrade once an
+ * AppImage instance can be identified from the outside (health endpoint, lock
+ * file or a mount directory the app reports itself).
+ *
+ * A spawn failure (e.g. ENOENT) is also reported asynchronously as `error`, so
+ * the listener turns it into `open-failed` instead of crashing the helper.
+ */
+function launchPlatformDsh(platform, {
+  env, exec, execPath, exists, excludePids, spawn, sleep, stderr, now, onAsyncError,
+}) {
   const launchExec = resolveAppExecutable({ platform, env, execPath })
   if (launchExec === null) {
     stderr('easydsh: 无法确定 DSH 桌面应用可执行文件，请手动启动 DSH')
     return false
   }
-  if (LAUNCH_SETTLE_MS > 0) sleep(LAUNCH_SETTLE_MS)
-  try {
-    const child = spawn(launchExec, [], { detached: true, stdio: 'ignore', env: buildLaunchEnv(env) })
-    if (typeof child?.on === 'function') child.on('error', () => { onAsyncError?.() })
-    if (child === null || typeof child !== 'object' || child.pid === undefined) throw new Error('spawn returned no child process')
-    if (typeof child.unref === 'function') child.unref()
-  } catch {
-    stderr('easydsh: 无法自动重新打开 DSH，请手动启动 DSH 应用')
-    return false
+  const probe = buildLivenessProbe(platform, { env, exists, launchExec, execPath })
+  const spawnOnce = () => {
+    try {
+      const child = spawn(launchExec, [], { detached: true, stdio: 'ignore', env: buildLaunchEnv(env) })
+      if (typeof child?.on === 'function') child.on('error', () => { onAsyncError?.() })
+      if (child === null || typeof child !== 'object' || child.pid === undefined) throw new Error('spawn returned no child process')
+      if (typeof child.unref === 'function') child.unref()
+      return true
+    } catch {
+      stderr('easydsh: 无法自动重新打开 DSH，请手动启动 DSH 应用')
+      return false
+    }
   }
-  return true
+  if (LAUNCH_SETTLE_MS > 0) sleep(LAUNCH_SETTLE_MS)
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (attempt > 0) {
+      stderr('easydsh: 启动后未确认 DSH 正在运行，稍候重试一次')
+      if (LAUNCH_SETTLE_MS > 0) sleep(LAUNCH_SETTLE_MS)
+    }
+    if (!spawnOnce()) return false
+    if (probe === null) {
+      // Degradation: no trustworthy process probe exists, so the start stays
+      // unverified and is accepted as done (logged once, never silently).
+      stderr('easydsh: 未验证启动（当前环境无法确认 DSH 进程状态），按已启动继续')
+      return true
+    }
+    const verified = waitForAppLaunch(platform, {
+      env, exec, exists, execPath, launchExec, excludePids, sleep, now,
+    })
+    if (verified === 'running') return true
+    if (verified === 'unknown') {
+      stderr('easydsh: 无法确认 DSH 是否已启动；请检查或手动启动')
+      return false
+    }
+  }
+  stderr('easydsh: 已请求启动 DSH，但未能确认它正在运行；请检查或手动启动 DSH')
+  return false
 }
 
 /**
@@ -811,7 +978,7 @@ function launchPlatformDsh({ platform, env, execPath, spawn, sleep, stderr, onAs
  * @returns process exit code.
  */
 function runPlatformRestart(platform, {
-  env, exec, execPath, exists, readStat, readCmdline, sleep, spawn, stdout, stderr, report, busyAgain, abortBusyAgain,
+  env, exec, execPath, exists, readStat, readCmdline, sleep, spawn, stdout, stderr, now, report, busyAgain, abortBusyAgain,
 }) {
   // Without a desktop app executable the relaunch could only start a Node
   // process, so never quit the running DSH for nothing: fail closed first.
@@ -865,10 +1032,19 @@ function runPlatformRestart(platform, {
     }
     stdout('EasyDSH: 已退出 DSH，正在重新打开…')
   }
-  if (!launchPlatformDsh({ platform, env, execPath, spawn, sleep, stderr, onAsyncError: () => {
-    stderr('easydsh: 无法自动重新打开 DSH，请手动启动 DSH 应用')
-    report('failed', 'open-failed')
-  } })) {
+  // Launch verification must never count the old DSH process (which may take a
+  // moment to disappear), the helper itself or the helper's ancestors as a
+  // freshly started app.
+  const excludePids = new Set(pid === null ? [] : [pid])
+  if (platform !== 'win32') {
+    for (const ancestor of restartAncestorPids({ readStat })) excludePids.add(ancestor)
+  }
+  if (!launchPlatformDsh(platform, {
+    env, exec, execPath, exists, excludePids, spawn, sleep, stderr, now, onAsyncError: () => {
+      stderr('easydsh: 无法自动重新打开 DSH，请手动启动 DSH 应用')
+      report('failed', 'open-failed')
+    },
+  })) {
     report('failed', 'open-failed')
     return 1
   }
@@ -890,7 +1066,14 @@ function runPlatformRestart(platform, {
  * menu Quit, so they follow the staged path: request quit (Windows
  * `taskkill` without `/F`, Linux `kill -TERM`), poll the PID for up to 10 s,
  * force-end only the parent process when it is still alive (the Host child
- * shuts itself down on `disconnect`), poll again, and relaunch detached.
+ * shuts itself down on `disconnect`), poll again, and relaunch detached. The
+ * relaunch is verified like the macOS one (`tasklist`/`pgrep` instead of
+ * `osascript`): a launch is only reported as done once the app shows up in the
+ * process table, a stopped app is retried once, and an unreadable probe fails
+ * closed instead of launching a second instance.
+ *
+ * Every `report` writes the boot-scoped status file and the boot-independent
+ * `easydsh-restart-last.json` summary side by side.
  *
  * `mode: 'update-and-restart'` first runs one `pnpm update <names...>` in `cwd`
  * for the package names in `EASYDSH_RESTART_PACKAGES` (comma separated, trimmed;
@@ -921,6 +1104,7 @@ export function runRestart(argv = [], {
   readStat = readProcParentPid,
   readCmdline = readProcCmdline,
   writeStatus = (payload) => writeRestartStatus(cwd, payload),
+  writeSummary = (payload) => writeRestartSummary(cwd, payload),
   readBusyMarker = (dir, expectedBootId) => readRestartBusyMarker(dir, undefined, expectedBootId),
   now = Date.now,
 } = {}) {
@@ -937,17 +1121,16 @@ export function runRestart(argv = [], {
   const updating = mode === 'update-and-restart' && packages.length > 0
   const startedAt = now()
   const report = (phase, code) => {
+    const finishedAt = phase === 'done' || phase === 'failed' ? now() : undefined
+    // Status reporting is auxiliary: a failed write must never abort a restart.
     try {
-      writeStatus(buildRestartStatus({
-        bootId,
-        phase,
-        code,
-        startedAt,
-        finishedAt: phase === 'done' || phase === 'failed' ? now() : undefined,
-      }))
-    } catch {
-      // Status reporting is auxiliary: a failed write must never abort a restart.
-    }
+      writeStatus(buildRestartStatus({ bootId, phase, code, startedAt, finishedAt }))
+    } catch {}
+    // The boot-independent summary is written next to the boot-scoped status so
+    // the next Host process can still explain a restart that never finished.
+    try {
+      writeSummary(buildRestartSummary({ phase, code, startedAt, finishedAt }))
+    } catch {}
   }
   // Only a Host-spawned helper has a busy marker; a terminal run has none.
   const busyAgain = () => {
@@ -973,7 +1156,7 @@ export function runRestart(argv = [], {
   }
   if (platform !== 'darwin') {
     return runPlatformRestart(platform, {
-      env, exec, execPath, exists, readStat, readCmdline, sleep, spawn, stdout, stderr, report, busyAgain, abortBusyAgain,
+      env, exec, execPath, exists, readStat, readCmdline, sleep, spawn, stdout, stderr, now, report, busyAgain, abortBusyAgain,
     })
   }
   const state = probeDshState(exec, env)

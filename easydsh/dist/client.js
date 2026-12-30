@@ -134,6 +134,8 @@ window.__ModuleLoader__.load({
       restartErrorBusyUnknown: '无法确认 DSH 当前是否空闲，已保持当前状态；请稍后重试。',
       restartErrorUpdateUnavailable: '当前环境无法自动更新插件；请在终端更新后重试。',
       restartErrorSpawnFailed: '无法启动重启助手，DSH 保持运行；请稍后重试或手动重启。',
+      restartLastFailed: '上一次重启未完成（{reason}）；可重试，详情见 easydsh-restart.log。',
+      restartLastIncomplete: '上一次重启未完成（可能被中断）；可重试，详情见 easydsh-restart.log。',
     }
 
     const en = {
@@ -232,6 +234,8 @@ window.__ModuleLoader__.load({
       restartErrorBusyUnknown: 'Could not confirm that DSH is idle, so nothing changed; try again shortly.',
       restartErrorUpdateUnavailable: 'Automatic plugin updates are unavailable here; update from a terminal and try again.',
       restartErrorSpawnFailed: 'Could not start the restart helper; DSH keeps running. Try again shortly or restart manually.',
+      restartLastFailed: 'The last restart did not finish ({reason}); try again, and see easydsh-restart.log for details.',
+      restartLastIncomplete: 'The last restart did not finish (it may have been interrupted); try again, and see easydsh-restart.log for details.',
     }
 
     // Update reminder banner rule, injected through STYLE below. Inside the
@@ -345,7 +349,29 @@ ${UPDATE_CSS}
       if (typeof data.bootId !== 'string' || data.bootId === '') return false
       if (!Array.isArray(data.packages)) return false
       if (data.restart !== null && data.restart !== undefined && !isRecord(data.restart)) return false
+      // `lastRestart` is optional history: lastRestartOf() treats a missing or
+      // malformed record as absent instead of failing the whole page.
       return data.packages.every(maintenancePackage)
+    }
+
+    // Fixed phase and code enums of the persisted last-restart record behind
+    // `GET /easydsh/api/maintenance` → `lastRestart`; the host writes nothing
+    // else, so an unrecognized value is never echoed back into the page.
+    const LAST_RESTART_PHASES = ['done', 'failed', 'updating', 'restarting']
+    const LAST_RESTART_CODES = ['update-failed', 'pnpm-missing', 'automation-denied', 'quit-timeout', 'open-failed', 'busy-again', 'unknown']
+
+    // Missing or malformed history counts as "no restart history"; an
+    // unrecognized code keeps the record but collapses to `unknown`.
+    function lastRestartOf(value) {
+      if (!isRecord(value)) return null
+      const { phase, code, startedAt, finishedAt } = value
+      if (!LAST_RESTART_PHASES.includes(phase)) return null
+      if (typeof startedAt !== 'number' || !Number.isFinite(startedAt)) return null
+      const history = { phase, startedAt }
+      if (typeof code === 'string' && code !== '') history.code = LAST_RESTART_CODES.includes(code) ? code : 'unknown'
+      // An interrupted restart has no finish time; the phase still says it never ended.
+      if (typeof finishedAt === 'number' && Number.isFinite(finishedAt)) history.finishedAt = finishedAt
+      return history
     }
 
     function isUsableSavedHostname(host) {
@@ -391,11 +417,18 @@ ${UPDATE_CSS}
 
     // Map a helper failure code to localized text; the status file only ever
     // carries the fixed enum, never paths or command output.
-    function restartFailureText(t, code) {
+    function restartFailureReason(t, code) {
       const value = typeof code === 'string' && code !== '' ? code : 'unknown'
       if (value === 'automation-denied') return t('restartFailedAutomation')
       // The helper re-checked the busy state before quitting and kept DSH as is.
       if (value === 'busy-again') return t('restartErrorDshBusy')
+      return value
+    }
+
+    function restartFailureText(t, code) {
+      const value = typeof code === 'string' && code !== '' ? code : 'unknown'
+      const reason = restartFailureReason(t, value)
+      if (reason !== value) return reason
       return t('restartFailed').replace('{code}', value)
     }
 
@@ -1152,6 +1185,8 @@ ${UPDATE_CSS}
           setData({
             platformCanRestart: payload.platformCanRestart,
             bootId: payload.bootId,
+            restart: isRecord(payload.restart) ? { phase: payload.restart.phase, code: payload.restart.code } : null,
+            lastRestart: lastRestartOf(payload.lastRestart),
             packages: payload.packages.map((pkg) => ({
               name: pkg.name,
               version: pkg.version,
@@ -1387,6 +1422,26 @@ ${UPDATE_CSS}
       const hintText = !ready
         ? t('maintenanceLoading')
         : platformCanRestart ? t('maintenanceHint') : t('maintenancePlatformUnavailable')
+      // The host keeps the outcome of the previous restart, so a restart that
+      // never finished is reported right here on the next visit; a finished
+      // restart (or no history at all) shows nothing.
+      const lastRestart = ready ? data.lastRestart : null
+      const lastIncomplete = lastRestart !== null
+        && (lastRestart.phase === 'updating' || lastRestart.phase === 'restarting')
+        && (data.restart === null || data.restart === undefined)
+      const lastFailedNode = lastRestart !== null && lastRestart.phase === 'failed'
+        ? h('p', {
+          className: 'cfr-notice cfr-notice-error',
+          id: 'cfr-last-restart',
+          role: 'alert',
+        }, t('restartLastFailed').replace('{reason}', restartFailureReason(t, lastRestart.code)))
+        : lastIncomplete
+          ? h('p', {
+            className: 'cfr-notice cfr-notice-error',
+            id: 'cfr-last-restart',
+            role: 'alert',
+          }, t('restartLastIncomplete'))
+          : null
       const noticeNode = notice === null
         ? null
         : h('p', {
@@ -1398,6 +1453,7 @@ ${UPDATE_CSS}
       return h('div', { className: 'cfr-root', 'data-easydsh-maintenance': '' },
         h('style', null, STYLE),
         h('h2', { className: 'cfr-page-title' }, t('sectionMaintenance')),
+        lastFailedNode,
         h('section', { className: 'cfr-section', 'aria-labelledby': 'cfr-restart-heading' },
           h('h4', { className: 'cfr-section-title', id: 'cfr-restart-heading' }, t('restartOnly')),
           h('div', { className: 'cfr-panel' },

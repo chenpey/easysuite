@@ -86,8 +86,8 @@ function serverState({ enabled = false, publicHostname = 'dsh.example.com', team
 function maintenancePackage({ name = 'easydsh', version = '0.11.13', spec = 'github:chenpey/easysuite#main&path:/easydsh', updatable = true } = {}) {
   return { name, version, spec, updatable }
 }
-function maintenanceState({ platformCanRestart = true, bootId = 'boot-1', restart = null, packages = [maintenancePackage()] } = {}) {
-  return { ok: true, platformCanRestart, bootId, restart, packages }
+function maintenanceState({ platformCanRestart = true, bootId = 'boot-1', restart = null, lastRestart = null, packages = [maintenancePackage()] } = {}) {
+  return { ok: true, platformCanRestart, bootId, restart, lastRestart, packages }
 }
 function tokenInput(page) { return findElement(page.tree, (node) => node.type === 'input' && node.props.id === 'cfr-api-token') }
 function hostnameInput(page) { return findElement(page.tree, (node) => node.type === 'input' && node.props.id === 'cfr-public-hostname') }
@@ -1591,7 +1591,7 @@ test('the dictionaries drop the removed controls and never reference them again'
     'restartSameBootTimeout', 'restartTotalTimeout', 'restartAuthRequired', 'restartFailed', 'restartSubmitFailed',
     'restartFailedAutomation', 'restartErrorInvalidMode', 'restartErrorInvalidPackage', 'restartErrorPlatform',
     'restartErrorInProgress', 'restartErrorDshBusy', 'restartErrorBusyUnknown',
-    'restartErrorUpdateUnavailable', 'restartErrorSpawnFailed',
+    'restartErrorUpdateUnavailable', 'restartErrorSpawnFailed', 'restartLastFailed', 'restartLastIncomplete',
   ]) {
     assert.ok(zh[key]?.length > 0, `zh is missing ${key}`)
     assert.ok(en[key]?.length > 0, `en is missing ${key}`)
@@ -1632,6 +1632,11 @@ test('the dictionaries drop the removed controls and never reference them again'
   assert.match(en.updateAllConfirm, /\{packages\}/)
   assert.match(zh.restartConfirm, /仅重启/)
   assert.match(en.restartConfirm, /Restart DSH now/)
+  assert.match(zh.restartLastFailed, /^上一次重启未完成（\{reason\}）/)
+  assert.match(zh.restartLastFailed, /可重试/)
+  assert.match(zh.restartLastFailed, /easydsh-restart\.log/)
+  assert.match(en.restartLastFailed, /^The last restart did not finish \(\{reason\}\)/)
+  assert.match(en.restartLastFailed, /easydsh-restart\.log/)
 })
 
 test('the global settings page registers on settings.section and lists restart plus owned plugin updates', async () => {
@@ -2037,6 +2042,119 @@ test('a failed helper phase stops polling at once and shows the localized reason
     assert.equal(page.fetchCalls.filter((call) => call.method === 'GET' && call.url === CONFIG_URL).length, 1, code)
     assert.deepEqual(buttonsOf(page).map((button) => button.props.disabled), [false, false, false], code)
   }
+})
+
+test('a persisted failed last restart is announced above the plugin list with the mapped reason', async () => {
+  for (const [code, reasonKey] of [
+    ['update-failed', 'update-failed'],
+    ['pnpm-missing', 'pnpm-missing'],
+    ['quit-timeout', 'quit-timeout'],
+    ['open-failed', 'open-failed'],
+    ['unknown', 'unknown'],
+    ['automation-denied', 'restartFailedAutomation'],
+    ['busy-again', 'restartErrorDshBusy'],
+    // An unrecognized host code stays a failure and collapses to `unknown`.
+    ['mystery-code', 'unknown'],
+  ]) {
+    const page = await mountMaintenance(maintenanceState({
+      lastRestart: { phase: 'failed', code, startedAt: 1_000, finishedAt: 2_000 },
+    }), { useDictionary: true, locale: 'zh' })
+    const zh = page.dictionaries.zh
+    const reason = Object.hasOwn(zh, reasonKey) ? zh[reasonKey] : reasonKey
+    const banner = findElement(page.tree, (node) => node.props?.id === 'cfr-last-restart')
+    assert.ok(banner, `${code} must show the persisted failure`)
+    assert.equal(banner.props.role, 'alert', code)
+    assert.equal(banner.props.className, 'cfr-notice cfr-notice-error', code)
+    assert.equal(banner.props.children, zh.restartLastFailed.replace('{reason}', reason), code)
+    assert.match(String(banner.props.children), /^上一次重启未完成（/, code)
+    assert.match(String(banner.props.children), /可重试，详情见 easydsh-restart\.log。$/, code)
+    if (code === 'busy-again') {
+      assert.match(String(banner.props.children), /有正在运行的任务或定时提醒/, 'busy-again reuses the busy wording')
+      assert.equal(String(banner.props.children).includes('busy-again'), false, 'busy-again never shows the raw code')
+    }
+    if (code === 'automation-denied') assert.match(String(banner.props.children), /系统设置 → 隐私与安全性 → 自动化/)
+    // The banner sits above the owned-plugin list and leaves the page usable.
+    const order = []
+    const collect = (node) => {
+      if (node === null || node === undefined || typeof node !== 'object') return
+      if (typeof node.type === 'function') return collect(node.type(node.props))
+      if (node.props?.id === 'cfr-last-restart') order.push('banner')
+      if (node.props?.className === 'cfr-packages') order.push('packages')
+      const children = node.props?.children
+      for (const child of Array.isArray(children) ? children : [children]) collect(child)
+    }
+    collect(page.tree)
+    assert.deepEqual(order, ['banner', 'packages'], code)
+    assert.equal(page.fetchCalls.filter((call) => call.method === 'GET' && call.url === MAINTENANCE_URL).length, 1, code)
+    const buttons = buttonsOf(page)
+    assert.deepEqual(buttons.map((button) => button.props.children), [
+      zh.restartOnly, zh.updateAndRestart, zh.updateAllAndRestart,
+    ], code)
+    assert.deepEqual(buttons.map((button) => button.props.disabled), [false, false, false], code)
+    assert.equal(findElement(page.tree, (node) => node.props?.id === 'cfr-maintenance-hint').props.children, zh.maintenanceHint, code)
+  }
+  const english = await mountMaintenance(maintenanceState({
+    lastRestart: { phase: 'failed', code: 'open-failed', startedAt: 1_000, finishedAt: 2_000 },
+  }), { useDictionary: true, locale: 'en' })
+  const en = english.dictionaries.en
+  const enBanner = findElement(english.tree, (node) => node.props?.id === 'cfr-last-restart')
+  assert.ok(enBanner, 'the English page shows the persisted failure too')
+  assert.equal(enBanner.props.children, en.restartLastFailed.replace('{reason}', 'open-failed'))
+  assert.match(String(enBanner.props.children), /^The last restart did not finish \(open-failed\)/)
+  assert.match(String(enBanner.props.children), /easydsh-restart\.log/)
+  assert.equal(findElement(english.tree, (node) => node.props?.role === 'alert'), enBanner)
+})
+
+test('a finished, absent or malformed last restart shows no banner and keeps the page working', async () => {
+  const quiet = [
+    null,
+    { phase: 'done', code: 'unknown', startedAt: 1, finishedAt: 2 },
+    // Malformed history is treated as "no history" instead of failing the page.
+    'failed',
+    [],
+    {},
+    { phase: 'failed' },
+    { phase: 'failed', startedAt: '1' },
+    { phase: 'exploded', code: 'open-failed', startedAt: 1, finishedAt: 2 },
+    { phase: 2, code: 'open-failed', startedAt: 1, finishedAt: 2 },
+  ]
+  for (const lastRestart of quiet) {
+    const label = JSON.stringify(lastRestart) ?? String(lastRestart)
+    const page = await mountMaintenance({ ...maintenanceState(), lastRestart }, { useDictionary: true, locale: 'zh' })
+    const zh = page.dictionaries.zh
+    assert.equal(findElement(page.tree, (node) => node.props?.id === 'cfr-last-restart'), undefined, label)
+    assert.equal(findElement(page.tree, (node) => node.props?.role === 'alert'), undefined, label)
+    assert.equal(page.fetchCalls.filter((call) => call.method === 'GET' && call.url === MAINTENANCE_URL).length, 1, label)
+    const buttons = buttonsOf(page)
+    assert.deepEqual(buttons.map((button) => button.props.children), [
+      zh.restartOnly, zh.updateAndRestart, zh.updateAllAndRestart,
+    ], label)
+    assert.deepEqual(buttons.map((button) => button.props.disabled), [false, false, false], label)
+    assert.equal(findElement(page.tree, (node) => node.props?.id === 'cfr-maintenance-hint').props.children, zh.maintenanceHint, label)
+    assert.ok(findElement(page.tree, (node) => node.props?.className === 'cfr-packages'), label)
+  }
+  // A host that predates the field omits `lastRestart` entirely.
+  const withoutField = maintenanceState()
+  delete withoutField.lastRestart
+  const bare = await mountMaintenance(withoutField, { useDictionary: true, locale: 'zh' })
+  assert.equal(findElement(bare.tree, (node) => node.props?.id === 'cfr-last-restart'), undefined)
+
+  // A missing finish time means the previous restart never ended.
+  const interrupted = await mountMaintenance({
+    ...maintenanceState(),
+    lastRestart: { phase: 'updating', startedAt: 1 },
+  }, { useDictionary: true, locale: 'zh' })
+  const zh = interrupted.dictionaries.zh
+  const banner = findElement(interrupted.tree, (node) => node.props?.id === 'cfr-last-restart')
+  assert.match(String(banner.props.children), /^上一次重启未完成（可能被中断）；可重试，详情见 easydsh-restart\.log。$/)
+  assert.equal(banner.props.role, 'alert')
+
+  // While a restart is already running here, its own notice is the only one.
+  const inFlight = await mountMaintenance({
+    ...maintenanceState({ restart: { phase: 'updating' } }),
+    lastRestart: { phase: 'restarting', startedAt: 1 },
+  }, { useDictionary: true, locale: 'zh' })
+  assert.equal(findElement(inFlight.tree, (node) => node.props?.id === 'cfr-last-restart'), undefined)
 })
 
 test('polling distinguishes the same-boot timeout from the total timeout', async () => {

@@ -9,6 +9,7 @@ import {
   buildLaunchEnv,
   buildRestartBusyMarker,
   buildRestartStatus,
+  buildRestartSummary,
   DSH_BUNDLE_ID,
   HELPER_SETTLE_MS,
   isPackageName,
@@ -19,9 +20,11 @@ import {
   macBundlePath,
   parseRestartPackages,
   parseRestartPid,
+  probeAppLiveness,
   readRestartBusyMarker,
   RESTART_BUSY_FILENAME,
   RESTART_BUSY_STALE_MS,
+  RESTART_LAST_FILENAME,
   RESTART_LOG_FILENAME,
   RESTART_STATUS_FILENAME,
   resolveAppExecutable,
@@ -30,8 +33,10 @@ import {
   runUpdateInHelper,
   sanitizeHelperEnv,
   UPDATE_TIMEOUT_MS,
+  waitForAppLaunch,
   writeRestartBusyMarker,
   writeRestartStatus,
+  writeRestartSummary,
 } from '../scripts/lifecycle-core.mjs'
 
 const cli = fileURLToPath(new URL('../scripts/easydsh-restart.mjs', import.meta.url))
@@ -90,6 +95,7 @@ function run({
   const stderr = []
   const sleeps = []
   const statuses = []
+  const summaries = []
   const spawns = []
   const spawn = (file, args, options) => {
     spawns.push({ file, args, options })
@@ -121,8 +127,13 @@ function run({
     writeStatus: (payload) => {
       statuses.push(payload)
     },
+    // The boot-independent summary is written next to the status file; capture
+    // it instead of dropping files into the repository.
+    writeSummary: (payload) => {
+      summaries.push(payload)
+    },
   })
-  return { code, stdout, stderr, sleeps, statuses, spawns }
+  return { code, stdout, stderr, sleeps, statuses, summaries, spawns }
 }
 
 /** Fake exec that records every call and answers from `handlers`. */
@@ -657,6 +668,7 @@ test('easydsh-restart logs an activation failure without changing the restart re
 test('easydsh-restart settles before the probe and before launch, verifies DSH runs and reports phases for the boot', () => {
   const events = []
   const statuses = []
+  const summaries = []
   let stamp = 1000
   let probes = 0
   const exec = (file, args) => {
@@ -684,6 +696,9 @@ test('easydsh-restart settles before the probe and before launch, verifies DSH r
     writeStatus: (payload) => {
       statuses.push(payload)
     },
+    writeSummary: (payload) => {
+      summaries.push(payload)
+    },
     readBusyMarker: () => ({ state: 'idle', at: 1000 }),
     now: () => {
       stamp += 10
@@ -708,6 +723,11 @@ test('easydsh-restart settles before the probe and before launch, verifies DSH r
   assert.equal(statuses[1].startedAt, 1010)
   assert.ok(statuses[1].finishedAt >= statuses[1].startedAt + 10, 'the deadline check costs a clock read')
   assert.equal(Object.hasOwn(statuses[1], 'code'), false)
+  // The same phases land in the boot-independent summary, without the boot id.
+  assert.deepEqual(summaries, [
+    { phase: 'restarting', startedAt: 1010 },
+    { phase: 'done', startedAt: 1010, finishedAt: statuses[1].finishedAt },
+  ])
 })
 
 test('easydsh-restart caps verification by wall clock when every probe times out', () => {
@@ -1024,7 +1044,10 @@ test('win32: tasklist probe, graceful taskkill without /F, forced parent kill, t
   const { exec, calls } = platformExec({
     tasklist: (args) => {
       if (args[1] === `IMAGENAME eq ${WIN_IMAGE}`) {
-        throw new Error('discovery must not run when EASYDSH_RESTART_PID is set')
+        // Discovery never runs with EASYDSH_RESTART_PID set: this is the
+        // post-launch liveness probe naming the launched image.
+        assert.deepEqual(args, ['/FI', `IMAGENAME eq ${WIN_IMAGE}`, '/FO', 'CSV', '/NH'])
+        return tasklistRunning(5150)
       }
       assert.deepEqual(args, ['/FI', `PID eq ${pid}`, '/NH'])
       probes += 1
@@ -1057,25 +1080,32 @@ test('win32: tasklist probe, graceful taskkill without /F, forced parent kill, t
   assert.ok(result.stderr.some((line) => /优雅请求/.test(line)), 'logs the graceful request step')
   assert.ok(result.stderr.some((line) => line.includes('已强制结束 DSH 主进程，依赖 Host 自行收尾')), 'logs the forced parent kill')
   assert.deepEqual(result.statuses.map((status) => status.phase), ['restarting', 'done'])
-  assert.equal(result.sleeps.length, 1 + PLATFORM_POLL_LIMIT + 1 + 1)
+  assert.equal(result.sleeps.length, 1 + PLATFORM_POLL_LIMIT + 1 + 1 + 1)
   assert.equal(result.sleeps[0], HELPER_SETTLE_MS)
-  assert.equal(result.sleeps.slice(1, -1).every((ms) => ms === PLATFORM_POLL_INTERVAL_MS), true)
-  assert.equal(result.sleeps.at(-1), LAUNCH_SETTLE_MS, 'settles once before the relaunch')
+  assert.equal(result.sleeps.slice(1, 1 + PLATFORM_POLL_LIMIT + 1).every((ms) => ms === PLATFORM_POLL_INTERVAL_MS), true)
+  assert.equal(result.sleeps.at(-2), LAUNCH_SETTLE_MS, 'settles once before the relaunch')
+  assert.equal(result.sleeps.at(-1), LAUNCH_VERIFY_INTERVAL_MS, 'polls once to confirm the relaunch')
 
   const tasklistCalls = calls.filter((call) => call.file === WIN_TASKLIST)
   const taskkillCalls = calls.filter((call) => call.file === WIN_TASKKILL)
-  assert.equal(tasklistCalls.length, 1 + PLATFORM_POLL_LIMIT + 1)
+  assert.equal(tasklistCalls.length, 1 + PLATFORM_POLL_LIMIT + 1 + 1, 'plus the launch liveness probe')
   assert.equal(tasklistCalls.every((call) => call.timeoutMs === PLATFORM_COMMAND_TIMEOUT_MS), true)
   assert.deepEqual(taskkillCalls.map((call) => call.args), [['/PID', String(pid)], ['/PID', String(pid), '/F']])
   assert.equal(taskkillCalls.every((call) => !call.args.includes('/T')), true, 'never kills the child tree')
   assert.equal(taskkillCalls[0].args.includes('/F'), false, 'graceful request must not force')
-  // Command order: probe -> graceful taskkill -> 40 probes -> forced taskkill -> probe.
+  // Command order: probe -> graceful taskkill -> 40 probes -> forced taskkill -> probe
+  // -> image-name liveness probe after the relaunch.
   assert.equal(calls[0].file, WIN_TASKLIST)
   assert.equal(calls[1].file, WIN_TASKKILL)
   assert.deepEqual(calls[1].args, ['/PID', String(pid)])
   assert.equal(calls[2 + PLATFORM_POLL_LIMIT].file, WIN_TASKKILL)
   assert.deepEqual(calls[2 + PLATFORM_POLL_LIMIT].args, ['/PID', String(pid), '/F'])
-  assert.equal(calls.length, 2 + PLATFORM_POLL_LIMIT + 2)
+  assert.deepEqual(calls.at(-1), {
+    file: WIN_TASKLIST,
+    args: ['/FI', `IMAGENAME eq ${WIN_IMAGE}`, '/FO', 'CSV', '/NH'],
+    timeoutMs: PLATFORM_COMMAND_TIMEOUT_MS,
+  })
+  assert.equal(calls.length, 2 + PLATFORM_POLL_LIMIT + 2 + 1)
 
   assert.equal(result.spawns.length, 1)
   const launch = result.spawns[0]
@@ -1098,6 +1128,7 @@ test('win32: a graceful exit never forces the process and uses bare tool names w
   let probes = 0
   const { exec, calls } = platformExec({
     tasklist: (args) => {
+      if (args[1] === `IMAGENAME eq ${WIN_IMAGE}`) return tasklistRunning(5150)
       probes += 1
       assert.deepEqual(args, ['/FI', `PID eq ${pid}`, '/NH'])
       return probes <= 3 ? tasklistRunning(pid) : tasklistEmpty()
@@ -1111,7 +1142,7 @@ test('win32: a graceful exit never forces the process and uses bare tool names w
   })
   assert.equal(result.code, 0)
   assert.deepEqual(result.stdout, ['EasyDSH: 已退出 DSH，正在重新打开…', 'EasyDSH: DSH 已重新启动'])
-  assert.deepEqual(result.sleeps, [HELPER_SETTLE_MS, 250, 250, 250, LAUNCH_SETTLE_MS])
+  assert.deepEqual(result.sleeps, [HELPER_SETTLE_MS, 250, 250, 250, LAUNCH_SETTLE_MS, 250])
   assert.equal(result.stderr.some((line) => /优雅请求/.test(line)), true)
   assert.equal(result.stderr.some((line) => /强制/.test(line)), false)
   assert.equal(calls.every((call) => call.file === 'tasklist' || call.file === 'taskkill'), true)
@@ -1122,10 +1153,15 @@ test('win32: a graceful exit never forces the process and uses bare tool names w
 })
 
 test('win32: SystemRoot taskkill/tasklist paths are used only when present', () => {
+  let listings = 0
   const { exec, calls } = platformExec({
     tasklist: (args) => {
       if (args[1] === `IMAGENAME eq ${WIN_IMAGE}`) {
-        return commandResult({ stdout: `"${WIN_IMAGE}","3100","Console","1","1 K"\r\n` })
+        listings += 1
+        // Discovery names the old PID 3100; the listing after the relaunch
+        // names the freshly started process instead.
+        const listed = listings === 1 ? '3100' : '5150'
+        return commandResult({ stdout: `"${WIN_IMAGE}","${listed}","Console","1","1 K"\r\n` })
       }
       return tasklistEmpty()
     },
@@ -1188,9 +1224,16 @@ test('win32: a poll that cannot confirm the exit fails closed without forcing or
 test('win32: missing or invalid EASYDSH_RESTART_PID falls back to image-name discovery', () => {
   for (const pidEnv of [undefined, '', 'not-a-pid', '-5', '0', '12.5']) {
     const label = String(pidEnv)
+    let listings = 0
     const { exec, calls } = platformExec({
       tasklist: (args) => {
         if (args[0] === '/FI' && args[1] === `IMAGENAME eq ${WIN_IMAGE}`) {
+          listings += 1
+          if (listings > 1) {
+            // After the relaunch the listing shows the new process; the old
+            // candidate 2000 is gone.
+            return commandResult({ stdout: `"${WIN_IMAGE}","5150","Console","1","123,456 K"\r\n` })
+          }
           return commandResult({
             stdout: [
               // The helper itself matches the image name and is dropped.
@@ -1269,15 +1312,24 @@ test('win32: discovery failures fail closed while an empty listing means not run
     assert.deepEqual(result.statuses.map((status) => status.phase), ['restarting', 'failed'])
     assert.equal(result.statuses.at(-1).code, 'unknown')
   }
-  // No matching task at all is a definite "stopped", so DSH is opened.
+  // No matching task at all is a definite "stopped", so DSH is opened; the
+  // relaunch is then confirmed by the same image-name listing showing the new
+  // process.
+  let listings = 0
   const { exec, calls } = platformExec({
-    tasklist: () => commandResult({ stdout: 'INFO: No tasks are running which match the specified criteria.\r\n' }),
+    tasklist: () => {
+      listings += 1
+      return listings === 1
+        ? commandResult({ stdout: 'INFO: No tasks are running which match the specified criteria.\r\n' })
+        : tasklistRunning(5150)
+    },
   })
   const result = run({ platform: 'win32', env: {}, execPath: WIN_APP, exec })
   assert.equal(result.code, 0)
   assert.deepEqual(result.stdout, ['EasyDSH: DSH 未在运行，已打开'])
   assert.equal(calls.some((call) => /^taskkill/u.test(basename(call.file))), false)
   assert.equal(result.spawns.length, 1)
+  assert.equal(listings, 2, 'discovery listing, then the launch verification listing')
 })
 
 test('linux: kill -0 probe, kill -TERM, forced parent kill -KILL, then detached relaunch', () => {
@@ -1293,6 +1345,11 @@ test('linux: kill -0 probe, kill -TERM, forced parent kill -KILL, then detached 
       }
       signals.push(args)
       return commandResult()
+    },
+    pgrep: (args) => {
+      // Launch verification: the relaunched app binary is in the process table.
+      assert.deepEqual(args, ['-f', LINUX_APP])
+      return commandResult({ stdout: '951\n' })
     },
   })
   const result = run({
@@ -1314,16 +1371,22 @@ test('linux: kill -0 probe, kill -TERM, forced parent kill -KILL, then detached 
   assert.equal(result.code, 0)
   assert.deepEqual(result.stdout, ['EasyDSH: 已退出 DSH，正在重新打开…', 'EasyDSH: DSH 已重新启动'])
   assert.ok(result.stderr.some((line) => line.includes('已强制结束 DSH 主进程，依赖 Host 自行收尾')))
-  assert.equal(result.sleeps.length, 1 + PLATFORM_POLL_LIMIT + 1 + 1)
+  assert.equal(result.sleeps.length, 1 + PLATFORM_POLL_LIMIT + 1 + 1 + 1)
   assert.equal(result.sleeps[0], HELPER_SETTLE_MS)
-  assert.equal(result.sleeps.slice(1, -1).every((ms) => ms === PLATFORM_POLL_INTERVAL_MS), true)
-  assert.equal(result.sleeps.at(-1), LAUNCH_SETTLE_MS, 'settles once before the relaunch')
+  assert.equal(result.sleeps.slice(1, 1 + PLATFORM_POLL_LIMIT + 1).every((ms) => ms === PLATFORM_POLL_INTERVAL_MS), true)
+  assert.equal(result.sleeps.at(-2), LAUNCH_SETTLE_MS, 'settles once before the relaunch')
+  assert.equal(result.sleeps.at(-1), LAUNCH_VERIFY_INTERVAL_MS, 'polls once to confirm the relaunch')
   assert.deepEqual(signals, [['-TERM', String(pid)], ['-KILL', String(pid)]])
   assert.deepEqual(calls[0], { file: LINUX_KILL, args: ['-0', String(pid)], timeoutMs: PLATFORM_COMMAND_TIMEOUT_MS })
   assert.deepEqual(calls[1], { file: LINUX_KILL, args: ['-TERM', String(pid)], timeoutMs: PLATFORM_COMMAND_TIMEOUT_MS })
   const killCall = calls.find((call) => call.args[0] === '-KILL')
   assert.deepEqual(killCall, { file: LINUX_KILL, args: ['-KILL', String(pid)], timeoutMs: PLATFORM_COMMAND_TIMEOUT_MS })
-  assert.equal(calls.length, 1 + 1 + PLATFORM_POLL_LIMIT + 1 + 1)
+  assert.deepEqual(calls.at(-1), {
+    file: 'pgrep',
+    args: ['-f', LINUX_APP],
+    timeoutMs: PLATFORM_COMMAND_TIMEOUT_MS,
+  }, 'the relaunch is verified through pgrep -f')
+  assert.equal(calls.length, 1 + 1 + PLATFORM_POLL_LIMIT + 1 + 1 + 1)
   assert.equal(result.spawns.length, 1)
   assert.equal(result.spawns[0].file, LINUX_APP)
   assert.deepEqual(result.spawns[0].args, [])
@@ -1345,6 +1408,7 @@ test('linux: a SIGTERM exit skips the forced kill', () => {
       probes += 1
       return commandResult({ status: probes <= 3 ? 0 : 1 })
     },
+    pgrep: () => commandResult({ stdout: '951\n' }),
   })
   const result = run({
     platform: 'linux',
@@ -1354,7 +1418,7 @@ test('linux: a SIGTERM exit skips the forced kill', () => {
   })
   assert.equal(result.code, 0)
   assert.deepEqual(result.stdout, ['EasyDSH: 已退出 DSH，正在重新打开…', 'EasyDSH: DSH 已重新启动'])
-  assert.deepEqual(result.sleeps, [HELPER_SETTLE_MS, 250, 250, 250, LAUNCH_SETTLE_MS])
+  assert.deepEqual(result.sleeps, [HELPER_SETTLE_MS, 250, 250, 250, LAUNCH_SETTLE_MS, 250])
   assert.ok(result.stderr.some((line) => /优雅请求/.test(line)))
   assert.equal(result.stderr.some((line) => /强制/.test(line)), false)
   assert.equal(calls.some((call) => call.args.includes('-KILL')), false)
@@ -1368,28 +1432,50 @@ test('linux: a SIGTERM exit skips the forced kill', () => {
 test('linux: relaunch prefers $APPIMAGE and falls back to the app binary, cleaning the env', () => {
   for (const scenario of [
     {
-      label: 'AppImage',
+      label: 'AppImage without APPDIR',
       env: { APPIMAGE: '/home/user/Apps/EasyDSH-0.11.13.AppImage', DSH_DESKTOP_NODE_EXECUTABLE: '/opt/DeepSeek Harness/DeepSeek Harness' },
       expected: '/home/user/Apps/EasyDSH-0.11.13.AppImage',
+      // The AppImage runtime replaces its own command line with the inner
+      // binary under $APPDIR, so without APPDIR nothing reliable is left to
+      // match: the start stays unverified and is logged instead of probed.
+      probe: null,
+    },
+    {
+      label: 'AppImage inside its mount directory',
+      env: { APPIMAGE: '/home/user/Apps/EasyDSH-0.11.13.AppImage', APPDIR: '/tmp/.mount_EasyDSabcd' },
+      expected: '/home/user/Apps/EasyDSH-0.11.13.AppImage',
+      // Each AppImage start mounts a new random directory, so the inherited
+      // APPDIR can never match the relaunched instance: stay unverified.
+      probe: null,
     },
     {
       label: 'Host-injected app',
       env: { EASYDSH_RESTART_APP: LINUX_APP, DSH_DESKTOP_NODE_EXECUTABLE: '/opt/DeepSeek Harness/DeepSeek Harness' },
       expected: LINUX_APP,
+      probe: LINUX_APP,
     },
     {
       label: 'override binary',
       env: { DSH_DESKTOP_NODE_EXECUTABLE: '/opt/DeepSeek Harness/DeepSeek Harness' },
       expected: '/opt/DeepSeek Harness/DeepSeek Harness',
+      probe: '/opt/DeepSeek Harness/DeepSeek Harness',
     },
     {
       label: 'execPath',
       env: {},
       execPath: LINUX_APP,
       expected: LINUX_APP,
+      probe: LINUX_APP,
     },
   ]) {
-    const { exec } = platformExec({ kill: () => commandResult({ status: 1 }) })
+    const pgrepCalls = []
+    const { exec } = platformExec({
+      kill: () => commandResult({ status: 1 }),
+      pgrep: (args) => {
+        pgrepCalls.push(args)
+        return commandResult({ stdout: '951\n' })
+      },
+    })
     const result = run({
       platform: 'linux',
       env: { EASYDSH_RESTART_PID: '902', ELECTRON_RUN_AS_NODE: '1', ...scenario.env },
@@ -1407,6 +1493,12 @@ test('linux: relaunch prefers $APPIMAGE and falls back to the app binary, cleani
     assert.equal(Object.hasOwn(launchEnv, 'ELECTRON_RUN_AS_NODE'), false, scenario.label)
     assert.equal(Object.keys(launchEnv).some((key) => key.startsWith('EASYDSH_RESTART_')), false, scenario.label)
     assert.equal(launchEnv.APPIMAGE, scenario.env.APPIMAGE, scenario.label)
+    assert.deepEqual(pgrepCalls, scenario.probe === null ? [] : [['-f', scenario.probe]], scenario.label)
+    if (scenario.probe === null) {
+      assert.ok(result.stderr.some((line) => line.includes('未验证启动')), scenario.label)
+      assert.equal(result.stderr.join('\n').includes('/home/user'), false, 'the degradation log carries no path')
+    }
+    assert.deepEqual(result.statuses.map((status) => status.phase), ['restarting', 'done'], scenario.label)
   }
 })
 
@@ -1414,10 +1506,15 @@ test('linux: discovery runs pgrep -f, drops self, ancestors and Chromium childre
   const ancestorChain = new Map([[process.pid, 900800], [900800, 900801], [900801, null]])
   const { exec, calls } = platformExec({
     pgrep: (args) => {
-      assert.deepEqual(args, ['-f', LINUX_NODE])
-      return commandResult({
-        stdout: [process.pid, 900800, 900801, 441, 442, 'not-a-pid', ''].join('\n'),
-      })
+      if (args[1] === LINUX_NODE) {
+        assert.deepEqual(args, ['-f', LINUX_NODE])
+        return commandResult({
+          stdout: [process.pid, 900800, 900801, 441, 442, 'not-a-pid', ''].join('\n'),
+        })
+      }
+      // Launch verification after the relaunch: the app binary is running.
+      assert.deepEqual(args, ['-f', LINUX_APP])
+      return commandResult({ stdout: '443\n' })
     },
     kill: () => commandResult({ status: 1 }),
   })
@@ -1434,6 +1531,7 @@ test('linux: discovery runs pgrep -f, drops self, ancestors and Chromium childre
   assert.deepEqual(calls[0], { file: 'pgrep', args: ['-f', LINUX_NODE], timeoutMs: PLATFORM_COMMAND_TIMEOUT_MS })
   // The Chromium renderer child (442) is dropped, so 441 is the only candidate.
   assert.deepEqual(calls[1], { file: LINUX_KILL, args: ['-0', '441'], timeoutMs: PLATFORM_COMMAND_TIMEOUT_MS })
+  assert.deepEqual(calls.at(-1), { file: 'pgrep', args: ['-f', LINUX_APP], timeoutMs: PLATFORM_COMMAND_TIMEOUT_MS })
   assert.equal(result.spawns.length, 1)
   assert.equal(result.spawns[0].file, LINUX_APP)
 })
@@ -1445,7 +1543,9 @@ test('linux: discovery regex-escapes the executable path and fails closed on amb
   const single = platformExec({
     pgrep: (args) => {
       assert.deepEqual(args, ['-f', escaped])
-      return commandResult({ stdout: '441\n' })
+      // Discovery sees the old candidate 441; the listing after the relaunch
+      // shows the freshly started process 443 instead.
+      return commandResult({ stdout: single.calls.length <= 1 ? '441\n' : '443\n' })
     },
     kill: () => commandResult({ status: 1 }),
   })
@@ -1460,6 +1560,7 @@ test('linux: discovery regex-escapes the executable path and fails closed on amb
   assert.equal(relaunched.code, 0)
   assert.deepEqual(single.calls[0].args, ['-f', escaped])
   assert.deepEqual(single.calls[1], { file: LINUX_KILL, args: ['-0', '441'], timeoutMs: PLATFORM_COMMAND_TIMEOUT_MS })
+  assert.deepEqual(single.calls[2].args, ['-f', escaped], 'the relaunch is verified with the same literal pattern')
 
   const failClosed = [
     {
@@ -1542,6 +1643,291 @@ test('linux: a process still alive after the forced kill reports quit-timeout an
   assert.equal(result.spawns.length, 0)
   assert.deepEqual(result.statuses.map((status) => status.phase), ['restarting', 'failed'])
   assert.equal(result.statuses.at(-1).code, 'quit-timeout')
+})
+
+test('win32: a relaunch the process table does not list is retried once and then succeeds', () => {
+  let launches = 0
+  const { exec, calls } = platformExec({
+    tasklist: (args) => {
+      // The old PID is gone; the image-name listing only finds the app after
+      // the second spawn attempt.
+      if (args[1] === 'PID eq 4321') return tasklistEmpty()
+      return launches >= 2 ? tasklistRunning(5150) : tasklistEmpty()
+    },
+  })
+  const result = run({
+    platform: 'win32',
+    env: { EASYDSH_RESTART_PID: '4321' },
+    execPath: WIN_APP,
+    exec,
+    spawn: () => {
+      launches += 1
+      return { pid: 4000 + launches, unref() {} }
+    },
+  })
+  assert.equal(result.code, 0)
+  assert.deepEqual(result.stdout, ['EasyDSH: DSH 未在运行，已打开'])
+  assert.equal(result.spawns.length, 2, 'the relaunch is tried exactly once more')
+  assert.equal(result.spawns[0].file, WIN_APP)
+  assert.equal(result.spawns[1].file, WIN_APP)
+  // A full verification window of listings, then the retry's first probe.
+  assert.equal(calls.filter((call) => call.args[1] === `IMAGENAME eq ${WIN_IMAGE}`).length, LAUNCH_VERIFY_LIMIT + 1)
+  // Settle, spawn and poll a full window, settle again, retry and confirm.
+  assert.deepEqual(result.sleeps, [
+    HELPER_SETTLE_MS,
+    LAUNCH_SETTLE_MS,
+    ...Array.from({ length: LAUNCH_VERIFY_LIMIT }, () => LAUNCH_VERIFY_INTERVAL_MS),
+    LAUNCH_SETTLE_MS,
+    LAUNCH_VERIFY_INTERVAL_MS,
+  ])
+  assert.ok(result.stderr.some((line) => line.includes('启动后未确认 DSH 正在运行，稍候重试一次')))
+  assert.equal(result.stderr.join('\n').includes('C:/Program Files'), false, 'the log never records the app path')
+  assert.deepEqual(result.statuses.map((status) => status.phase), ['restarting', 'done'])
+})
+
+test('win32: two relaunch attempts that never show up fail closed with open-failed', () => {
+  const { exec, calls } = platformExec({ tasklist: () => tasklistEmpty() })
+  const result = run({
+    platform: 'win32',
+    env: { EASYDSH_RESTART_PID: '4321' },
+    execPath: WIN_APP,
+    exec,
+  })
+  assert.equal(result.code, 1)
+  assert.deepEqual(result.stdout, [], 'no opened/restarted line is printed without a verified launch')
+  const log = result.stderr.join('\n')
+  assert.match(log, /已请求启动 DSH，但未能确认它正在运行；请检查或手动启动 DSH/)
+  assert.doesNotMatch(log, /已重新启动|已打开|不支持/)
+  assert.equal(log.includes(WIN_APP), false, 'the log never records the app path')
+  assert.equal(result.spawns.length, 2)
+  assert.equal(calls.filter((call) => call.args[1] === `IMAGENAME eq ${WIN_IMAGE}`).length, 2 * LAUNCH_VERIFY_LIMIT)
+  assert.deepEqual(result.statuses.map((status) => status.phase), ['restarting', 'failed'])
+  assert.equal(result.statuses.at(-1).code, 'open-failed')
+  // The boot-scoped status keeps the boot id; the summary stays boot-independent.
+  assert.deepEqual(result.summaries, [
+    { phase: 'restarting', startedAt: result.statuses[0].startedAt },
+    {
+      phase: 'failed',
+      code: 'open-failed',
+      startedAt: result.statuses[0].startedAt,
+      finishedAt: result.statuses[1].finishedAt,
+    },
+  ])
+})
+
+test('an unreadable launch probe fails closed without a second spawn', () => {
+  for (const scenario of [
+    {
+      label: 'win32 tasklist timeout',
+      platform: 'win32',
+      env: { EASYDSH_RESTART_PID: '4321' },
+      execPath: WIN_APP,
+      handlers: { tasklist: (args) => (args[1] === 'PID eq 4321' ? tasklistEmpty() : commandResult({ timedOut: true })) },
+      probeCount: (calls) => calls.filter((call) => call.args[1] === `IMAGENAME eq ${WIN_IMAGE}`).length,
+    },
+    {
+      label: 'linux pgrep missing',
+      platform: 'linux',
+      env: { EASYDSH_RESTART_PID: '4321', EASYDSH_RESTART_APP: LINUX_APP },
+      execPath: LINUX_NODE,
+      handlers: {
+        kill: () => commandResult({ status: 1 }),
+        pgrep: () => commandResult({ status: null, errorCode: 'ENOENT' }),
+      },
+      probeCount: (calls) => calls.filter((call) => call.file === 'pgrep').length,
+    },
+  ]) {
+    const { exec, calls } = platformExec(scenario.handlers)
+    const result = run({
+      platform: scenario.platform,
+      env: scenario.env,
+      execPath: scenario.execPath,
+      exec,
+    })
+    assert.equal(result.code, 1, scenario.label)
+    assert.deepEqual(result.stdout, [], scenario.label)
+    assert.match(result.stderr.join('\n'), /无法确认 DSH 是否已启动；请检查或手动启动/, scenario.label)
+    assert.doesNotMatch(result.stderr.join('\n'), /不支持|已重新启动|已打开/, scenario.label)
+    assert.equal(result.spawns.length, 1, `${scenario.label}: an unreadable probe never spawns a second instance`)
+    assert.equal(scenario.probeCount(calls), LAUNCH_VERIFY_LIMIT, scenario.label)
+    assert.deepEqual(result.statuses.map((status) => status.phase), ['restarting', 'failed'], scenario.label)
+    assert.equal(result.statuses.at(-1).code, 'open-failed', scenario.label)
+    assert.equal(result.summaries.at(-1).code, 'open-failed', scenario.label)
+  }
+})
+
+test('linux: an AppImage relaunch without APPDIR logs one unverified-start line and keeps going', () => {
+  const appImage = '/home/user/Apps/EasyDSH-0.11.13.AppImage'
+  const { exec, calls } = platformExec({
+    kill: () => commandResult({ status: 1 }),
+    pgrep: () => {
+      throw new Error('no process probe may run when no pattern can be built')
+    },
+  })
+  const result = run({
+    platform: 'linux',
+    env: { EASYDSH_RESTART_PID: '4321', APPIMAGE: appImage },
+    execPath: LINUX_NODE,
+    exec,
+  })
+  assert.equal(result.code, 0)
+  assert.deepEqual(result.stdout, ['EasyDSH: DSH 未在运行，已打开'])
+  assert.equal(result.spawns.length, 1)
+  assert.equal(result.spawns[0].file, appImage)
+  const unverified = result.stderr.filter((line) => line.includes('未验证启动'))
+  assert.equal(unverified.length, 1, 'the degradation is logged exactly once')
+  assert.match(unverified[0], /按已启动继续/)
+  assert.equal(result.stderr.join('\n').includes('/home/user'), false, 'the degradation log carries no path')
+  assert.equal(calls.some((call) => call.file === 'pgrep'), false)
+  assert.deepEqual(result.statuses.map((status) => status.phase), ['restarting', 'done'])
+  assert.deepEqual(result.summaries, [
+    { phase: 'restarting', startedAt: result.statuses[0].startedAt },
+    { phase: 'done', startedAt: result.statuses[0].startedAt, finishedAt: result.statuses[1].finishedAt },
+  ])
+})
+
+test('probeAppLiveness reads the Windows listing and fails closed on probe errors', () => {
+  const probe = (result, options = {}) => {
+    const calls = []
+    const state = probeAppLiveness('win32', {
+      env: { SystemRoot: WIN_ROOT },
+      exists: () => true,
+      launchExec: WIN_APP,
+      excludePids: new Set([4321]),
+      exec: (file, args, execOptions) => {
+        calls.push({ file, args, timeoutMs: execOptions.timeoutMs })
+        return result
+      },
+      ...options,
+    })
+    return { state, calls }
+  }
+  const listing = ['/FI', `IMAGENAME eq ${WIN_IMAGE}`, '/FO', 'CSV', '/NH']
+  const running = probe(tasklistRunning(5150))
+  assert.equal(running.state, 'running')
+  assert.deepEqual(running.calls, [{ file: WIN_TASKLIST, args: listing, timeoutMs: PLATFORM_COMMAND_TIMEOUT_MS }])
+  // The helper itself and the old main process match the image name too.
+  assert.equal(probe(tasklistRunning(process.pid)).state, 'stopped')
+  assert.equal(probe(tasklistRunning(4321)).state, 'stopped')
+  assert.equal(probe(commandResult({ stdout: `"${WIN_IMAGE}","5150","Console","1","1 K"\r\n"${WIN_IMAGE}","4321","Console","1","1 K"\r\n` })).state, 'running')
+  // A clean listing without rows, an INFO line or unparseable rows mean stopped.
+  for (const empty of [
+    commandResult({ stdout: '' }),
+    tasklistEmpty(),
+    commandResult({ stdout: 'not csv at all\r\n' }),
+    commandResult({ stdout: `"${WIN_IMAGE}","not-a-pid","Console","1","1 K"\r\n` }),
+  ]) {
+    assert.equal(probe(empty).state, 'stopped', JSON.stringify(empty.stdout))
+  }
+  // Every unreadable probe is unknown, never stopped.
+  for (const failure of [
+    commandResult({ timedOut: true }),
+    commandResult({ status: null, errorCode: 'ENOENT' }),
+    commandResult({ status: 1, stdout: 'ERROR: Invalid argument/option\r\n' }),
+    commandResult({ status: null }),
+  ]) {
+    assert.equal(probe(failure).state, 'unknown', JSON.stringify(failure))
+  }
+  // Without a SystemRoot tasklist.exe the bare tool name is used.
+  assert.equal(probe(tasklistRunning(5150), { env: {}, exists: () => false }).calls[0].file, 'tasklist')
+  // No launch target and no execPath: no probe can be built.
+  const unbuildable = probe(tasklistRunning(5150), { launchExec: '', execPath: '' })
+  assert.equal(unbuildable.state, 'unknown')
+  assert.deepEqual(unbuildable.calls, [])
+})
+
+test('probeAppLiveness matches the Linux app with pgrep -f and fails closed on probe errors', () => {
+  const probe = (result, options = {}) => {
+    const calls = []
+    const state = probeAppLiveness('linux', {
+      env: {},
+      launchExec: LINUX_APP,
+      excludePids: new Set([4321]),
+      exec: (file, args, execOptions) => {
+        calls.push({ file, args, timeoutMs: execOptions.timeoutMs })
+        return result
+      },
+      ...options,
+    })
+    return { state, calls }
+  }
+  const running = probe(commandResult({ stdout: '951\n' }))
+  assert.equal(running.state, 'running')
+  assert.deepEqual(running.calls, [{
+    file: 'pgrep',
+    args: ['-f', LINUX_APP],
+    timeoutMs: PLATFORM_COMMAND_TIMEOUT_MS,
+  }])
+  // The helper itself, its ancestors and the old main process never count.
+  assert.equal(probe(commandResult({ stdout: `${process.pid}\n4321\n` })).state, 'stopped')
+  assert.equal(probe(commandResult({ status: 1, stdout: '' })).state, 'stopped')
+  assert.equal(probe(commandResult({ stdout: '951\nnot-a-pid\n' })).state, 'running')
+  for (const failure of [
+    commandResult({ timedOut: true }),
+    commandResult({ status: null, errorCode: 'ENOENT' }),
+    commandResult({ status: 2 }),
+  ]) {
+    assert.equal(probe(failure).state, 'unknown', JSON.stringify(failure))
+  }
+  // Regex metacharacters in the path reach pgrep as a literal pattern.
+  const dotted = '/opt/DeepSeek.Harness/bin/deepseek-harness'
+  assert.deepEqual(probe(commandResult({ stdout: '951\n' }), { launchExec: dotted }).calls[0].args, [
+    '-f',
+    '/opt/DeepSeek\\.Harness/bin/deepseek-harness',
+  ])
+  // An AppImage start gets a fresh mount directory, so the inherited APPDIR
+  // never matches: no probe is built, with or without it.
+  const appImage = '/home/user/Apps/EasyDSH-0.11.13.AppImage'
+  const appDir = probe(commandResult({ stdout: '951\n' }), {
+    env: { APPIMAGE: appImage, APPDIR: '/tmp/.mount_EasyDSabcd' },
+    launchExec: appImage,
+  })
+  assert.equal(appDir.state, 'unknown')
+  assert.deepEqual(appDir.calls, [])
+  // Without APPDIR an AppImage start cannot be verified either.
+  const unverifiable = probe(commandResult({ stdout: '951\n' }), { env: { APPIMAGE: appImage }, launchExec: appImage })
+  assert.equal(unverifiable.state, 'unknown')
+  assert.deepEqual(unverifiable.calls, [])
+})
+
+test('waitForAppLaunch caps the verification window by wall clock and reports unreadable probes', () => {
+  let clock = 0
+  const probes = []
+  const state = waitForAppLaunch('win32', {
+    env: { SystemRoot: WIN_ROOT },
+    exists: () => true,
+    launchExec: WIN_APP,
+    excludePids: new Set(),
+    sleep: () => {},
+    now: () => {
+      clock += 2_000
+      return clock
+    },
+    exec: (file, args) => {
+      probes.push({ file, args })
+      return commandResult({ timedOut: true })
+    },
+  })
+  assert.equal(state, 'unknown')
+  assert.deepEqual(probes[0], { file: WIN_TASKLIST, args: ['/FI', `IMAGENAME eq ${WIN_IMAGE}`, '/FO', 'CSV', '/NH'] })
+  // 20 s budget at 2 s clock steps: a handful of probes, not the full 80 ticks.
+  assert.ok(probes.length <= 12, `verification stopped on the wall clock (${probes.length} probes)`)
+
+  // A running app ends the wait on the very first probe.
+  let ticks = 0
+  const confirmed = waitForAppLaunch('linux', {
+    env: {},
+    launchExec: LINUX_APP,
+    excludePids: new Set(),
+    sleep: () => {},
+    now: () => 1000,
+    exec: () => {
+      ticks += 1
+      return commandResult({ stdout: '951\n' })
+    },
+  })
+  assert.equal(confirmed, 'running')
+  assert.equal(ticks, 1)
 })
 
 test('relaunch failures report open-failed without throwing', () => {
@@ -1639,6 +2025,7 @@ test('a busy marker written by a previous boot is never trusted', async () => {
       stdout: () => {},
       stderr: (line) => stderr.push(line),
       writeStatus: () => {},
+      writeSummary: () => {},
       spawn: () => ({ pid: 1, unref() {} }),
     })
     assert.equal(code, 1)
@@ -1660,7 +2047,10 @@ test('a spawn that emits error asynchronously never crashes and reports open-fai
       return this
     },
   }
-  const { exec } = platformExec({ kill: () => commandResult({ status: 1 }) })
+  const { exec } = platformExec({
+    kill: () => commandResult({ status: 1 }),
+    pgrep: () => commandResult({ stdout: '951\n' }),
+  })
   const result = run({
     platform: 'linux',
     env: { EASYDSH_RESTART_PID: '908', EASYDSH_RESTART_APP: LINUX_APP },
@@ -1683,7 +2073,9 @@ test('a spawn that emits error asynchronously never crashes and reports open-fai
 test('the helper updates packages before a Windows restart and a failed update never restarts', () => {
   const updateSuccess = platformExec({
     update: () => commandResult(),
-    tasklist: () => tasklistEmpty(),
+    // The old PID is gone; the image-name listing after the relaunch shows the
+    // freshly started app.
+    tasklist: (args) => (args[1] === 'PID eq 556' ? tasklistEmpty() : tasklistRunning(5150)),
   })
   const restarted = run({
     platform: 'win32',
@@ -1711,6 +2103,11 @@ test('the helper updates packages before a Windows restart and a failed update n
     args: ['/FI', 'PID eq 556', '/NH'],
     timeoutMs: PLATFORM_COMMAND_TIMEOUT_MS,
   })
+  assert.deepEqual(updateSuccess.calls[2], {
+    file: 'tasklist',
+    args: ['/FI', `IMAGENAME eq ${basename(APP_NODE)}`, '/FO', 'CSV', '/NH'],
+    timeoutMs: PLATFORM_COMMAND_TIMEOUT_MS,
+  }, 'the relaunch is verified before done is reported')
   assert.equal(restarted.spawns.length, 1)
   assert.deepEqual(restarted.statuses.map((status) => status.phase), ['updating', 'restarting', 'done'])
 
@@ -1936,6 +2333,88 @@ test('writeRestartStatus writes an atomic 0o600 status file with no paths or out
     assert.equal(RESTART_LOG_FILENAME, 'easydsh-restart.log')
   } finally {
     await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('buildRestartSummary keeps only the boot-independent whitelist', () => {
+  assert.equal(RESTART_LAST_FILENAME, 'easydsh-restart-last.json')
+  assert.deepEqual(buildRestartSummary({ phase: 'failed', code: 'open-failed', startedAt: 10, finishedAt: 20 }), {
+    phase: 'failed',
+    code: 'open-failed',
+    startedAt: 10,
+    finishedAt: 20,
+  })
+  // A summary never carries a boot id, a path or helper output.
+  assert.deepEqual(buildRestartSummary({
+    phase: 'done',
+    bootId: 'boot-9',
+    startedAt: 10,
+    finishedAt: 20,
+    log: '/Users/alice/easydsh-restart.log',
+    output: 'ERR_PNPM_NO_MATCHING_VERSION',
+  }), { phase: 'done', startedAt: 10, finishedAt: 20 })
+  // An in-flight report has no finish time yet; a non-finite one is dropped.
+  assert.deepEqual(buildRestartSummary({ phase: 'restarting', startedAt: 10, finishedAt: Number.NaN }), {
+    phase: 'restarting',
+    startedAt: 10,
+  })
+  // Unknown phases and codes fall back to the fixed enums, never to free text.
+  assert.deepEqual(buildRestartSummary({ phase: 'nonsense', code: 'rm -rf /Users/alice', startedAt: '10' }), { phase: 'failed' })
+  assert.equal(buildRestartSummary({ phase: 'failed', code: 'busy-again' }).code, 'busy-again')
+})
+
+test('writeRestartSummary writes an atomic 0o600 summary file with no paths', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'easydsh-last-restart-'))
+  try {
+    const target = join(dir, RESTART_LAST_FILENAME)
+    assert.equal(writeRestartSummary(dir, buildRestartSummary({ phase: 'restarting', startedAt: 1 })), true)
+    await chmodAsync(target, 0o644)
+    assert.equal(writeRestartSummary(dir, buildRestartSummary({
+      phase: 'failed',
+      code: 'quit-timeout',
+      startedAt: 100,
+      finishedAt: 200,
+    })), true)
+    assert.equal((await stat(target)).mode & 0o777, 0o600)
+    const text = await readFile(target, 'utf8')
+    assert.deepEqual(JSON.parse(text), { phase: 'failed', code: 'quit-timeout', startedAt: 100, finishedAt: 200 })
+    assert.equal(text.includes(dir), false, 'the summary must not contain absolute paths')
+    assert.deepEqual((await readdir(dir)).filter((name) => name !== RESTART_LAST_FILENAME), [], 'no temp file is left behind')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('every reported phase also writes the boot-independent last-restart summary', () => {
+  let probes = 0
+  const { exec } = recorder({
+    probe: () => {
+      probes += 1
+      // 1: DSH runs, 2: it exited, 3: the relaunch is confirmed running.
+      return osascriptResult({ stdout: probes === 2 ? 'false\n' : 'true\n' })
+    },
+  })
+  const result = run({
+    platform: 'darwin',
+    env: { DSH_DESKTOP_NODE_EXECUTABLE: APP_NODE, EASYDSH_RESTART_BOOT_ID: 'boot-9' },
+    execPath: '/usr/bin/node',
+    exists: appExists,
+    now: () => 1000,
+    exec,
+  })
+  assert.equal(result.code, 0)
+  assert.deepEqual(result.statuses, [
+    { bootId: 'boot-9', phase: 'restarting', startedAt: 1000 },
+    { bootId: 'boot-9', phase: 'done', startedAt: 1000, finishedAt: 1000 },
+  ])
+  // Same whitelist side by side, without the boot id and never a path.
+  assert.deepEqual(result.summaries, [
+    { phase: 'restarting', startedAt: 1000 },
+    { phase: 'done', startedAt: 1000, finishedAt: 1000 },
+  ])
+  for (const summary of result.summaries) {
+    assert.equal(Object.hasOwn(summary, 'bootId'), false)
+    assert.equal(JSON.stringify(summary).includes('/'), false)
   }
 })
 
@@ -2189,6 +2668,7 @@ test('the helper reads the real busy marker file from the profile directory', as
       cwd: dir,
       exec: (file, args) => {
         if (args[0] === '-0') return commandResult({ status: running ? 0 : 1 })
+        if (file === 'pgrep') return commandResult({ stdout: '951\n' })
         signals.push(args[0])
         return commandResult()
       },
@@ -2200,6 +2680,7 @@ test('the helper reads the real busy marker file from the profile directory', as
       stdout: () => {},
       stderr: (line) => stderr.push(line),
       writeStatus: (payload) => statuses.push(payload),
+      writeSummary: () => {},
       now: () => 20_000,
     })
     // DSH is not running and the marker is a fresh idle one: DSH is opened.

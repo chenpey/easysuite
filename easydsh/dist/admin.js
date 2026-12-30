@@ -1226,6 +1226,7 @@ var PNPM_JS_ENTRY_RE = /^pnpm(?:[-.]?\w+)?\.(?:c?js|mjs)$/iu;
 var RESTART_LOG_FILENAME = "easydsh-restart.log";
 var RESTART_STATUS_FILENAME = "easydsh-restart-status.json";
 var RESTART_BUSY_FILENAME = "easydsh-restart-busy.json";
+var RESTART_LAST_FILENAME = "easydsh-restart-last.json";
 var RESTART_STATUS_PHASES = ["updating", "restarting", "done", "failed"];
 var RESTART_STATUS_CODES = ["update-failed", "pnpm-missing", "automation-denied", "quit-timeout", "open-failed", "busy-again", "unknown"];
 var RESTART_BUSY_STATES = ["idle", "busy", "unknown"];
@@ -1518,6 +1519,25 @@ function sanitizeRestartStatus(raw, bootId) {
   if (!RESTART_STATUS_PHASES.includes(raw.phase)) return null;
   const code = typeof raw.code === "string" && RESTART_STATUS_CODES.includes(raw.code) ? raw.code : null;
   return { phase: raw.phase, code };
+}
+function sanitizeRestartSummary(raw) {
+  if (!isRecord(raw)) return null;
+  if (!RESTART_STATUS_PHASES.includes(raw.phase)) return null;
+  if (!Number.isFinite(raw.startedAt)) return null;
+  const summary = { phase: raw.phase, startedAt: raw.startedAt };
+  if (typeof raw.code === "string" && RESTART_STATUS_CODES.includes(raw.code)) summary.code = raw.code;
+  if (Number.isFinite(raw.finishedAt)) summary.finishedAt = raw.finishedAt;
+  return summary;
+}
+function readRestartSummary(profileDir, readFile = defaultReadText) {
+  if (typeof profileDir !== "string" || profileDir === "") return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(readFile(join2(profileDir, RESTART_LAST_FILENAME)));
+  } catch {
+    return null;
+  }
+  return sanitizeRestartSummary(parsed);
 }
 
 // src/update-check.js
@@ -1847,6 +1867,7 @@ function describeMaintenance(options = {}) {
     readRestartStatusFile(profileDir, readFile),
     BOOT_ID
   );
+  const lastRestart = readRestartSummary(profileDir, readFile);
   const packages = listOwnedPackages(profileDir, {
     ...typeof opts.exists === "function" ? { exists: opts.exists } : {},
     ...readFile === void 0 ? {} : { readFile }
@@ -1856,6 +1877,7 @@ function describeMaintenance(options = {}) {
     platformCanRestart: RESTART_PLATFORMS.includes(platform),
     bootId: BOOT_ID,
     restart,
+    lastRestart,
     packages
   };
 }

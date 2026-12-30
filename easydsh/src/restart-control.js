@@ -7,7 +7,8 @@
  * - profile-directory and helper-script resolution that survives a pnpm update
  *   pruning the old `.pnpm` store,
  * - the profile dependency scan behind `GET /easydsh/api/maintenance`,
- * - status-file reading and whitelist sanitizing for the maintenance/config APIs.
+ * - status-file and last-restart summary reading with whitelist sanitizing for
+ *   the maintenance/config APIs.
  *
  * Pure Node built-ins and constants from `scripts/lifecycle-core.mjs` only, so
  * the admin Host bundle can inline it without Cordis or Host imports.
@@ -18,6 +19,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   isPackageName,
+  RESTART_LAST_FILENAME,
   RESTART_STATUS_CODES,
   RESTART_STATUS_FILENAME,
   RESTART_STATUS_PHASES,
@@ -290,4 +292,40 @@ export function sanitizeRestartStatus(raw, bootId) {
   if (!RESTART_STATUS_PHASES.includes(raw.phase)) return null
   const code = typeof raw.code === 'string' && RESTART_STATUS_CODES.includes(raw.code) ? raw.code : null
   return { phase: raw.phase, code }
+}
+
+/**
+ * Whitelist the boot-independent last-restart summary: a fixed phase, one of
+ * the fixed failure codes when present, and a finite `startedAt`. Anything else
+ * in the file (a boot id, a path, output) is dropped. A record without
+ * `startedAt` is damaged and reported as null, while a missing `finishedAt`
+ * keeps the unfinished phase — that is what an interrupted restart leaves.
+ * @returns `{ phase, code?, startedAt, finishedAt? }` or null.
+ */
+export function sanitizeRestartSummary(raw) {
+  if (!isRecord(raw)) return null
+  if (!RESTART_STATUS_PHASES.includes(raw.phase)) return null
+  // `finishedAt` is absent when the helper was interrupted mid-restart: the
+  // summary then still reports the unfinished phase so the next visit can say so.
+  if (!Number.isFinite(raw.startedAt)) return null
+  const summary = { phase: raw.phase, startedAt: raw.startedAt }
+  if (typeof raw.code === 'string' && RESTART_STATUS_CODES.includes(raw.code)) summary.code = raw.code
+  if (Number.isFinite(raw.finishedAt)) summary.finishedAt = raw.finishedAt
+  return summary
+}
+
+/**
+ * Read the helper's last-restart summary (`easydsh-restart-last.json`), which
+ * is not scoped to a Host boot: a missing, unreadable or damaged file is null.
+ * @returns `{ phase, code?, startedAt, finishedAt? }` or null.
+ */
+export function readRestartSummary(profileDir, readFile = defaultReadText) {
+  if (typeof profileDir !== 'string' || profileDir === '') return null
+  let parsed
+  try {
+    parsed = JSON.parse(readFile(join(profileDir, RESTART_LAST_FILENAME)))
+  } catch {
+    return null
+  }
+  return sanitizeRestartSummary(parsed)
 }

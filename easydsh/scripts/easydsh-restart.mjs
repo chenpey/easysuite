@@ -12,7 +12,9 @@ const SPAWNED = typeof process.env.EASYDSH_RESTART_BOOT_ID === 'string' && proce
 try {
   process.exitCode = runRestart(process.argv.slice(2), {
     mode: MODE,
-    ...(SPAWNED ? {} : { writeStatus: () => {} }),
+    // A terminal run writes neither the boot-scoped status file nor the
+    // boot-independent last-restart summary.
+    ...(SPAWNED ? {} : { writeStatus: () => {}, writeSummary: () => {} }),
   })
 } catch (error) {
   console.error(`easydsh-restart: ${error instanceof Error ? error.message : String(error)}`)

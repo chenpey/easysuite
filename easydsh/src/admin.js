@@ -36,6 +36,7 @@ import {
   listOwnedPackages,
   probeDshBusy,
   readRestartStatusFile,
+  readRestartSummary,
   releaseRestartLock,
   resolveHelperScript,
   resolveProfileDir,
@@ -378,8 +379,11 @@ function restartProfileDirFromOptions(options) {
 
 /**
  * Read the global maintenance panel state: whether this platform can restart
- * DSH at all, this boot's helper status (other boots are never shown) and the
- * profile's own `github:chenpey/...` plugin dependencies that can be updated.
+ * DSH at all, this boot's helper status (other boots are never shown), the
+ * boot-independent outcome of the last restart (so a new Host process can still
+ * explain a restart that never finished) and the profile's own
+ * `github:chenpey/...` plugin dependencies that can be updated. No field ever
+ * carries a path.
  */
 function describeMaintenance(options = {}) {
   const opts = isRecord(options) ? options : {}
@@ -390,6 +394,7 @@ function describeMaintenance(options = {}) {
     readRestartStatusFile(profileDir, readFile),
     BOOT_ID,
   )
+  const lastRestart = readRestartSummary(profileDir, readFile)
   const packages = listOwnedPackages(profileDir, {
     ...(typeof opts.exists === 'function' ? { exists: opts.exists } : {}),
     ...(readFile === undefined ? {} : { readFile }),
@@ -399,6 +404,7 @@ function describeMaintenance(options = {}) {
     platformCanRestart: RESTART_PLATFORMS.includes(platform),
     bootId: BOOT_ID,
     restart,
+    lastRestart,
     packages,
   }
 }
@@ -1336,10 +1342,11 @@ function restartAppPidFromOptions(options) {
 /**
  * Accept a global-maintenance restart request and start the detached helper.
  * Responds 202 immediately: the helper performs the optional single
- * `pnpm update <names...>` and the restart, reporting its phase
- * through `easydsh-restart-status.json` (read back by the maintenance/config
- * APIs for the current boot only). Allowed for local and Cloudflare-remote
- * owners alike, on macOS, Windows and Linux.
+ * `pnpm update <names...>` and the restart, reporting its phase through
+ * `easydsh-restart-status.json` (read back by the maintenance/config APIs for
+ * the current boot only) and its outcome through the boot-independent
+ * `easydsh-restart-last.json` (read back by the maintenance API). Allowed for
+ * local and Cloudflare-remote owners alike, on macOS, Windows and Linux.
  *
  * Body forms:
  * - `{ mode: 'restart' }`: only restart DSH.

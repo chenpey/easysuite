@@ -166,6 +166,7 @@ test('browser module id, bundle settings slot key, locale namespace and API rout
   assert.match(client, /const PROVISION_API = 'easydsh\/api\/provision'/)
   assert.match(client, /const CLEANUP_API = 'easydsh\/api\/cleanup'/)
   assert.match(client, /const UPDATE_API = 'easydsh\/api\/update'/)
+  assert.match(client, /const PLUGINS_API = 'easydsh\/api\/plugins'/)
   assert.match(client, /const DELETE_SESSION_API = 'easydsh\/api\/sessions\/delete'/)
   assert.doesNotMatch(client, /settings\.section|MaintenanceSettings|MAINTENANCE_API|RESTART_API|PACKAGE_UPDATES_API/, 'global Restart & update settings section is gone')
   assert.doesNotMatch(client, /sectionLifecycle|lifecycleHint|cfr-lifecycle-heading|restartMacOnly/, 'the bundle Settings tab lifecycle section is gone')
@@ -250,7 +251,7 @@ test('dist artifacts match src, carry the EasyDSH banner and never contain stale
 })
 
 test('runtime sources remove all old plugin branding and legacy resource names', async () => {
-  for (const file of ['index.js', 'admin.js', 'client.js', 'cloudflare.js', 'cloudflared-env.js', 'cloudflared.js', 'config.js', 'errors.js', 'jwt.js', 'peers.js', 'trust-probe.js', 'access-login-retry.js', 'update-check.js']) {
+  for (const file of ['index.js', 'admin.js', 'client.js', 'cloudflare.js', 'cloudflared-env.js', 'cloudflared.js', 'config.js', 'errors.js', 'jwt.js', 'owned-plugins.js', 'peers.js', 'trust-probe.js', 'access-login-retry.js', 'update-check.js']) {
     const source = await read(`src/${file}`)
     for (const stale of ['@local/dsh-pi', 'DSH-Pi', 'dsh-pi', 'DSH-Remote', 'dsh-remote', 'dshRemote', 'LEGACY_DISPLAY_NAMES', 'LEGACY_SHARED_TUNNEL_NAMES']) {
       assert.equal(source.includes(stale), false, `${file} still references ${stale}`)

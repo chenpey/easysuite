@@ -7,6 +7,20 @@ import { fileURLToPath } from 'node:url'
 
 export const PACKAGE_NAME = 'easydsh'
 
+/** Longest valid npm package name (the registry's own limit). */
+const MAX_PACKAGE_NAME_LENGTH = 214
+/** Plain or scoped npm package name; also keeps `name` usable as a single argv token. */
+const PACKAGE_NAME_RE = /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/iu
+
+/**
+ * Whether `value` is a syntactically valid npm package name.
+ * The HTTP entry validates a requested update target once with this before it
+ * reaches `pnpm update <name>` as a single argv token; downstream code trusts it.
+ */
+export function isPackageName(value) {
+  return typeof value === 'string' && value.length <= MAX_PACKAGE_NAME_LENGTH && PACKAGE_NAME_RE.test(value)
+}
+
 /** `npm_execpath` basenames that are a pnpm JS entry runnable through node. */
 export const PNPM_JS_ENTRY_RE = /^pnpm(?:[-.]?\w+)?\.(?:c?js|mjs)$/iu
 
@@ -294,26 +308,38 @@ function killProcessTree(child, signal, { platform = process.platform, kill = pr
 }
 
 /**
- * Run `pnpm update easydsh` asynchronously inside the DSH Host without blocking
- * the event loop. Returns `{ ok: true, before, after }` or
+ * Run `pnpm update <packageName>` asynchronously inside the DSH Host without
+ * blocking the event loop. Returns `{ ok: true, before, after }` or
  * `{ ok: false, code, detail }`.
+ *
+ * `packageName` is a single already-validated npm package name (single trust
+ * boundary: the admin HTTP entry validates it with `isPackageName` and against
+ * the profile's owned-plugin allowlist); this runner trusts it and never
+ * re-checks syntax or the allowlist.
  */
 export function runPnpmUpdateAsync({
   cwd,
   env = process.env,
   execPath = process.execPath,
   pnpmPath,
+  packageName = PACKAGE_NAME,
   timeoutMs = UPDATE_TIMEOUT_MS,
   killGraceMs = 3_000,
   killSettleMs = 5_000,
   platform = process.platform,
   kill = process.kill,
   spawn = spawnProcess,
-  readVersion = readInstalledVersion,
+  readVersion,
 } = {}) {
   const override = typeof env?.DSH_DESKTOP_NODE_EXECUTABLE === 'string' ? env.DSH_DESKTOP_NODE_EXECUTABLE.trim() : ''
   const nodeExec = override !== '' ? override : execPath
-  const before = readVersion(cwd)
+  // A caller-supplied reader receives the target name too, so one injected
+  // reader can serve any package; the default reads the installed version of
+  // exactly the package being updated.
+  const readInstalled = typeof readVersion === 'function'
+    ? (dir) => readVersion(dir, packageName)
+    : (dir) => readInstalledPackageVersion(dir, packageName)
+  const before = readInstalled(cwd)
   return new Promise((resolvePromise) => {
     let settled = false
     let timedOut = false
@@ -337,7 +363,7 @@ export function runPnpmUpdateAsync({
     }
     let child
     try {
-      child = spawn(nodeExec, [pnpmPath, 'update', PACKAGE_NAME], {
+      child = spawn(nodeExec, [pnpmPath, 'update', packageName], {
         cwd,
         env: sanitizePnpmEnv(env, { nodeExec }),
         detached: platform !== 'win32',
@@ -406,7 +432,7 @@ export function runPnpmUpdateAsync({
         })
         return
       }
-      const after = readVersion(cwd)
+      const after = readInstalled(cwd)
       finish({ ok: true, before, after })
     })
   })

@@ -7,6 +7,7 @@ const CONFIG_URL = 'easydsh/api/config'
 const PROVISION_URL = 'easydsh/api/provision'
 const CLEANUP_URL = 'easydsh/api/cleanup'
 const UPDATE_URL = 'easydsh/api/update'
+const PLUGINS_URL = 'easydsh/api/plugins'
 function createElement(type, props, ...children) {
   const nextProps = { ...(props ?? {}) }
   if (children.length === 1) nextProps.children = children[0]
@@ -44,6 +45,53 @@ function findElement(node, predicate) {
     return findElement(children, predicate)
   }
   return undefined
+}
+function findAllElements(node, predicate, found = []) {
+  if (node === null || node === undefined || typeof node !== 'object') return found
+  if (Array.isArray(node)) {
+    for (const child of node) findAllElements(child, predicate, found)
+    return found
+  }
+  if (typeof node.type === 'function') return findAllElements(node.type(node.props), predicate, found)
+  if (predicate(node)) found.push(node)
+  const children = node.props?.children
+  if (Array.isArray(children)) {
+    for (const child of children) findAllElements(child, predicate, found)
+  } else {
+    findAllElements(children, predicate, found)
+  }
+  return found
+}
+function pluginEntry(name, version, latest) {
+  return { name, version, spec: `github:chenpey/${name}`, latest, hasUpdate: typeof latest === 'string' && latest !== version }
+}
+function pluginList(plugins) {
+  return async () => jsonResponse({ ok: true, checkedAt: 0, plugins })
+}
+function pluginRows(page) {
+  return findAllElements(page.tree, (node) => node.props?.className === 'cfr-plugin-row').map((row) => ({
+    name: findElement(row, (node) => node.props?.className === 'cfr-plugin-name')?.props.children,
+    versions: findElement(row, (node) => node.props?.className === 'cfr-plugin-versions')?.props.children,
+    button: findElement(row, (node) => node.type === 'button'),
+    notice: findElement(row, (node) => node.type === 'p' && String(node.props?.className ?? '').includes('cfr-notice')),
+  }))
+}
+function pluginRow(page, name) {
+  const row = pluginRows(page).find((item) => item.name === name)
+  assert.ok(row, `the settings page renders the ${name} plugin row`)
+  return row
+}
+async function clickPluginRow(page, name) {
+  const row = pluginRow(page, name)
+  assert.ok(row.button, `the ${name} row renders its update button`)
+  row.button.props.onClick()
+  await page.settle()
+}
+function noticesOf(page) {
+  return findAllElements(page.tree, (node) => node.type === 'p' && String(node.props?.className ?? '').includes('cfr-notice'))
+}
+function sectionTitles(page) {
+  return findAllElements(page.tree, (node) => node.type === 'h4' && node.props?.className === 'cfr-section-title').map((node) => node.props.children)
 }
 function deferred() {
   let resolve, reject
@@ -166,6 +214,10 @@ async function mountSettings(server, options = {}) {
     if (method === 'GET' && url === UPDATE_URL) {
       if (options.updateResponse !== undefined) return options.updateResponse(url, init)
       return jsonResponse({ ok: false, error: 'test stop' }, 400)
+    }
+    if (method === 'GET' && url === PLUGINS_URL) {
+      if (options.pluginsResponse !== undefined) return options.pluginsResponse(url, init)
+      return jsonResponse({ ok: true, checkedAt: 0, plugins: [] })
     }
     if (options.postResponse !== undefined) return options.postResponse(url, init)
     return jsonResponse({ ok: false, error: 'test stop' }, 400)
@@ -1916,6 +1968,344 @@ test('unmounting while waiting for plugin reload cancels the pending poll timer'
   assert.equal(page.pendingTimers().length, 1)
   page.unmount()
   assert.deepEqual(page.pendingTimers(), [])
+})
+
+test('the self-authored plugins section shows only installed editable plugins and stays silent on list failures', async () => {
+  const zh = (await mountSettings(serverState(), { useDictionary: true, locale: 'zh' })).dictionaries.zh
+  const baseTitles = [zh.sectionGuide, zh.sectionAuto, zh.sectionCleanup]
+  const hiddenCases = [
+    { label: 'empty list', response: undefined },
+    { label: 'EasyDSH only', response: pluginList([pluginEntry('easydsh', '0.15.0', '0.15.0')]) },
+    { label: 'list check failed', response: async () => jsonResponse({ ok: false, code: 'update-unavailable', error: '服务端原始说明' }, 503) },
+    { label: 'non-object plugins', response: async () => jsonResponse({ ok: true, checkedAt: 0, plugins: 'nope' }) },
+    { label: 'row without a package spec', response: async () => jsonResponse({ ok: true, checkedAt: 0, plugins: [{ name: 'easydev', version: '0.4.0', latest: '0.5.0' }] }) },
+    { label: 'row with a non-string version', response: pluginList([pluginEntry('easydev', '0.4.0', '0.5.0'), { name: 'easyfoo', version: 3, spec: 'github:chenpey/easyfoo', latest: null }]) },
+    { label: 'non-JSON answer', response: async () => nonJsonResponse(502) },
+    { label: 'network failure', response: async () => { throw new Error('offline') } },
+  ]
+  for (const scenario of hiddenCases) {
+    const page = await mountSettings(serverState(), {
+      useDictionary: true,
+      locale: 'zh',
+      ...(scenario.response === undefined ? {} : { pluginsResponse: scenario.response }),
+    })
+    assert.equal(page.fetchCalls.filter((call) => call.url === PLUGINS_URL).length, 1, scenario.label)
+    assert.equal(findElement(page.tree, (node) => node.props?.id === 'cfr-owned-plugins-heading'), undefined, scenario.label)
+    assert.deepEqual(sectionTitles(page), baseTitles, scenario.label)
+    assert.deepEqual(noticesOf(page), [], `${scenario.label}: no global banner or notice surfaces`)
+    assert.ok(hostnameInput(page), scenario.label)
+  }
+
+  const page = await mountSettings(serverState(), {
+    useDictionary: true,
+    locale: 'zh',
+    pluginsResponse: pluginList([
+      pluginEntry('easydsh', '0.15.0', '0.15.0'),
+      pluginEntry('easydev', '0.4.0', '0.5.0'),
+      pluginEntry('easyfoo', '0.1.0', null),
+    ]),
+  })
+  const dict = page.dictionaries.zh
+  assert.deepEqual(sectionTitles(page), [...baseTitles, dict.sectionOwnedPlugins])
+  assert.deepEqual(
+    findAllElements(page.tree, (node) => node.type === 'section').map((node) => node.props['aria-labelledby']),
+    ['cfr-guide-heading', 'cfr-auto-heading', 'cfr-cleanup-heading', 'cfr-owned-plugins-heading'],
+    'the owned plugins section sits below Disable & cleanup',
+  )
+  assert.equal(findElement(page.tree, (node) => node.props?.id === 'cfr-owned-plugins-heading').props.children, dict.sectionOwnedPlugins)
+  const rows = pluginRows(page)
+  assert.deepEqual(rows.map((row) => row.name), ['easydev', 'easyfoo'], 'EasyDSH stays with the top update banner')
+  assert.equal(rows[0].versions, `${dict.ownedPluginInstalled} 0.4.0 · ${dict.ownedPluginLatest} 0.5.0`)
+  assert.equal(rows[1].versions, `${dict.ownedPluginInstalled} 0.1.0 · ${dict.ownedPluginLatest} ${dict.ownedPluginVersionUnknown}`)
+  assert.equal(rows[0].button.props.children, dict.ownedPluginUpdateAction)
+  assert.equal(rows[0].button.props.disabled, false)
+  assert.equal(rows[1].button.props.disabled, false)
+  assert.deepEqual(noticesOf(page), [])
+  const listGets = page.fetchCalls.filter((call) => call.url === PLUGINS_URL)
+  assert.equal(listGets.length, 1)
+  assert.equal(listGets[0].method, 'GET')
+  assert.equal(listGets[0].credentials, 'same-origin')
+  assert.equal(listGets[0].cache, 'no-store')
+
+  const en = await mountSettings(serverState(), {
+    useDictionary: true,
+    locale: 'en',
+    pluginsResponse: pluginList([pluginEntry('easydsh', '0.15.0', '0.15.0'), pluginEntry('easydev', '0.4.0', '0.5.0')]),
+  })
+  assert.equal(pluginRow(en, 'easydev').versions, 'Installed 0.4.0 · Latest 0.5.0')
+  assert.equal(pluginRow(en, 'easydev').button.props.children, 'Update and reload')
+})
+
+test('a plugin row update converges on pluginUpdates[name], bumps its own version and never reloads the whole page', async () => {
+  let reloads = 0
+  let listFails = false
+  let pluginUpdates = {}
+  let reloadStatus = null
+  const pluginsResponse = async () => (listFails
+    ? jsonResponse({ ok: false, code: 'update-unavailable', error: 'list unavailable' }, 503)
+    : jsonResponse({ ok: true, checkedAt: 0, plugins: [pluginEntry('easydsh', '0.15.0', '0.15.0'), pluginEntry('easydev', '0.4.0', '0.5.0'), pluginEntry('easyfoo', '0.1.0', null)] }))
+  const page = await mountSettings(serverState({ bootId: 'boot-1' }), {
+    useDictionary: true,
+    locale: 'zh',
+    location: { reload() { reloads += 1 } },
+    pluginsResponse,
+    getResponse: async () => jsonResponse({ ...serverState({ bootId: 'boot-1' }), reloadStatus, pluginUpdates }),
+    postResponse: async (url, init) => {
+      assert.equal(url, UPDATE_URL)
+      const body = JSON.parse(init.body)
+      if (body.name === 'easyfoo') return jsonResponse({ ok: true, name: 'easyfoo', status: 'up-to-date', before: '0.1.0', after: '0.1.0', bootId: 'boot-1' }, 200)
+      return jsonResponse({ ok: true, name: body.name, status: 'reloading', before: '0.4.0', after: '0.5.0', bootId: 'boot-1' }, 202)
+    },
+  })
+  const zh = page.dictionaries.zh
+  const listGets = () => page.fetchCalls.filter((call) => call.url === PLUGINS_URL).length
+  assert.equal(listGets(), 1)
+
+  await clickPluginRow(page, 'easydev')
+  const posts = page.fetchCalls.filter((call) => call.method === 'POST')
+  assert.deepEqual(posts.map((call) => call.url), [UPDATE_URL])
+  assert.deepEqual(posts[0].body, { name: 'easydev' }, 'the row posts its own package name')
+  assert.equal(pluginRow(page, 'easydev').button.props.disabled, true)
+  assert.equal(pluginRow(page, 'easydev').button.props.children, zh.reloadingPlugin)
+  assert.equal(pluginRow(page, 'easyfoo').button.props.disabled, true, 'the single-flight lock covers every row')
+  assert.equal(pluginRow(page, 'easyfoo').button.props.children, zh.ownedPluginUpdateAction)
+  assert.equal(pluginRow(page, 'easydev').notice.props.role, 'status')
+  assert.equal(pluginRow(page, 'easydev').notice.props.children, zh.reloadingPlugin)
+  assert.equal(pluginRow(page, 'easyfoo').notice, undefined)
+  assert.equal(reloads, 0)
+  assert.deepEqual(page.pendingTimers().map((timer) => timer.ms), [1000])
+
+  // A still reloading row keeps polling; a terminal EasyDSH reloadStatus and
+  // another package's terminal state never converge this row.
+  reloadStatus = { phase: 'reloaded', sourceBootId: 'boot-1' }
+  pluginUpdates = { easydev: { phase: 'reloading', sourceBootId: 'boot-1' } }
+  await page.fireTimer(page.pendingTimers()[0].id)
+  assert.equal(pluginRow(page, 'easydev').button.props.children, zh.reloadingPlugin)
+  assert.equal(reloads, 0)
+  pluginUpdates = { easyfoo: { phase: 'reloaded', sourceBootId: 'boot-1' } }
+  await page.fireTimer(page.pendingTimers()[0].id)
+  assert.equal(page.pendingTimers().length, 1, 'another package status keeps this row polling')
+  assert.equal(pluginRow(page, 'easydev').button.props.children, zh.reloadingPlugin)
+  assert.equal(pluginRow(page, 'easyfoo').notice, undefined)
+  assert.equal(reloads, 0, 'the EasyDSH reloadStatus never decides a plugin row')
+
+  // Terminal reloaded: the row takes status.after, refetches the list silently
+  // and keeps its local version when that refetch cannot be adopted.
+  listFails = true
+  pluginUpdates = { easydev: { phase: 'reloaded', sourceBootId: 'boot-1', before: '0.4.0', after: '0.5.0', postUpdateHint: true } }
+  await page.fireTimer(page.pendingTimers()[0].id)
+  assert.equal(reloads, 0, 'a plugin row update never reloads the whole page')
+  assert.deepEqual(page.pendingTimers(), [])
+  assert.equal(pluginRow(page, 'easydev').notice.props.role, 'status')
+  assert.equal(pluginRow(page, 'easydev').notice.props.children, zh.ownedPluginReloaded)
+  assert.match(pluginRow(page, 'easydev').notice.props.children, /同步或手动重启 DSH/)
+  assert.equal(pluginRow(page, 'easydev').button.props.disabled, false)
+  assert.equal(pluginRow(page, 'easydev').button.props.children, zh.ownedPluginUpdateAction)
+  assert.equal(pluginRow(page, 'easydev').versions, `${zh.ownedPluginInstalled} 0.5.0 · ${zh.ownedPluginLatest} 0.5.0`, 'the row keeps the local version when the silent refetch fails')
+  assert.equal(listGets(), 2, 'reloaded triggers one silent list refetch')
+  assert.equal(noticesOf(page).length, 1, 'the global notice stays untouched')
+
+  // The other row is already up to date (200): localized notice, no polling, no cross-row bleed.
+  await clickPluginRow(page, 'easyfoo')
+  assert.deepEqual(
+    page.fetchCalls.filter((call) => call.method === 'POST').map((call) => call.body),
+    [{ name: 'easydev' }, { name: 'easyfoo' }],
+  )
+  assert.equal(pluginRow(page, 'easyfoo').notice.props.role, 'status')
+  assert.equal(pluginRow(page, 'easyfoo').notice.props.children, zh.pluginUpToDate)
+  assert.equal(pluginRow(page, 'easydev').notice.props.children, zh.ownedPluginReloaded, 'the other row keeps its own notice')
+  assert.equal(pluginRow(page, 'easyfoo').versions, `${zh.ownedPluginInstalled} 0.1.0 · ${zh.ownedPluginLatest} ${zh.ownedPluginVersionUnknown}`)
+  assert.equal(pluginRow(page, 'easyfoo').button.props.disabled, false)
+  assert.equal(pluginRow(page, 'easydev').button.props.disabled, false)
+  assert.deepEqual(page.pendingTimers(), [])
+  assert.equal(reloads, 0)
+})
+
+test('row updates converge on restart-required, failed and timeout while isolating the other row', async () => {
+  const list = pluginList([pluginEntry('easydsh', '0.15.0', '0.15.0'), pluginEntry('easydev', '0.4.0', '0.5.0'), pluginEntry('easyfoo', '0.1.0', null)])
+  const reloading = async () => jsonResponse({ ok: true, name: 'easydev', status: 'reloading', before: '0.4.0', after: '0.5.0', bootId: 'boot-1' }, 202)
+  const scenarios = [
+    { label: 'restart-required', status: { phase: 'restart-required', reason: 'package-moved', sourceBootId: 'boot-1' }, key: 'pluginRestartReasonPackageMoved' },
+    { label: 'failed', status: { phase: 'failed', detail: '中文失败详情', sourceBootId: 'boot-1' }, key: 'pluginReloadFailed' },
+  ]
+  for (const scenario of scenarios) {
+    for (const locale of ['zh', 'en']) {
+      let reloads = 0
+      const page = await mountSettings(serverState({ bootId: 'boot-1' }), {
+        useDictionary: true,
+        locale,
+        location: { reload() { reloads += 1 } },
+        pluginsResponse: list,
+        // A terminal EasyDSH reloadStatus plus a changed bootId must never decide a plugin row.
+        getResponse: async () => jsonResponse({
+          ...serverState({ bootId: 'boot-2' }),
+          reloadStatus: { phase: 'reloaded', sourceBootId: 'boot-1' },
+          pluginUpdates: { easydev: scenario.status },
+        }),
+        postResponse: reloading,
+      })
+      const dict = page.dictionaries[locale]
+      await clickPluginRow(page, 'easydev')
+      assert.equal(pluginRow(page, 'easydev').button.props.disabled, true, `${locale}/${scenario.label}`)
+      assert.deepEqual(page.pendingTimers().map((timer) => timer.ms), [1000], `${locale}/${scenario.label}`)
+      await page.fireTimer(page.pendingTimers()[0].id)
+      const notice = pluginRow(page, 'easydev').notice
+      assert.ok(notice, `${locale}/${scenario.label}`)
+      assert.equal(notice.props.role, 'alert', `${locale}/${scenario.label}`)
+      assert.equal(notice.props.children, dict[scenario.key], `${locale}/${scenario.label}`)
+      if (locale === 'en') assert.doesNotMatch(notice.props.children, /[\u4e00-\u9fff]/, `${locale}/${scenario.label}`)
+      assert.deepEqual(page.pendingTimers(), [], `${locale}/${scenario.label}`)
+      assert.equal(pluginRow(page, 'easyfoo').notice, undefined, `${locale}/${scenario.label}: the other row has no notice`)
+      assert.equal(noticesOf(page).length, 1, `${locale}/${scenario.label}: the global notice is untouched`)
+      assert.equal(pluginRow(page, 'easydev').button.props.disabled, false, `${locale}/${scenario.label}`)
+      assert.equal(pluginRow(page, 'easyfoo').button.props.disabled, false, `${locale}/${scenario.label}`)
+      assert.equal(reloads, 0, `${locale}/${scenario.label}: no whole page reload`)
+    }
+  }
+
+  // A missing per-package entry keeps polling and ends inside the 30s budget.
+  let reloads = 0
+  const pending = await mountSettings(serverState({ bootId: 'boot-1' }), {
+    useDictionary: true,
+    locale: 'zh',
+    location: { reload() { reloads += 1 } },
+    pluginsResponse: list,
+    getResponse: async () => jsonResponse({ ...serverState({ bootId: 'boot-1' }), pluginUpdates: { easyfoo: { phase: 'reloading', sourceBootId: 'boot-1' } } }),
+    postResponse: reloading,
+  })
+  await clickPluginRow(pending, 'easydev')
+  await pending.fireTimer(pending.pendingTimers()[0].id)
+  assert.equal(pluginRow(pending, 'easydev').button.props.disabled, true)
+  assert.equal(pluginRow(pending, 'easydev').button.props.children, pending.dictionaries.zh.reloadingPlugin)
+  assert.equal(pending.pendingTimers().length, 1, 'a missing per-package entry keeps polling')
+  pending.advanceClock(30000)
+  await pending.fireTimer(pending.pendingTimers()[0].id)
+  const timeoutNotice = pluginRow(pending, 'easydev').notice
+  assert.equal(timeoutNotice.props.role, 'alert')
+  assert.equal(timeoutNotice.props.children, pending.dictionaries.zh.pluginReloadTimeout)
+  assert.deepEqual(pending.pendingTimers(), [])
+  assert.equal(pluginRow(pending, 'easydev').button.props.disabled, false)
+  assert.equal(pluginRow(pending, 'easyfoo').button.props.disabled, false)
+  assert.equal(noticesOf(pending).length, 1, 'the global notice is untouched')
+  assert.equal(reloads, 0)
+
+  // Leaving the page and unmounting both clear the in-progress row state and its timer.
+  const leaving = await mountSettings(serverState({ bootId: 'boot-1' }), {
+    useDictionary: true,
+    locale: 'zh',
+    pluginsResponse: list,
+    postResponse: reloading,
+  })
+  await clickPluginRow(leaving, 'easydev')
+  assert.equal(leaving.pendingTimers().length, 1)
+  assert.equal(pluginRow(leaving, 'easydev').button.props.disabled, true, 'the row is locked while it polls')
+  await leaving.setView('summary')
+  assert.deepEqual(leaving.pendingTimers(), [], 'leaving the page cancels the row poll timer')
+  await leaving.setView('page')
+  assert.equal(pluginRow(leaving, 'easydev').button.props.disabled, false, 'leaving the page releases the row lock')
+  assert.equal(pluginRow(leaving, 'easydev').button.props.children, leaving.dictionaries.zh.ownedPluginUpdateAction)
+  await clickPluginRow(leaving, 'easydev')
+  assert.equal(leaving.pendingTimers().length, 1)
+  leaving.unmount()
+  assert.deepEqual(leaving.pendingTimers(), [], 'unmounting cancels the row poll timer')
+
+  // A transient 401 during the row poll keeps polling instead of ending the row.
+  let pollingGets = 0
+  const authRetry = await mountSettings(serverState({ bootId: 'boot-1' }), {
+    useDictionary: true,
+    locale: 'zh',
+    pluginsResponse: list,
+    getResponse: async () => {
+      pollingGets += 1
+      if (pollingGets === 2) return jsonResponse({ ok: false, error: 'Unauthorized' }, 401)
+      return jsonResponse({
+        ...serverState({ bootId: 'boot-1' }),
+        pluginUpdates: { easydev: { phase: 'reloaded', sourceBootId: 'boot-1', before: '0.4.0', after: '0.5.0', postUpdateHint: true } },
+      })
+    },
+    postResponse: reloading,
+  })
+  await clickPluginRow(authRetry, 'easydev')
+  await authRetry.fireTimer(authRetry.pendingTimers()[0].id)
+  assert.equal(pluginRow(authRetry, 'easydev').notice.props.children, authRetry.dictionaries.zh.reloadingPlugin, 'a single 401 must not end the row update')
+  assert.equal(authRetry.pendingTimers().length, 1)
+  await authRetry.fireTimer(authRetry.pendingTimers()[0].id)
+  assert.equal(pluginRow(authRetry, 'easydev').notice.props.children, authRetry.dictionaries.zh.ownedPluginReloaded)
+  assert.deepEqual(authRetry.pendingTimers(), [])
+})
+
+test('row update failures map every server code to bilingual notices without leaking server prose', async () => {
+  const list = pluginList([pluginEntry('easydev', '0.4.0', '0.5.0'), pluginEntry('easyfoo', '0.1.0', null)])
+  const cases = [
+    { code: 'dsh-busy', status: 409, key: 'pluginUpdateDshBusy' },
+    { code: 'busy-unknown', status: 503, key: 'pluginUpdateBusyUnknown' },
+    { code: 'package-not-allowed', status: 403, key: 'pluginUpdateNotAllowed' },
+    { code: 'invalid-package-name', status: 400, key: 'pluginUpdateInvalidName' },
+    { code: 'owner-only', status: 403, key: 'pluginUpdateAuthRequired' },
+  ]
+  for (const locale of ['zh', 'en']) {
+    for (const scenario of cases) {
+      const page = await mountSettings(serverState(), {
+        useDictionary: true,
+        locale,
+        pluginsResponse: list,
+        postResponse: async () => jsonResponse({ ok: false, code: scenario.code, error: '服务端原始说明' }, scenario.status),
+      })
+      const dict = page.dictionaries[locale]
+      await clickPluginRow(page, 'easydev')
+      const notice = pluginRow(page, 'easydev').notice
+      assert.ok(notice, `${locale}/${scenario.code}`)
+      assert.equal(notice.props.role, 'alert', `${locale}/${scenario.code}`)
+      assert.equal(notice.props.children, dict[scenario.key], `${locale}/${scenario.code}`)
+      assert.doesNotMatch(notice.props.children, /服务端原始说明/, `${locale}/${scenario.code}`)
+      if (locale === 'en') assert.doesNotMatch(notice.props.children, /[\u4e00-\u9fff]/, `${locale}/${scenario.code}`)
+      assert.equal(pluginRow(page, 'easyfoo').notice, undefined, `${locale}/${scenario.code}`)
+      assert.deepEqual(page.pendingTimers(), [], `${locale}/${scenario.code}`)
+      assert.equal(page.fetchCalls.filter((call) => call.method === 'POST').length, 1, `${locale}/${scenario.code}`)
+      assert.equal(pluginRow(page, 'easydev').button.props.disabled, false, `${locale}/${scenario.code}`)
+      assert.equal(pluginRow(page, 'easyfoo').button.props.disabled, false, `${locale}/${scenario.code}`)
+    }
+  }
+
+  const { zh, en } = (await mountSettings(serverState(), { useDictionary: true, locale: 'zh' })).dictionaries
+  for (const key of [
+    'sectionOwnedPlugins', 'ownedPluginsIntro', 'ownedPluginInstalled', 'ownedPluginLatest',
+    'ownedPluginVersionUnknown', 'ownedPluginUpdateAction', 'ownedPluginReloaded',
+    'pluginUpdateDshBusy', 'pluginUpdateBusyUnknown', 'pluginUpdateNotAllowed', 'pluginUpdateInvalidName',
+  ]) {
+    assert.ok(zh[key]?.length > 0, `zh is missing ${key}`)
+    assert.ok(en[key]?.length > 0, `en is missing ${key}`)
+    assert.doesNotMatch(en[key], /[\u4e00-\u9fff]/, `en.${key} stays English-only`)
+  }
+  assert.equal(zh.sectionOwnedPlugins, '自写插件')
+  assert.equal(en.sectionOwnedPlugins, 'Self-authored plugins')
+  assert.equal(zh.ownedPluginUpdateAction, '更新并热重载')
+  assert.equal(en.ownedPluginUpdateAction, 'Update and reload')
+  assert.equal(zh.pluginUpdateNotAllowed, '该插件不在允许更新的自写插件白名单中。')
+  assert.equal(en.pluginUpdateNotAllowed, 'This plugin is not in the self-authored plugin allowlist.')
+  assert.notEqual(zh.pluginUpdateNotAllowed, zh.pluginUpdateAuthRequired, 'an allowlist rejection never reads as an expired sign-in')
+  assert.notEqual(en.pluginUpdateNotAllowed, en.pluginUpdateAuthRequired, 'an allowlist rejection never reads as an expired sign-in')
+
+  // The EasyDSH update banner shares the same mapping, so the busy codes are localized there too.
+  const bannerEn = await mountSettings(serverState(), {
+    useDictionary: true,
+    locale: 'en',
+    updateResponse: async () => jsonResponse({ ok: true, current: '0.14.0', latest: '0.15.0', hasUpdate: true, checkedAt: 1 }),
+    postResponse: async () => jsonResponse({ ok: false, code: 'dsh-busy', error: 'DSH 当前有正在运行的任务' }, 409),
+  })
+  await bannerEn.clickButton(bannerEn.dictionaries.en.updateAndReload)
+  assert.equal(noticeOf(bannerEn)?.props.role, 'alert')
+  assert.equal(noticeOf(bannerEn)?.props.children, en.pluginUpdateDshBusy)
+  assert.doesNotMatch(noticeOf(bannerEn)?.props.children, /[\u4e00-\u9fff]/)
+  const bannerZh = await mountSettings(serverState(), {
+    useDictionary: true,
+    locale: 'zh',
+    updateResponse: async () => jsonResponse({ ok: true, current: '0.14.0', latest: '0.15.0', hasUpdate: true, checkedAt: 1 }),
+    postResponse: async () => jsonResponse({ ok: false, code: 'busy-unknown', error: '服务端原文' }, 503),
+  })
+  await bannerZh.clickButton(bannerZh.dictionaries.zh.updateAndReload)
+  assert.equal(noticeOf(bannerZh)?.props.role, 'alert')
+  assert.equal(noticeOf(bannerZh)?.props.children, zh.pluginUpdateBusyUnknown)
 })
 
 test('composer newline button inserts one newline through the composer shell and stays Web-only', async () => {

@@ -29,12 +29,15 @@ import {
 } from './cloudflare.js'
 import { errorMessage } from './errors.js'
 import {
+  PACKAGE_NAME,
+  isPackageName,
   resolveBundledPnpm,
   resolveProfileDir,
   runPnpmUpdateAsync,
   withProfileLock,
 } from '../scripts/lifecycle-core.mjs'
-import { createUpdateChecker } from './update-check.js'
+import { listOwnedPackages, probeDshBusy } from './owned-plugins.js'
+import { createPackageUpdatesChecker, createUpdateChecker } from './update-check.js'
 
 export const name = 'easydsh-admin'
 export const inject = ['webServer', 'configEditor', 'credentials']
@@ -50,7 +53,7 @@ export const BOOT_ID = randomUUID()
 // Stored on globalThis under a well-known Symbol so terminal HMR reload status
 // survives when hmr.reconcileProfile() replaces this module with a new instance.
 const UPDATE_STATE_SYMBOL = Symbol.for('easydsh.updateState')
-export const defaultUpdateState = (globalThis[UPDATE_STATE_SYMBOL] ??= { inFlight: false, reloadStatus: null })
+export const defaultUpdateState = (globalThis[UPDATE_STATE_SYMBOL] ??= { inFlight: false, reloadStatus: null, pluginUpdates: {} })
 
 /** Route prefix of the settings page API. */
 export const API_PREFIX = '/easydsh/api'
@@ -71,9 +74,10 @@ const SESSION_DELETE_ERROR_MAP = {
 // Cordis FiberState.ACTIVE; DSH's config-editor uses the same numeric check.
 const FIBER_STATE_ACTIVE = 2
 
-// Instance-level TTL cache must survive across requests, so the checker lives
+// Instance-level TTL cache must survive across requests, so the checkers live
 // at module scope rather than being created per request.
 const updateChecker = createUpdateChecker()
+const packageUpdatesChecker = createPackageUpdatesChecker()
 
 class AdminError extends Error {
   constructor(message, statusCode = 400, code = 'invalid-request', extra = {}) {
@@ -87,6 +91,25 @@ class AdminError extends Error {
 
 function isRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+/**
+ * Record the status of one updated package and keep the two views in step:
+ * - `pluginUpdates[name]` carries every package's own terminal state (the
+ *   settings page polls it per row so two rows can never mix states),
+ * - `reloadStatus` stays an exact mirror of the installed bundle's own status
+ *   (v0.14.0 browser code only reads that field while polling right after an
+ *   EasyDSH self-update, and a release that leaves `dist/admin.js` untouched
+ *   keeps `BOOT_ID`, so the explicit `reloaded` terminal state must survive).
+ * The state object is shared through `globalThis` and may predate this field,
+ * so the map is created in place rather than by replacing the object.
+ */
+export function setPackageReloadStatus(state, name, status) {
+  if (!isRecord(state)) return
+  const map = (state.pluginUpdates ??= {})
+  if (status === null) delete map[name]
+  else map[name] = status
+  if (name === PACKAGE_NAME) state.reloadStatus = status
 }
 
 /** @param peer - admitted DSH Peer; only the owner principal may manage settings. */
@@ -380,6 +403,7 @@ async function describeState(ctx, headers, remoteAddress = '', { strictApiToken 
     localOrigin: ctx.webServer.getOrigin(),
     bootId: BOOT_ID,
     reloadStatus: isRecord(updateState?.reloadStatus) ? updateState.reloadStatus : null,
+    pluginUpdates: isRecord(updateState?.pluginUpdates) ? { ...updateState.pluginUpdates } : {},
   }
 }
 
@@ -411,6 +435,32 @@ async function readJsonBody(req) {
   }
   if (!isRecord(parsed)) throw new AdminError('请求体必须是 JSON 对象', 400, 'invalid-json')
   return parsed
+}
+
+/**
+ * Read the optional JSON body of `POST /easydsh/api/update`.
+ *
+ * A request without `content-type` is the v0.14.0 self-update client, which
+ * sends no body at all: a zero-byte stream (or a request stub without a stream)
+ * means `{}` — but a declared `content-length > 0` or a `transfer-encoding`
+ * header means a body arrived untyped and is refused with 415. Nothing is
+ * buffered: only the first chunk is inspected, so a body-less request costs O(1).
+ */
+async function readOptionalJsonBody(req) {
+  const contentType = req?.headers?.['content-type']
+  if (contentType !== undefined && contentType !== '') return readJsonBody(req)
+  const headers = isRecord(req?.headers) ? req.headers : {}
+  const declaredLength = Number(headers['content-length'])
+  if (headers['transfer-encoding'] !== undefined || (Number.isFinite(declaredLength) && declaredLength > 0)) {
+    throw new AdminError('Content-Type 必须是 application/json', 415, 'unsupported-media-type')
+  }
+  if (typeof req?.[Symbol.asyncIterator] !== 'function') return {}
+  for await (const chunk of req) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+    if (buffer.length > 0) throw new AdminError('Content-Type 必须是 application/json', 415, 'unsupported-media-type')
+    break
+  }
+  return {}
 }
 
 /**
@@ -1266,20 +1316,31 @@ function createRequestAbort(req, res) {
 
 
 /**
- * Update EasyDSH in-place (`pnpm update easydsh`) and schedule an in-process
- * DSH HMR profile reconciliation (`hmr.runExclusive(() => hmr.reconcileProfile())`)
- * to hot-reload the plugin without restarting the DSH desktop application.
+ * Update one installed self-authored plugin in-place (`pnpm update <name>`) and
+ * schedule an in-process DSH HMR profile reconciliation
+ * (`hmr.runExclusive(() => hmr.reconcileProfile())`) to hot-reload it without
+ * restarting the DSH desktop application.
+ *
+ * `opts.name` selects the target and defaults to the installed bundle
+ * (`easydsh`), so the pre-existing self-update contract is unchanged. The single
+ * validation boundary lives here: the name is checked with `isPackageName` and
+ * matched against the profile's installed owned-plugin list before it can reach
+ * `pnpm update` as one argv token.
  *
  * Returns `{ statusCode, payload, reload }`:
  * - When a new version was installed, `statusCode` is `202` and `reload()`
  *   must be invoked after flushing the HTTP response so the client receives
- *   the current `bootId` before `easydsh-admin` is stopped and reloaded.
+ *   the current `bootId` before the plugin is reloaded.
  * - When the installed version did not change, `statusCode` is `200` and
  *   `reload` is `null`.
  */
 export async function updatePluginFromUi(ctx, options = {}) {
   const opts = isRecord(options) ? options : {}
   const state = isRecord(opts.state) ? opts.state : defaultUpdateState
+  const targetName = opts.name === undefined ? PACKAGE_NAME : opts.name
+  if (!isPackageName(targetName)) {
+    throw new AdminError('更新目标必须是有效的插件包名。', 400, 'invalid-package-name')
+  }
   if (state.inFlight === true) {
     throw new AdminError('插件正在更新，请稍候再试。', 409, 'update-in-progress')
   }
@@ -1292,24 +1353,39 @@ export async function updatePluginFromUi(ctx, options = {}) {
   }
   const profileDir = profileDirFromOptions(opts)
   if (typeof profileDir !== 'string' || profileDir === '') {
-    throw new AdminError('当前环境无法自动更新插件（找不到 DSH profile 目录）；请在终端运行 easydsh-update。', 503, 'update-unavailable')
+    throw new AdminError(`当前环境无法自动更新插件（找不到 DSH profile 目录）；请在 profile 目录运行 pnpm update ${targetName}。`, 503, 'update-unavailable')
   }
   const env = opts.env ?? process.env
   const execPath = typeof opts.execPath === 'string' ? opts.execPath : process.execPath
   const exists = typeof opts.exists === 'function' ? opts.exists : existsSync
+  const owned = listOwnedPackages(profileDir, { exists })
+  if (!owned.some((pkg) => pkg.name === targetName)) {
+    throw new AdminError(`${targetName} 不在可更新的自写插件清单中（只更新 profile 依赖里来源为 github:chenpey/... 的已安装插件）。`, 403, 'package-not-allowed')
+  }
   const pnpm = opts.pnpm !== undefined ? opts.pnpm : resolveBundledPnpm({ env, execPath, exists })
   if (pnpm === null || pnpm === undefined) {
-    throw new AdminError('当前环境无法自动更新插件（找不到随 DSH 安装的 pnpm）；请在终端运行 easydsh-update。', 503, 'update-unavailable')
+    throw new AdminError(`当前环境无法自动更新插件（找不到随 DSH 安装的 pnpm）；请在 profile 目录运行 pnpm update ${targetName}。`, 503, 'update-unavailable')
   }
 
   state.inFlight = true
-  state.reloadStatus = null
   let handoffToReload = false
   try {
+    // Fail closed before touching the profile: an in-process reload of a plugin
+    // the current session is using (rules/skills providers included) must not
+    // start while DSH is running work we could not rule out.
+    const busy = await probeDshBusy(ctx)
+    if (busy === 'busy') {
+      throw new AdminError('DSH 正在运行任务或存在排队/定时任务，请等任务结束后再更新插件。', 409, 'dsh-busy')
+    }
+    if (busy !== 'idle') {
+      throw new AdminError('无法确认 DSH 当前是否空闲，为避免中断正在进行的任务，暂时不允许更新插件。', 503, 'busy-unknown')
+    }
+    setPackageReloadStatus(state, targetName, null)
     const runUpdate = typeof opts.runUpdate === 'function' ? opts.runUpdate : runPnpmUpdateAsync
     const runLocked = () => runUpdate({
       cwd: profileDir,
       pnpmPath: pnpm,
+      packageName: targetName,
       env,
       execPath,
       ...(typeof opts.readVersion === 'function' ? { readVersion: opts.readVersion } : {}),
@@ -1346,12 +1422,12 @@ export async function updatePluginFromUi(ctx, options = {}) {
     if (before !== null && after !== null && before === after) {
       return {
         statusCode: 200,
-        payload: { ok: true, status: 'up-to-date', before, after, bootId: BOOT_ID },
+        payload: { ok: true, name: targetName, status: 'up-to-date', before, after, bootId: BOOT_ID },
         reload: null,
       }
     }
     handoffToReload = true
-    state.reloadStatus = { phase: 'reloading', sourceBootId: BOOT_ID }
+    setPackageReloadStatus(state, targetName, { phase: 'reloading', sourceBootId: BOOT_ID })
     const reload = () => {
       void Promise.resolve()
         .then(() => hmr.runExclusive(() => hmr.reconcileProfile()))
@@ -1359,24 +1435,26 @@ export async function updatePluginFromUi(ctx, options = {}) {
           const hasRestartReason = typeof reconciliation?.restartReason === 'string' && reconciliation.restartReason !== ''
           const hasPending = Array.isArray(reconciliation?.pending) && reconciliation.pending.length > 0
           if (hasRestartReason || hasPending) {
-            state.reloadStatus = {
+            setPackageReloadStatus(state, targetName, {
               phase: 'restart-required',
               reason: hasRestartReason ? reconciliation.restartReason : (reconciliation.pending[0]?.reason ?? 'pending-modules'),
               sourceBootId: BOOT_ID,
-            }
+            })
             ctx?.logger?.warn?.('easydsh: 插件已更新，但需要重启 DSH 才能生效', reconciliation)
           } else {
             // Explicit success terminal state: a release that leaves dist/admin.js
             // untouched keeps BOOT_ID, so the client cannot detect success by
-            // bootId alone and would otherwise report a reload timeout.
-            // Explicit success terminal state: a release that leaves dist/admin.js
-            // untouched keeps BOOT_ID, so the client cannot detect success by
-            // bootId alone and would otherwise report a reload timeout.
-            state.reloadStatus = { phase: 'reloaded', sourceBootId: BOOT_ID }
+            // bootId alone and would otherwise report a reload timeout. Updated
+            // packages other than the bundle carry their own version pair and a
+            // post-update reminder: their own sync step or a DSH restart may
+            // still be required, and this plugin never runs it for them.
+            setPackageReloadStatus(state, targetName, targetName === PACKAGE_NAME
+              ? { phase: 'reloaded', sourceBootId: BOOT_ID }
+              : { phase: 'reloaded', sourceBootId: BOOT_ID, before, after, postUpdateHint: true })
           }
         })
         .catch((error) => {
-          state.reloadStatus = { phase: 'failed', detail: errorMessage(error), sourceBootId: BOOT_ID }
+          setPackageReloadStatus(state, targetName, { phase: 'failed', detail: errorMessage(error), sourceBootId: BOOT_ID })
           ctx?.logger?.warn?.('easydsh: HMR 重载插件失败', error)
         })
         .finally(() => {
@@ -1385,7 +1463,7 @@ export async function updatePluginFromUi(ctx, options = {}) {
     }
     return {
       statusCode: 202,
-      payload: { ok: true, status: 'reloading', before, after, bootId: BOOT_ID },
+      payload: { ok: true, name: targetName, status: 'reloading', before, after, bootId: BOOT_ID },
       reload,
     }
   } finally {
@@ -1445,7 +1523,8 @@ export async function handleApi(ctx, req, res, peer, options = {}) {
           return
         }
         if (req.method === 'POST') {
-          const outcome = await updatePluginFromUi(ctx, apiOptions)
+          const body = await readOptionalJsonBody(req)
+          const outcome = await updatePluginFromUi(ctx, { ...apiOptions, name: body.name })
           if (typeof outcome.reload === 'function') {
             let triggered = false
             const triggerReload = () => {
@@ -1471,6 +1550,37 @@ export async function handleApi(ctx, req, res, peer, options = {}) {
           return
         }
         sendJson(res, 405, { ok: false, code: 'method-not-allowed', error: '只支持 GET 和 POST' }, { allow: 'GET, POST' })
+        return
+      }
+      if (sub === '/plugins') {
+        if (req.method !== 'GET') {
+          sendJson(res, 405, { ok: false, code: 'method-not-allowed', error: '只支持 GET' }, { allow: 'GET' })
+          return
+        }
+        const profileDir = profileDirFromOptions(apiOptions)
+        if (typeof profileDir !== 'string' || profileDir === '') {
+          throw new AdminError('当前环境无法读取自写插件列表（找不到 DSH profile 目录）。', 503, 'update-unavailable')
+        }
+        const exists = typeof apiOptions.exists === 'function' ? apiOptions.exists : existsSync
+        const owned = listOwnedPackages(profileDir, { exists })
+        const refresh = url.searchParams.get('refresh') === '1' || url.searchParams.get('refresh') === 'true'
+        const answer = await packageUpdatesChecker.check({ packages: owned, refresh })
+        const updates = new Map(answer.packages.map((pkg) => [pkg.name, pkg]))
+        sendJson(res, 200, {
+          ok: true,
+          checkedAt: answer.checkedAt,
+          plugins: owned.map((pkg) => {
+            const entry = updates.get(pkg.name)
+            return {
+              name: pkg.name,
+              version: pkg.version,
+              spec: pkg.spec,
+              latest: typeof entry?.latest === 'string' ? entry.latest : null,
+              hasUpdate: entry?.hasUpdate === true,
+              ...(typeof entry?.error === 'string' ? { error: entry.error } : {}),
+            }
+          }),
+        })
         return
       }
       if (sub === '/provision') {

@@ -11,6 +11,7 @@ window.__ModuleLoader__.load({
     const PROVISION_API = 'easydsh/api/provision'
     const CLEANUP_API = 'easydsh/api/cleanup'
     const UPDATE_API = 'easydsh/api/update'
+    const PLUGINS_API = 'easydsh/api/plugins'
     const DELETE_SESSION_API = 'easydsh/api/sessions/delete'
     // plugins.bundle.config is keyed by the npm package name of the bundle
     // itself (no "#<row id>" suffix); DSH renders it on the EasyDSH bundle
@@ -101,6 +102,17 @@ window.__ModuleLoader__.load({
       pluginReloadFailed: '插件已更新，但热重载失败，请手动重启 DSH。',
       pluginReloadTimeout: '插件已更新，但等待重载超时；请手动刷新页面确认。',
       pluginUpdateAuthRequired: '登录状态已失效，请重新登录后再试。',
+      sectionOwnedPlugins: '自写插件',
+      ownedPluginsIntro: '列出当前 profile 中的自写插件（github:chenpey/...），支持逐个更新并在进程内热重载。',
+      ownedPluginInstalled: '已安装',
+      ownedPluginLatest: '最新',
+      ownedPluginVersionUnknown: '未知',
+      ownedPluginUpdateAction: '更新并热重载',
+      ownedPluginReloaded: '插件已更新并热重载；该插件可能仍需按其说明执行同步或手动重启 DSH。',
+      pluginUpdateDshBusy: 'DSH 当前有正在运行或排队中的任务，请等待任务完成后再更新插件。',
+      pluginUpdateBusyUnknown: '无法确认 DSH 当前是否空闲，为避免中断任务，暂不允许更新插件。',
+      pluginUpdateNotAllowed: '该插件不在允许更新的自写插件白名单中。',
+      pluginUpdateInvalidName: '无效的插件包名。',
       deleteSession: '删除会话',
       deleteSessionConfirm: '永久删除会话「{title}」？该会话及其子代理/侧边对话的历史记录将被彻底移除，此操作不可恢复。',
       deleteSessionSuccess: '已永久删除会话。',
@@ -187,6 +199,17 @@ window.__ModuleLoader__.load({
       pluginReloadFailed: 'Plugin updated, but hot-reload failed. Restart DSH manually.',
       pluginReloadTimeout: 'Plugin updated, but waiting for reload timed out; refresh the page to confirm.',
       pluginUpdateAuthRequired: 'Your sign-in has expired; sign in again and retry.',
+      sectionOwnedPlugins: 'Self-authored plugins',
+      ownedPluginsIntro: 'Self-authored plugins installed in this profile (github:chenpey/...); update and hot-reload one plugin at a time.',
+      ownedPluginInstalled: 'Installed',
+      ownedPluginLatest: 'Latest',
+      ownedPluginVersionUnknown: 'Unknown',
+      ownedPluginUpdateAction: 'Update and reload',
+      ownedPluginReloaded: 'Plugin updated and reloaded; it may still require running its own sync step or restarting DSH.',
+      pluginUpdateDshBusy: 'DSH has running or queued tasks; wait until they finish before updating plugins.',
+      pluginUpdateBusyUnknown: 'Could not confirm whether DSH is idle; plugin updates are paused to avoid interrupting active work.',
+      pluginUpdateNotAllowed: 'This plugin is not in the self-authored plugin allowlist.',
+      pluginUpdateInvalidName: 'Invalid plugin package name.',
       deleteSession: 'Delete session',
       deleteSessionConfirm: 'Permanently delete session “{title}”? Its history and any subagent or side conversations will be removed and cannot be undone.',
       deleteSessionSuccess: 'Session permanently deleted.',
@@ -243,7 +266,13 @@ ${UPDATE_CSS}
 .cfr-links { display: flex; flex-wrap: wrap; gap: 12px; }
 .cfr-link { align-self: flex-start; font-size: 12px; line-height: 1.5; font-weight: 500; color: var(--dsw-alias-link); text-decoration: none; }
 .cfr-link:hover, .cfr-link:focus-visible { text-decoration: underline dotted; text-underline-offset: 3px; }
-@media (max-width: 520px) { .cfr-panel { padding: 0 12px; } .cfr-actions { flex-direction: column; align-items: stretch; } .cfr-button { width: 100%; } }
+.cfr-plugin-row { display: flex; flex-direction: column; gap: 6px; padding: 12px 0; }
+.cfr-plugin-row + .cfr-plugin-row { border-top: 0.5px solid var(--dsw-alias-border-l1); }
+.cfr-plugin-row-head { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 8px; min-width: 0; }
+.cfr-plugin-name { font-size: 13px; font-weight: 500; line-height: 1.5; color: var(--dsw-alias-label-primary); overflow-wrap: anywhere; }
+.cfr-plugin-versions { font-size: 12px; line-height: 1.5; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
+.cfr-plugin-row > .cfr-actions { padding-top: 0; }
+@media (max-width: 520px) { .cfr-panel { padding: 0 12px; } .cfr-actions { flex-direction: column; align-items: stretch; } .cfr-button { width: 100%; } .cfr-plugin-row-head { flex-direction: column; align-items: flex-start; } }
 `
 
     function splitIdentities(text) {
@@ -464,6 +493,106 @@ ${UPDATE_CSS}
       }
     }
 
+    // Localized text for a rejected `POST easydsh/api/update`, shared by the
+    // EasyDSH update banner and the self-authored plugin rows. The allowlist
+    // rejection is checked before the 401/403 sign-in mapping so a missing
+    // allowlist entry never reads as an expired sign-in.
+    const PLUGIN_UPDATE_ERROR_KEYS = {
+      'update-in-progress': 'pluginUpdateInProgress',
+      'hmr-unavailable': 'pluginUpdateHmrUnavailable',
+      'update-unavailable': 'pluginUpdateUnavailable',
+      'update-timeout': 'pluginUpdateTimeout',
+      'dsh-busy': 'pluginUpdateDshBusy',
+      'busy-unknown': 'pluginUpdateBusyUnknown',
+      'invalid-package-name': 'pluginUpdateInvalidName',
+    }
+
+    function pluginUpdateErrorText(t, status, data) {
+      const code = isRecord(data) && typeof data.code === 'string' ? data.code : ''
+      if (code === 'package-not-allowed') return t('pluginUpdateNotAllowed')
+      if (Object.hasOwn(PLUGIN_UPDATE_ERROR_KEYS, code)) return t(PLUGIN_UPDATE_ERROR_KEYS[code])
+      if (status === 401 || status === 403) return t('pluginUpdateAuthRequired')
+      return `${t('pluginUpdateFailed')} (HTTP ${status})`
+    }
+
+    // Shape gate for `GET easydsh/api/plugins`: every row must carry string
+    // name/version/spec, anything else keeps the previous list. EasyDSH itself
+    // is filtered out because the top update banner owns it.
+    function ownedPluginsFrom(data) {
+      if (!isRecord(data) || data.ok !== true || !Array.isArray(data.plugins)) return null
+      const plugins = []
+      for (const item of data.plugins) {
+        if (!isRecord(item)) return null
+        if (typeof item.name !== 'string' || typeof item.version !== 'string' || typeof item.spec !== 'string') return null
+        if (item.name === 'easydsh') continue
+        plugins.push({
+          name: item.name,
+          version: item.version,
+          latest: typeof item.latest === 'string' && item.latest !== '' ? item.latest : null,
+        })
+      }
+      return plugins
+    }
+
+    // Background list of the profile's self-authored plugins: one silent GET on
+    // a full page view, silent on every failure, plus a silent refetch that
+    // keeps the locally known versions when it cannot adopt a response.
+    function useOwnedPlugins(view) {
+      const [plugins, setPlugins] = useState([])
+      const listLoaded = useRef(false)
+      const listSeq = useRef(0)
+      const listController = useRef(null)
+      const fetchPlugins = useCallback(async () => {
+        listSeq.current += 1
+        const seq = listSeq.current
+        const previous = listController.current
+        if (previous !== null && typeof previous.abort === 'function') previous.abort()
+        const controller = new AbortController()
+        listController.current = controller
+        try {
+          const res = await fetch(PLUGINS_API, {
+            method: 'GET',
+            credentials: 'same-origin',
+            cache: 'no-store',
+            headers: { accept: 'application/json' },
+            signal: controller.signal,
+          })
+          if (listSeq.current !== seq || res?.ok !== true) return
+          let data = null
+          try {
+            data = await res.json()
+          } catch {
+            data = null
+          }
+          if (listSeq.current !== seq) return
+          const next = ownedPluginsFrom(data)
+          if (next === null) return
+          setPlugins(next)
+        } catch {
+          // Offline host, abort, network failure: the list check stays silent.
+        } finally {
+          if (listController.current === controller) listController.current = null
+        }
+      }, [])
+      const cancelFetch = useCallback(() => {
+        listSeq.current += 1
+        const controller = listController.current
+        listController.current = null
+        if (controller !== null && typeof controller.abort === 'function') controller.abort()
+      }, [])
+      const setPluginVersion = useCallback((name, version) => {
+        setPlugins((prev) => prev.map((pkg) => (pkg.name === name ? { ...pkg, version } : pkg)))
+      }, [])
+      useEffect(() => {
+        if (view === 'page' && !listLoaded.current) {
+          listLoaded.current = true
+          void fetchPlugins()
+        }
+        return cancelFetch
+      }, [view, fetchPlugins, cancelFetch])
+      return { plugins, fetchPlugins, setPluginVersion }
+    }
+
     // Rendered in the EasyDSH bundle detail page's "Settings" tab by DSH's
     // plugins.bundle.config slot, which is the plugin's only settings entry.
     function CloudflareRemoteSettings(props) {
@@ -481,6 +610,8 @@ ${UPDATE_CSS}
       const [cleaningUp, setCleaningUp] = useState(false)
       const [updatePhase, setUpdatePhase] = useState('')
       const [notice, setNotice] = useState(null)
+      const [rowUpdate, setRowUpdate] = useState(null)
+      const [rowNotices, setRowNotices] = useState({})
       const actionLock = useRef(false)
       const ticketSeq = useRef(0)
       const activeTicket = useRef(0)
@@ -517,6 +648,7 @@ ${UPDATE_CSS}
         updateTimer.current = null
         if (timer !== null) window.clearTimeout(timer)
         setUpdatePhase('')
+        setRowUpdate(null)
       }, [])
 
       const cancelWrites = useCallback(() => {
@@ -683,6 +815,7 @@ ${UPDATE_CSS}
       }, [applyServer, beginGet, beginGetTimeout, isCurrentGet, isCurrentWrite])
 
       const { update, clearUpdate } = useUpdateReminder(view)
+      const { plugins: ownedPlugins, fetchPlugins: refreshPlugins, setPluginVersion } = useOwnedPlugins(view)
 
       if (view === 'summary') return t('summary')
 
@@ -705,7 +838,7 @@ ${UPDATE_CSS}
       const apiTokenConfigured = server.apiTokenConfigured === true
       const apiTokenMissing = !apiTokenConfigured && apiTokenInput.trim() === ''
       const updating = updatePhase !== ''
-      const busy = disabling || provisioning || cleaningUp || updating
+      const busy = disabling || provisioning || cleaningUp || updating || rowUpdate !== null
       const disabled = readOnly || busy
       const patchForm = (field, value) => {
         setForm((prev) => ({ ...prev, [field]: value }))
@@ -979,26 +1112,9 @@ ${UPDATE_CSS}
         if (updateTimer.current === submitTimer) updateTimer.current = null
         if (updateController.current === controller) updateController.current = null
         if (!isCurrent()) return
-        if (submitStatus === 401 || submitStatus === 403) {
-          release()
-          setNotice({ kind: 'error', text: t('pluginUpdateAuthRequired') })
-          return
-        }
         if (!isRecord(submitData) || submitData.ok !== true) {
-          const code = isRecord(submitData) && typeof submitData.code === 'string' ? submitData.code : ''
-          const message = code === 'update-in-progress'
-            ? t('pluginUpdateInProgress')
-            : code === 'hmr-unavailable'
-              ? t('pluginUpdateHmrUnavailable')
-              : code === 'update-unavailable'
-                ? t('pluginUpdateUnavailable')
-                : code === 'update-timeout'
-                  ? t('pluginUpdateTimeout')
-                  : code === 'owner-only'
-                    ? t('pluginUpdateAuthRequired')
-                    : `${t('pluginUpdateFailed')} (HTTP ${submitStatus})`
           release()
-          setNotice({ kind: 'error', text: message })
+          setNotice({ kind: 'error', text: pluginUpdateErrorText(t, submitStatus, submitData) })
           return
         }
         if (submitData.status === 'up-to-date') {
@@ -1111,6 +1227,208 @@ ${UPDATE_CSS}
         schedulePoll()
       }
 
+      const setRowNotice = (name, value) => {
+        setRowNotices((prev) => ({ ...prev, [name]: value }))
+      }
+
+      // Per-row update and hot-reload for one self-authored plugin. It shares
+      // the single-flight actionLock/activeUpdate refs (and therefore the
+      // leave-page and unmount cleanup chain) with the EasyDSH update banner,
+      // but converges only on `pluginUpdates[name]`: it never reads
+      // `reloadStatus`, never treats a bootId change as success and never
+      // reloads the whole page.
+      const updateOwnedPlugin = async (pkg) => {
+        if (busy || actionLock.current) return
+        actionLock.current = true
+        updateSeq.current += 1
+        const seq = updateSeq.current
+        activeUpdate.current = seq
+        setRowUpdate({ name: pkg.name, phase: 'updating' })
+        setRowNotice(pkg.name, { kind: 'ok', text: t('updatingPlugin') })
+        const isCurrent = () => activeUpdate.current === seq && onPage.current === true
+        const release = () => {
+          const activeController = updateController.current
+          updateController.current = null
+          if (activeController !== null && typeof activeController.abort === 'function') activeController.abort()
+          const timer = updateTimer.current
+          updateTimer.current = null
+          if (timer !== null) window.clearTimeout(timer)
+          if (activeUpdate.current === seq) activeUpdate.current = 0
+          actionLock.current = false
+          if (onPage.current === true) setRowUpdate(null)
+        }
+        const controller = new AbortController()
+        updateController.current = controller
+        let submitTimedOut = false
+        const submitTimer = window.setTimeout(() => {
+          submitTimedOut = true
+          if (typeof controller.abort === 'function') controller.abort()
+        }, UPDATE_SUBMIT_TIMEOUT_MS)
+        updateTimer.current = submitTimer
+        let submitStatus = 0
+        let submitData = null
+        let pollAuthFailures = 0
+        try {
+          const res = await fetch(UPDATE_API, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'content-type': 'application/json', accept: 'application/json' },
+            body: JSON.stringify({ name: pkg.name }),
+            signal: controller.signal,
+          })
+          submitStatus = res.status
+          try {
+            submitData = await res.json()
+          } catch {
+            submitData = null
+          }
+        } catch (error) {
+          window.clearTimeout(submitTimer)
+          if (updateTimer.current === submitTimer) updateTimer.current = null
+          if (updateController.current === controller) updateController.current = null
+          if (!isCurrent()) return
+          release()
+          setRowNotice(pkg.name, {
+            kind: 'error',
+            text: submitTimedOut ? t('requestTimeout') : `${t('pluginUpdateFailed')}: ${errorText(error)}`,
+          })
+          return
+        }
+        window.clearTimeout(submitTimer)
+        if (updateTimer.current === submitTimer) updateTimer.current = null
+        if (updateController.current === controller) updateController.current = null
+        if (!isCurrent()) return
+        if (!isRecord(submitData) || submitData.ok !== true) {
+          release()
+          setRowNotice(pkg.name, { kind: 'error', text: pluginUpdateErrorText(t, submitStatus, submitData) })
+          return
+        }
+        if (submitData.status === 'up-to-date') {
+          release()
+          setRowNotice(pkg.name, { kind: 'ok', text: t('pluginUpToDate') })
+          return
+        }
+        if (submitStatus !== 202) {
+          release()
+          setRowNotice(pkg.name, { kind: 'error', text: `${t('pluginUpdateFailed')} (HTTP ${submitStatus})` })
+          return
+        }
+        setRowUpdate({ name: pkg.name, phase: 'reloading' })
+        setRowNotice(pkg.name, { kind: 'ok', text: t('reloadingPlugin') })
+        const pollStarted = Date.now()
+        function schedulePoll() {
+          if (!isCurrent()) return
+          const timer = window.setTimeout(() => {
+            if (updateTimer.current === timer) updateTimer.current = null
+            void pollOnce()
+          }, UPDATE_RELOAD_POLL_INTERVAL_MS)
+          updateTimer.current = timer
+        }
+        const pollOnce = async () => {
+          if (!isCurrent()) return
+          if (Date.now() - pollStarted >= UPDATE_RELOAD_TIMEOUT_MS) {
+            release()
+            setRowNotice(pkg.name, { kind: 'error', text: t('pluginReloadTimeout') })
+            return
+          }
+          const pollController = new AbortController()
+          updateController.current = pollController
+          const pollTimer = window.setTimeout(() => {
+            if (updateTimer.current === pollTimer) updateTimer.current = null
+            if (typeof pollController.abort === 'function') pollController.abort()
+          }, UPDATE_RELOAD_POLL_TIMEOUT_MS)
+          updateTimer.current = pollTimer
+          let response = null
+          let failed = false
+          try {
+            response = await fetchConfig(pollController.signal)
+          } catch {
+            failed = true
+          }
+          window.clearTimeout(pollTimer)
+          if (updateTimer.current === pollTimer) updateTimer.current = null
+          if (updateController.current === pollController) updateController.current = null
+          if (!isCurrent()) return
+          if (failed || response === null) {
+            schedulePoll()
+            return
+          }
+          if (response.status === 401 || response.status === 403) {
+            pollAuthFailures += 1
+            if (pollAuthFailures >= UPDATE_RELOAD_AUTH_RETRY_LIMIT) {
+              release()
+              setRowNotice(pkg.name, { kind: 'error', text: t('pluginUpdateAuthRequired') })
+              return
+            }
+            schedulePoll()
+            return
+          }
+          if (response.status === 200) pollAuthFailures = 0
+          const payload = response.data
+          if (response.status === 200 && isRecord(payload) && payload.ok === true) {
+            const updates = isRecord(payload.pluginUpdates) ? payload.pluginUpdates : null
+            const status = updates === null ? null : updates[pkg.name]
+            if (isRecord(status) && status.phase === 'restart-required') {
+              release()
+              setRowNotice(pkg.name, { kind: 'error', text: t(restartReasonNoticeKey(status.reason)) })
+              return
+            }
+            if (isRecord(status) && status.phase === 'failed') {
+              release()
+              setRowNotice(pkg.name, { kind: 'error', text: t('pluginReloadFailed') })
+              return
+            }
+            if (isRecord(status) && status.phase === 'reloaded') {
+              release()
+              const after = typeof status.after === 'string' && status.after !== '' ? status.after : ''
+              if (after !== '') setPluginVersion(pkg.name, after)
+              setRowNotice(pkg.name, { kind: 'ok', text: t('ownedPluginReloaded') })
+              void refreshPlugins()
+              return
+            }
+            // `reloading`, a missing entry and any unknown phase keep polling.
+          }
+          schedulePoll()
+        }
+        schedulePoll()
+      }
+
+      const pluginRowNotice = (name) => {
+        const rowNotice = rowNotices[name]
+        if (rowNotice === undefined) return null
+        return h('p', {
+          className: `cfr-notice ${rowNotice.kind === 'error' ? 'cfr-notice-error' : 'cfr-notice-ok'}`,
+          role: rowNotice.kind === 'error' ? 'alert' : 'status',
+          'aria-live': rowNotice.kind === 'error' ? 'assertive' : 'polite',
+        }, rowNotice.text)
+      }
+
+      const pluginRow = (pkg) => {
+        const rowPhase = rowUpdate !== null && rowUpdate.name === pkg.name ? rowUpdate.phase : ''
+        const actionLabel = rowPhase === 'reloading'
+          ? t('reloadingPlugin')
+          : rowPhase === 'updating'
+            ? t('updatingPlugin')
+            : t('ownedPluginUpdateAction')
+        return h('div', { className: 'cfr-plugin-row', key: pkg.name },
+          h('div', { className: 'cfr-plugin-row-head' },
+            h('span', { className: 'cfr-plugin-name' }, pkg.name),
+            h('span', { className: 'cfr-plugin-versions' },
+              `${t('ownedPluginInstalled')} ${pkg.version || t('ownedPluginVersionUnknown')} · ${t('ownedPluginLatest')} ${pkg.latest || t('ownedPluginVersionUnknown')}`,
+            ),
+          ),
+          h('div', { className: 'cfr-actions' },
+            h('button', {
+              type: 'button',
+              className: 'cfr-button',
+              disabled: busy,
+              onClick: () => { void updateOwnedPlugin(pkg) },
+            }, actionLabel),
+          ),
+          pluginRowNotice(pkg.name),
+        )
+      }
+
       const currentHostname = comparableHostname(form.publicHostname)
       const hostHint = currentHostname === ''
         ? t('publicHostnameHint')
@@ -1209,6 +1527,15 @@ ${UPDATE_CSS}
             ),
           ),
         ),
+        ownedPlugins.length > 0
+          ? h('section', { className: 'cfr-section', 'aria-labelledby': 'cfr-owned-plugins-heading' },
+            h('h4', { className: 'cfr-section-title', id: 'cfr-owned-plugins-heading' }, t('sectionOwnedPlugins')),
+            h('div', { className: 'cfr-panel' },
+              h('p', { className: 'cfr-hint', style: { paddingTop: '12px' } }, t('ownedPluginsIntro')),
+              ownedPlugins.map(pluginRow),
+            ),
+          )
+          : null,
         noticeNode,
       )
     }

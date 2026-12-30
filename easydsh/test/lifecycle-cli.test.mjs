@@ -1,6 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
+import { EventEmitter } from 'node:events'
+import { isPackageName, runPnpmUpdateAsync } from '../scripts/lifecycle-core.mjs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -108,4 +110,49 @@ test('easydsh-update wraps pnpm update and reports upgraded, unchanged, missing 
     assert.equal(missing.stdout.trim(), 'EasyDSH 未安装')
     assert.deepEqual(await recordedArgs(argsFile), [['update', 'easydsh']])
   })
+})
+
+test('isPackageName accepts plain and scoped npm names and rejects argv-shaped input', () => {
+  for (const name of ['easydsh', 'easydev', '@local/easydev', '@scope/plugin', 'a', 'plugin-1.2_beta']) {
+    assert.equal(isPackageName(name), true, name)
+  }
+  for (const name of ['--flag', '../evil', 'a/b', 'a b', '@/x', '@scope', '', 'a'.repeat(215), null, 42, undefined]) {
+    assert.equal(isPackageName(name), false, String(name))
+  }
+})
+
+test('runPnpmUpdateAsync updates the requested package name and reads its own installed version', async () => {
+  for (const packageName of ['easydev', '@scope/plugin']) {
+    const dir = await mkdtemp(join(tmpdir(), 'easydsh-async-update-'))
+    try {
+      const packageFile = join(dir, 'node_modules', ...packageName.split('/'), 'package.json')
+      await mkdir(join(dir, 'node_modules', ...packageName.split('/')), { recursive: true })
+      await writeFile(packageFile, JSON.stringify({ name: packageName, version: '0.4.0' }))
+      const spawned = []
+      const result = await runPnpmUpdateAsync({
+        cwd: dir,
+        pnpmPath: '/fake/pnpm.mjs',
+        packageName,
+        spawn: (cmd, args, opts) => {
+          spawned.push({ cmd, args, opts })
+          const child = new EventEmitter()
+          child.pid = 999999
+          child.stdout = new EventEmitter()
+          child.stderr = new EventEmitter()
+          child.kill = () => {}
+          setTimeout(() => {
+            void writeFile(packageFile, JSON.stringify({ name: packageName, version: '0.5.0' }))
+              .then(() => child.emit('close', 0))
+          }, 5)
+          return child
+        },
+      })
+      assert.deepEqual(result, { ok: true, before: '0.4.0', after: '0.5.0' }, packageName)
+      assert.equal(spawned.length, 1)
+      assert.deepEqual(spawned[0].args, ['/fake/pnpm.mjs', 'update', packageName])
+      assert.equal(spawned[0].opts.cwd, dir)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  }
 })

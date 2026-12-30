@@ -307,7 +307,7 @@ await mkdir(dirname(RUNTIME_PNPM), { recursive: true })
 await writeFile(RUNTIME_PNPM, '// bundled pnpm entry fixture\n')
 
 let profileSeq = 0
-async function makeProfile({ version = '0.13.2' } = {}) {
+async function makeProfile({ version = '0.13.2', dependencies = {}, installed = {} } = {}) {
   profileSeq += 1
   const dir = join(UPDATE_FIXTURE_ROOT, `profile-${profileSeq}`)
   await mkdir(join(dir, 'node_modules', 'easydsh'), { recursive: true })
@@ -315,15 +315,28 @@ async function makeProfile({ version = '0.13.2' } = {}) {
     name: 'dsh-profile-desktop',
     private: true,
     dsh: { profile: { bundles: ['easydsh'] } },
-    dependencies: { easydsh: 'github:chenpey/easysuite#main&path:/easydsh' },
+    dependencies: { easydsh: 'github:chenpey/easysuite#main&path:/easydsh', ...dependencies },
   }))
   if (version !== null) {
     await writeFile(join(dir, 'node_modules', 'easydsh', 'package.json'), JSON.stringify({ name: 'easydsh', version }))
   }
+  // Extra installed packages (e.g. an owned `easydev`) with their own versions;
+  // a key mapped to `null` stays declared but uninstalled.
+  for (const [name, installedVersion] of Object.entries(installed)) {
+    if (installedVersion === null) continue
+    await mkdir(join(dir, 'node_modules', name), { recursive: true })
+    await writeFile(join(dir, 'node_modules', name, 'package.json'), JSON.stringify({ name, version: installedVersion }))
+  }
   return dir
 }
 
-function makeHmrCtx({ hmr, logger, entries, credentials } = {}) {
+/**
+ * Admin context whose HMR and DSH services are injectable. The default
+ * `agents`/`jobs`/`waterfall` stubs report an idle DSH, so the update busy gate
+ * (probeDshBusy) sees no live work; pass `agents: null`/`jobs: null` to model a
+ * host without those services.
+ */
+function makeHmrCtx({ hmr, logger, entries, credentials, agents, jobs, waterfall } = {}) {
   const warnings = []
   const resolvedHmr = hmr === undefined
     ? {
@@ -339,9 +352,15 @@ function makeHmrCtx({ hmr, logger, entries, credentials } = {}) {
       },
     }
     : hmr
+  const services = {
+    hmr: resolvedHmr,
+    agents: agents === undefined ? { list: async () => [] } : agents,
+    jobs: jobs === undefined ? { list: () => [] } : jobs,
+  }
   const ctx = {
-    get: (name) => (name === 'hmr' ? resolvedHmr : undefined),
+    get: (name) => services[name],
     logger: logger ?? { warn: (...args) => warnings.push(args) },
+    waterfall: waterfall ?? (async (_event, _arg, next) => next()),
     configEditor: {
       entries: () => entries ?? [{ options: { id: 'easydsh' }, config: { enabled: false } }],
       editRow: async () => {},
@@ -414,6 +433,7 @@ test('POST /easydsh/api/update updates plugin, flushes 202, and runs hmr.runExcl
   assert.equal(res.status, 202)
   assert.deepEqual(JSON.parse(res.body), {
     ok: true,
+    name: 'easydsh',
     status: 'reloading',
     before: '0.13.2',
     after: '0.13.3',
@@ -448,6 +468,7 @@ test('POST /easydsh/api/update returns 200 up-to-date and skips HMR when version
   assert.equal(res.status, 200)
   assert.deepEqual(JSON.parse(res.body), {
     ok: true,
+    name: 'easydsh',
     status: 'up-to-date',
     before: '0.13.2',
     after: '0.13.2',
@@ -668,6 +689,7 @@ test('POST /easydsh/api/update works end-to-end with default runPnpmUpdateAsync 
   assert.equal(res.status, 202)
   assert.deepEqual(JSON.parse(res.body), {
     ok: true,
+    name: 'easydsh',
     status: 'reloading',
     before: '0.13.2',
     after: '0.13.3',
@@ -977,4 +999,108 @@ test('runPnpmUpdateAsync writes .plugin-manager/run.json on spawn, clears after 
     }),
     (err) => err?.statusCode === 409 && err?.code === 'update-in-progress',
   )
+})
+
+test('a second plugin update is refused while the busy probe of the first is still pending', async () => {
+  const profileDir = await makeProfile({
+    dependencies: { easydev: 'github:chenpey/easydev' },
+    installed: { easydev: '0.4.0' },
+  })
+  let releaseGate
+  const gate = new Promise((resolve) => { releaseGate = resolve })
+  const { ctx, hmr } = makeHmrCtx({
+    agents: {
+      async list() {
+        await gate
+        return []
+      },
+    },
+  })
+  const state = { inFlight: false, reloadStatus: null }
+  const runCalls = []
+  const options = {
+    state,
+    profileDir,
+    pnpm: RUNTIME_PNPM,
+    runUpdate: async (opts) => {
+      runCalls.push(opts)
+      return { ok: true, before: '0.4.0', after: '0.5.0' }
+    },
+  }
+
+  const first = updatePluginFromUi(ctx, { ...options, name: 'easydev' })
+  // The single-flight lock is taken before the first await, so a concurrent
+  // request is refused even while the busy probe is unresolved.
+  await assert.rejects(
+    () => updatePluginFromUi(ctx, { ...options, name: 'easydev' }),
+    (err) => err?.statusCode === 409 && err?.code === 'update-in-progress',
+  )
+  assert.equal(state.inFlight, true)
+  releaseGate()
+  const outcome = await first
+  assert.equal(outcome.statusCode, 202)
+  assert.equal(outcome.payload.name, 'easydev')
+  assert.equal(runCalls.length, 1)
+  assert.equal(runCalls[0].packageName, 'easydev')
+  outcome.reload()
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  assert.equal(state.inFlight, false)
+  assert.equal(hmr.calls.length, 3)
+})
+
+test('a non-easydsh package keeps its own terminal reload state and never writes reloadStatus', async () => {
+  const profileDir = await makeProfile({
+    dependencies: { easydev: 'github:chenpey/easydev' },
+    installed: { easydev: '0.4.0' },
+  })
+  const staleReloadStatus = { phase: 'failed', detail: 'old self-update failure', sourceBootId: 'boot-old' }
+
+  const restartCtx = makeHmrCtx({
+    hmr: {
+      calls: [],
+      async runExclusive(fn) { return fn() },
+      async reconcileProfile() { return { restartReason: 'package-moved' } },
+    },
+  })
+  const restartState = { inFlight: false, reloadStatus: staleReloadStatus }
+  const restartOutcome = await updatePluginFromUi(restartCtx.ctx, {
+    name: 'easydev',
+    state: restartState,
+    profileDir,
+    pnpm: RUNTIME_PNPM,
+    runUpdate: async () => ({ ok: true, before: '0.4.0', after: '0.5.0' }),
+  })
+  restartOutcome.reload()
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  assert.deepEqual(restartState.pluginUpdates.easydev, {
+    phase: 'restart-required',
+    reason: 'package-moved',
+    sourceBootId: BOOT_ID,
+  })
+  // The bundle's own mirror is untouched: another plugin's state never leaks.
+  assert.deepEqual(restartState.reloadStatus, staleReloadStatus)
+
+  const failCtx = makeHmrCtx({
+    hmr: {
+      calls: [],
+      async runExclusive(fn) { return fn() },
+      async reconcileProfile() { throw new Error('reconcile exploded') },
+    },
+  })
+  const failState = { inFlight: false, reloadStatus: staleReloadStatus }
+  const failOutcome = await updatePluginFromUi(failCtx.ctx, {
+    name: 'easydev',
+    state: failState,
+    profileDir,
+    pnpm: RUNTIME_PNPM,
+    runUpdate: async () => ({ ok: true, before: '0.4.0', after: '0.5.0' }),
+  })
+  failOutcome.reload()
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  assert.deepEqual(failState.pluginUpdates.easydev, {
+    phase: 'failed',
+    detail: 'reconcile exploded',
+    sourceBootId: BOOT_ID,
+  })
+  assert.deepEqual(failState.reloadStatus, staleReloadStatus)
 })

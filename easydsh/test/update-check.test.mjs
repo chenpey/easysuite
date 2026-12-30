@@ -4,7 +4,9 @@ import { readFile } from 'node:fs/promises'
 import { handleApi } from '../src/admin.js'
 import {
   compareVersions,
+  createPackageUpdatesChecker,
   createUpdateChecker,
+  packageManifestUrl,
   UPDATE_MANIFEST_URL,
 } from '../src/update-check.js'
 
@@ -250,6 +252,85 @@ test('the bundled dist admin resolves ../package.json from dist and serves /upda
     assert.equal(payload.latest, '999.0.0')
     assert.equal(payload.hasUpdate, true)
     assert.equal(fetches, 1)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('packageManifestUrl maps owned pnpm github specs and rejects every non-mappable shape', () => {
+  const accepted = [
+    ['github:chenpey/easydev', 'https://raw.githubusercontent.com/chenpey/easydev/HEAD/package.json'],
+    ['github:chenpey/easysuite#main&path:/easydsh', 'https://raw.githubusercontent.com/chenpey/easysuite/main/easydsh/package.json'],
+    ['github:chenpey/easysuite#main&path:easydsh', 'https://raw.githubusercontent.com/chenpey/easysuite/main/easydsh/package.json'],
+    ['GitHub:ChenPeY/easysuite#v0.15.0&path:/easydsh', 'https://raw.githubusercontent.com/chenpey/easysuite/v0.15.0/easydsh/package.json'],
+    [UPDATE_MANIFEST_URL.replace('https://raw.githubusercontent.com/chenpey/easysuite/main/easydsh/package.json', 'github:chenpey/easysuite#main&path:/easydsh'), UPDATE_MANIFEST_URL],
+  ]
+  for (const [spec, url] of accepted) assert.equal(packageManifestUrl(spec), url, spec)
+  const rejected = [
+    'github:chenpey/easysuite#main&path:/a/../b',
+    'github:chenpey/x#.',
+    'github:chenpey/.',
+    'github:other/repo',
+    'github:chenpey/',
+    'github:chenpey/a?b',
+    'github:chenpey/a#main#two',
+    'github:chenpey/a#main&path:/d&path:/e',
+    'github:chenpey/a#',
+    'https://github.com/chenpey/easysuite',
+    'npm:left-pad',
+    '../local',
+    '',
+    null,
+  ]
+  for (const spec of rejected) assert.equal(packageManifestUrl(spec), null, String(spec))
+})
+
+test('createPackageUpdatesChecker fetches per package, degrades silently, and caches on the list identity', async () => {
+  const clock = fixedClock()
+  const requested = []
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    requested.push(String(url))
+    if (String(url).includes('/broken/')) return { ok: false, status: 500, async json() { return {} } }
+    return manifestResponse('0.15.0')
+  }
+  try {
+    const checker = createPackageUpdatesChecker({ now: clock.now })
+    const packages = [
+      { name: 'easydsh', version: '0.14.0', spec: 'github:chenpey/easysuite#main&path:/easydsh' },
+      { name: 'broken', version: '1.0.0', spec: 'github:chenpey/broken' },
+      { name: 'unmappable', version: '1.0.0', spec: 'npm:left-pad' },
+    ]
+
+    const first = await checker.check({ packages })
+    assert.equal(first.checkedAt, 1_000)
+    assert.equal(requested.length, 2, 'only mappable specs are fetched, in parallel')
+    const byName = new Map(first.packages.map((entry) => [entry.name, entry]))
+    assert.deepEqual(byName.get('easydsh'), { name: 'easydsh', latest: '0.15.0', hasUpdate: true })
+    assert.equal(byName.get('broken').latest, null)
+    assert.equal(byName.get('broken').hasUpdate, false)
+    assert.match(byName.get('broken').error, /HTTP 500/)
+    assert.equal(byName.get('unmappable').latest, null)
+    assert.equal(byName.get('unmappable').hasUpdate, false)
+    assert.match(byName.get('unmappable').error, /not a mappable github:chenpey repository spec/)
+
+    // Same list identity within the TTL: no extra requests.
+    clock.advance(1_000)
+    const cachedAnswer = await checker.check({ packages })
+    assert.equal(requested.length, 2)
+    assert.deepEqual(cachedAnswer, first)
+
+    // A version change invalidates the cached answer; refresh bypasses the TTL.
+    const changed = [{ ...packages[0], version: '0.15.0' }]
+    const refreshed = await checker.check({ packages: changed })
+    assert.equal(requested.length, 3)
+    assert.deepEqual(byName.get('easydsh'), { name: 'easydsh', latest: '0.15.0', hasUpdate: true })
+    assert.deepEqual(refreshed.packages, [{ name: 'easydsh', latest: '0.15.0', hasUpdate: false }])
+
+    clock.advance(60_001)
+    const explicitRefresh = await checker.check({ packages: changed, refresh: true })
+    assert.equal(requested.length, 4)
+    assert.deepEqual(explicitRefresh.packages, [{ name: 'easydsh', latest: '0.15.0', hasUpdate: false }])
   } finally {
     globalThis.fetch = originalFetch
   }

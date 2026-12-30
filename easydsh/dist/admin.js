@@ -2,7 +2,7 @@
 
 // src/admin.js
 import { randomUUID } from "node:crypto";
-import { existsSync as existsSync2 } from "node:fs";
+import { existsSync as existsSync3 } from "node:fs";
 
 // src/errors.js
 function errorMessage(error) {
@@ -1213,6 +1213,11 @@ import { homedir } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 var PACKAGE_NAME = "easydsh";
+var MAX_PACKAGE_NAME_LENGTH = 214;
+var PACKAGE_NAME_RE = /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/iu;
+function isPackageName(value) {
+  return typeof value === "string" && value.length <= MAX_PACKAGE_NAME_LENGTH && PACKAGE_NAME_RE.test(value);
+}
 var PNPM_JS_ENTRY_RE = /^pnpm(?:[-.]?\w+)?\.(?:c?js|mjs)$/iu;
 var UPDATE_TIMEOUT_MS = 12e4;
 var MAX_OUTPUT_CHARS = 2e3;
@@ -1238,9 +1243,6 @@ function readInstalledPackageVersion(profileDir, name2) {
   } catch {
     return "";
   }
-}
-function readInstalledVersion(profileDir) {
-  return readInstalledPackageVersion(profileDir, PACKAGE_NAME);
 }
 function looksLikeProfileDir(dir, { exists, readPackage }) {
   const packageFile = join(dir, "package.json");
@@ -1462,17 +1464,19 @@ function runPnpmUpdateAsync({
   env = process.env,
   execPath = process.execPath,
   pnpmPath,
+  packageName = PACKAGE_NAME,
   timeoutMs = UPDATE_TIMEOUT_MS,
   killGraceMs = 3e3,
   killSettleMs = 5e3,
   platform = process.platform,
   kill = process.kill,
   spawn = spawnProcess,
-  readVersion = readInstalledVersion
+  readVersion
 } = {}) {
   const override = typeof env?.DSH_DESKTOP_NODE_EXECUTABLE === "string" ? env.DSH_DESKTOP_NODE_EXECUTABLE.trim() : "";
   const nodeExec = override !== "" ? override : execPath;
-  const before = readVersion(cwd);
+  const readInstalled = typeof readVersion === "function" ? (dir) => readVersion(dir, packageName) : (dir) => readInstalledPackageVersion(dir, packageName);
+  const before = readInstalled(cwd);
   return new Promise((resolvePromise) => {
     let settled = false;
     let timedOut = false;
@@ -1496,7 +1500,7 @@ function runPnpmUpdateAsync({
     };
     let child;
     try {
-      child = spawn(nodeExec, [pnpmPath, "update", PACKAGE_NAME], {
+      child = spawn(nodeExec, [pnpmPath, "update", packageName], {
         cwd,
         env: sanitizePnpmEnv(env, { nodeExec }),
         detached: platform !== "win32",
@@ -1564,14 +1568,83 @@ function runPnpmUpdateAsync({
         });
         return;
       }
-      const after = readVersion(cwd);
+      const after = readInstalled(cwd);
       finish({ ok: true, before, after });
     });
   });
 }
 
+// src/owned-plugins.js
+import { existsSync as existsSync2, readFileSync as readFileSync2 } from "node:fs";
+import { join as join2 } from "node:path";
+var OWNED_SPEC_RE = /^github:chenpey\//iu;
+function isRecord2(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+function listOwnedPackages(profileDir, { exists = existsSync2, readFile } = {}) {
+  if (typeof profileDir !== "string" || profileDir === "") return [];
+  const manifestFile = join2(profileDir, "package.json");
+  if (!exists(manifestFile)) return [];
+  let manifest;
+  try {
+    manifest = JSON.parse(typeof readFile === "function" ? readFile(manifestFile) : readFileSync2(manifestFile, "utf8"));
+  } catch {
+    return [];
+  }
+  if (!isRecord2(manifest) || !isRecord2(manifest.dependencies)) return [];
+  const packages = [];
+  for (const [name2, spec] of Object.entries(manifest.dependencies)) {
+    if (typeof spec !== "string" || !OWNED_SPEC_RE.test(spec.trim())) continue;
+    if (!isPackageName(name2)) continue;
+    const version = readInstalledPackageVersion(profileDir, name2);
+    if (version === "") continue;
+    packages.push({ name: name2, version, spec });
+  }
+  packages.sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0);
+  return packages;
+}
+function readService(ctx, name2) {
+  return typeof ctx?.get === "function" ? ctx.get(name2) : ctx?.[name2];
+}
+async function probeDshBusy(ctx) {
+  try {
+    const agents = readService(ctx, "agents");
+    const jobs = readService(ctx, "jobs");
+    if (agents === void 0 || agents === null || typeof agents.list !== "function") return "unknown";
+    if (jobs === void 0 || jobs === null || typeof jobs.list !== "function") return "unknown";
+    if (typeof ctx?.waterfall !== "function") return "unknown";
+    const liveAgents = await agents.list();
+    if (!Array.isArray(liveAgents)) return "unknown";
+    for (const agent of liveAgents) {
+      if (!isRecord2(agent) || typeof agent.id !== "string" || agent.id === "" || typeof agent.status !== "string") return "unknown";
+      if (!isRecord2(agent.inbox) || !Array.isArray(agent.inbox.nextTurn) || !Array.isArray(agent.inbox.nextStep)) return "unknown";
+    }
+    if (liveAgents.some((agent) => agent.status === "running" || agent.inbox.nextTurn.length > 0 || agent.inbox.nextStep.length > 0)) return "busy";
+    for (const scope of [void 0, ...liveAgents.map((agent) => agent.id)]) {
+      const roster = await jobs.list(scope);
+      if (!Array.isArray(roster)) return "unknown";
+      for (const job of roster) {
+        if (!isRecord2(job) || typeof job.status !== "string") return "unknown";
+        if (job.status === "running" || job.status === "stopping") return "busy";
+      }
+    }
+    for (const agent of liveAgents) {
+      const activity = await ctx.waterfall("workspace/session-activity", { sessionId: agent.id }, () => Promise.resolve([]));
+      if (!Array.isArray(activity)) return "unknown";
+      for (const entry of activity) {
+        if (!isRecord2(entry) || typeof entry.kind !== "string") return "unknown";
+        if (entry.kind === "schedule") return "busy";
+      }
+    }
+    return "idle";
+  } catch (error) {
+    ctx?.logger?.warn?.("easydsh: \u65E0\u6CD5\u786E\u8BA4 DSH \u662F\u5426\u7A7A\u95F2", error);
+    return "unknown";
+  }
+}
+
 // src/update-check.js
-import { readFileSync as readFileSync2 } from "node:fs";
+import { readFileSync as readFileSync3 } from "node:fs";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 var UPDATE_MANIFEST_URL = "https://raw.githubusercontent.com/chenpey/easysuite/main/easydsh/package.json";
 var DEFAULT_TTL_MS = 60 * 1e3;
@@ -1597,7 +1670,7 @@ function compareVersions(a, b) {
   return left.prerelease < right.prerelease ? -1 : 1;
 }
 function defaultReadLocalVersion() {
-  const manifest = JSON.parse(readFileSync2(fileURLToPath2(new URL("../package.json", import.meta.url)), "utf8"));
+  const manifest = JSON.parse(readFileSync3(fileURLToPath2(new URL("../package.json", import.meta.url)), "utf8"));
   return String(manifest?.version ?? "");
 }
 function shortMessage(error) {
@@ -1653,13 +1726,103 @@ function createUpdateChecker(internals = {}) {
     }
   };
 }
+var OWNED_OWNER = "chenpey";
+var SAFE_SPEC_SEGMENT_RE = /^[0-9A-Za-z._-]+$/u;
+var isSafeSegment = (segment) => typeof segment === "string" && segment !== "" && segment !== "." && SAFE_SPEC_SEGMENT_RE.test(segment);
+function packageManifestUrl(spec) {
+  if (typeof spec !== "string") return null;
+  const value = spec.trim();
+  if (!/^github:/iu.test(value) || /[\s?\\]/u.test(value) || value.includes("..")) return null;
+  const body = value.slice("github:".length);
+  const hashIndex = body.indexOf("#");
+  const base = hashIndex === -1 ? body : body.slice(0, hashIndex);
+  const fragment = hashIndex === -1 ? "" : body.slice(hashIndex + 1);
+  const [owner, repo, ...extra] = base.split("/");
+  if (extra.length > 0 || typeof owner !== "string" || owner.toLowerCase() !== OWNED_OWNER) return null;
+  if (!isSafeSegment(repo)) return null;
+  let ref = "HEAD";
+  let subdir = "";
+  if (hashIndex !== -1) {
+    if (fragment === "" || fragment.includes("#")) return null;
+    let refSeen = false;
+    let pathSeen = false;
+    for (const param of fragment.split("&")) {
+      if (param === "") return null;
+      if (param.startsWith("path:")) {
+        if (pathSeen) return null;
+        pathSeen = true;
+        const raw = param.slice("path:".length);
+        const segments = (raw.startsWith("/") ? raw.slice(1) : raw).split("/");
+        if (segments.some((segment) => !isSafeSegment(segment))) return null;
+        subdir = segments.join("/");
+        continue;
+      }
+      if (refSeen || !isSafeSegment(param)) return null;
+      refSeen = true;
+      ref = param;
+    }
+  }
+  return `https://raw.githubusercontent.com/${OWNED_OWNER}/${repo}/${ref}/${subdir === "" ? "" : `${subdir}/`}package.json`;
+}
+function createPackageUpdatesChecker(internals = {}) {
+  const ttlMs = internals.ttlMs ?? DEFAULT_TTL_MS;
+  const timeoutMs = internals.timeoutMs ?? DEFAULT_TIMEOUT_MS2;
+  const now = internals.now ?? Date.now;
+  let cached = null;
+  const probeOne = async (pkg) => {
+    const name2 = typeof pkg?.name === "string" ? pkg.name : "";
+    const failed = (error) => ({ name: name2, latest: null, hasUpdate: false, error });
+    try {
+      const manifestUrl = packageManifestUrl(pkg?.spec);
+      if (manifestUrl === null) return failed("package spec is not a mappable github:chenpey repository spec");
+      const fetchImpl = internals.fetch ?? ((url, init) => globalThis.fetch(url, init));
+      const response = await fetchImpl(manifestUrl, {
+        signal: AbortSignal.timeout(timeoutMs),
+        headers: { accept: "application/json" }
+      });
+      if (!response?.ok) {
+        return failed(`manifest request failed with HTTP ${response?.status ?? "error"}`);
+      }
+      let manifest;
+      try {
+        manifest = await response.json();
+      } catch (error) {
+        return failed(`manifest is not valid JSON: ${shortMessage(error)}`);
+      }
+      const latest = typeof manifest?.version === "string" ? manifest.version.trim() : "";
+      if (!VERSION_RE.test(latest)) {
+        return failed("manifest version is missing or not a valid x.y.z version");
+      }
+      const installed = typeof pkg?.version === "string" ? pkg.version.trim() : "";
+      if (!VERSION_RE.test(installed)) {
+        return { name: name2, latest, hasUpdate: false, error: "installed version is missing or not a valid x.y.z version" };
+      }
+      return { name: name2, latest, hasUpdate: compareVersions(latest, installed) > 0 };
+    } catch (error) {
+      return failed(shortMessage(error));
+    }
+  };
+  return {
+    async check(options = {}) {
+      const checkedAt = now();
+      const packages = Array.isArray(options?.packages) ? options.packages : [];
+      const key = packages.map((pkg) => `${String(pkg?.name ?? "")}\0${String(pkg?.version ?? "")}\0${String(pkg?.spec ?? "")}`).join("");
+      if (options?.refresh !== true && cached !== null && cached.key === key && checkedAt - cached.checkedAt < ttlMs) {
+        return cached.result;
+      }
+      const result = { checkedAt, packages: await Promise.all(packages.map((pkg) => probeOne(pkg))) };
+      cached = { key, checkedAt, result };
+      return result;
+    }
+  };
+}
 
 // src/admin.js
 var name = "easydsh-admin";
 var inject = ["webServer", "configEditor", "credentials"];
 var BOOT_ID = randomUUID();
 var UPDATE_STATE_SYMBOL = Symbol.for("easydsh.updateState");
-var defaultUpdateState = globalThis[UPDATE_STATE_SYMBOL] ??= { inFlight: false, reloadStatus: null };
+var defaultUpdateState = globalThis[UPDATE_STATE_SYMBOL] ??= { inFlight: false, reloadStatus: null, pluginUpdates: {} };
 var API_PREFIX = "/easydsh/api";
 var MAX_BODY_BYTES = 64 * 1024;
 var MAX_TOKEN_LENGTH2 = 16 * 1024;
@@ -1675,6 +1838,7 @@ var SESSION_DELETE_ERROR_MAP = {
 };
 var FIBER_STATE_ACTIVE = 2;
 var updateChecker = createUpdateChecker();
+var packageUpdatesChecker = createPackageUpdatesChecker();
 var AdminError = class extends Error {
   constructor(message, statusCode = 400, code = "invalid-request", extra = {}) {
     super(message);
@@ -1684,8 +1848,15 @@ var AdminError = class extends Error {
     Object.assign(this, extra);
   }
 };
-function isRecord2(value) {
+function isRecord3(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+function setPackageReloadStatus(state, name2, status) {
+  if (!isRecord3(state)) return;
+  const map = state.pluginUpdates ??= {};
+  if (status === null) delete map[name2];
+  else map[name2] = status;
+  if (name2 === PACKAGE_NAME) state.reloadStatus = status;
 }
 function isOwnerPeer(peer) {
   return peer !== null && typeof peer === "object" && peer.principal?.kind === "owner";
@@ -1701,7 +1872,7 @@ function isLoopbackAddress(address) {
   return /^127(?:\.\d{1,3}){3}$/.test(raw) || /^::ffff:127(?:\.\d{1,3}){3}$/.test(raw);
 }
 function isViaCloudflare(headers, publicHostname = "", remoteAddress = "") {
-  const h = isRecord2(headers) ? headers : {};
+  const h = isRecord3(headers) ? headers : {};
   if (h["cf-ray"] !== void 0 || h["cf-connecting-ip"] !== void 0 || h["cf-access-jwt-assertion"] !== void 0) return true;
   const host = bareHost(h.host);
   const name2 = canonicalHostnameOrEmpty(publicHostname);
@@ -1738,7 +1909,7 @@ function isPublicHostTrusted(trustedHosts, publicHostname) {
   });
 }
 function projectConfig(source) {
-  const src = isRecord2(source) ? source : {};
+  const src = isRecord3(source) ? source : {};
   const string = (key) => typeof src[key] === "string" ? src[key] : "";
   const allowedIdentities = Array.isArray(src.allowedIdentities) ? src.allowedIdentities.filter((item) => typeof item === "string").map((item) => item.trim()).filter(Boolean) : [];
   return {
@@ -1751,7 +1922,7 @@ function projectConfig(source) {
   };
 }
 function sanitizeUiConfig(input) {
-  if (!isRecord2(input)) throw new AdminError("config \u5FC5\u987B\u662F\u5BF9\u8C61", 400, "invalid-config");
+  if (!isRecord3(input)) throw new AdminError("config \u5FC5\u987B\u662F\u5BF9\u8C61", 400, "invalid-config");
   if (typeof input.enabled !== "boolean") throw new AdminError("enabled \u5FC5\u987B\u662F\u5E03\u5C14\u503C", 400, "invalid-config");
   const strings = ["publicHostname", "teamDomain", "audience"];
   for (const key of strings) {
@@ -1778,11 +1949,11 @@ function sanitizeUiConfig(input) {
 function entryConfig(entry) {
   if (entry === void 0) return {};
   const effective = entry.fiber?.effectiveConfig;
-  if (isRecord2(effective)) return effective;
-  return isRecord2(entry.options?.config) ? entry.options.config : {};
+  if (isRecord3(effective)) return effective;
+  return isRecord3(entry.options?.config) ? entry.options.config : {};
 }
 function rawConfig(entry) {
-  return isRecord2(entry?.options?.config) ? entry.options.config : {};
+  return isRecord3(entry?.options?.config) ? entry.options.config : {};
 }
 function effectiveTrustedHosts(connection) {
   const value = connection?.fiber?.effectiveConfig?.trustedHosts;
@@ -1820,7 +1991,7 @@ function canonicalHostnameOrEmpty(value) {
   }
 }
 function sanitizeInternalPatch(input) {
-  if (!isRecord2(input)) return {};
+  if (!isRecord3(input)) return {};
   const patch = {};
   if (typeof input.managedAccessAppId === "string") patch.managedAccessAppId = input.managedAccessAppId.trim();
   if (input.managedTrustedHosts !== void 0) patch.managedTrustedHosts = normalizeManagedTrustedHosts(input.managedTrustedHosts);
@@ -1880,12 +2051,12 @@ async function snapshotStoredApiToken(ctx) {
   return { stored: true, value };
 }
 function profileDirFromOptions(options) {
-  const opts = isRecord2(options) ? options : {};
+  const opts = isRecord3(options) ? options : {};
   if ("profileDir" in opts) return opts.profileDir;
   return resolveProfileDir({
     moduleUrl: opts.moduleUrl ?? import.meta.url,
     env: opts.env ?? process.env,
-    exists: typeof opts.exists === "function" ? opts.exists : existsSync2,
+    exists: typeof opts.exists === "function" ? opts.exists : existsSync3,
     ...opts.home === void 0 ? {} : { home: opts.home }
   });
 }
@@ -1911,7 +2082,8 @@ async function describeState(ctx, headers, remoteAddress = "", { strictApiToken 
     apiTokenSource: apiTokenState.source,
     localOrigin: ctx.webServer.getOrigin(),
     bootId: BOOT_ID,
-    reloadStatus: isRecord2(updateState?.reloadStatus) ? updateState.reloadStatus : null
+    reloadStatus: isRecord3(updateState?.reloadStatus) ? updateState.reloadStatus : null,
+    pluginUpdates: isRecord3(updateState?.pluginUpdates) ? { ...updateState.pluginUpdates } : {}
   };
 }
 async function readJsonBody(req) {
@@ -1940,8 +2112,24 @@ async function readJsonBody(req) {
   } catch {
     throw new AdminError("\u8BF7\u6C42\u4F53\u4E0D\u662F\u6709\u6548 JSON", 400, "invalid-json");
   }
-  if (!isRecord2(parsed)) throw new AdminError("\u8BF7\u6C42\u4F53\u5FC5\u987B\u662F JSON \u5BF9\u8C61", 400, "invalid-json");
+  if (!isRecord3(parsed)) throw new AdminError("\u8BF7\u6C42\u4F53\u5FC5\u987B\u662F JSON \u5BF9\u8C61", 400, "invalid-json");
   return parsed;
+}
+async function readOptionalJsonBody(req) {
+  const contentType = req?.headers?.["content-type"];
+  if (contentType !== void 0 && contentType !== "") return readJsonBody(req);
+  const headers = isRecord3(req?.headers) ? req.headers : {};
+  const declaredLength = Number(headers["content-length"]);
+  if (headers["transfer-encoding"] !== void 0 || Number.isFinite(declaredLength) && declaredLength > 0) {
+    throw new AdminError("Content-Type \u5FC5\u987B\u662F application/json", 415, "unsupported-media-type");
+  }
+  if (typeof req?.[Symbol.asyncIterator] !== "function") return {};
+  for await (const chunk of req) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    if (buffer.length > 0) throw new AdminError("Content-Type \u5FC5\u987B\u662F application/json", 415, "unsupported-media-type");
+    break;
+  }
+  return {};
 }
 var writeQueues = /* @__PURE__ */ new WeakMap();
 var pendingWrites = /* @__PURE__ */ new WeakMap();
@@ -1982,7 +2170,7 @@ async function prepareSavePlan(ctx, headers, body, { remoteAddress = "", forceCr
   if (isViaCloudflare(headers, current.publicHostname, remoteAddress)) {
     throw new AdminError("\u6B63\u5728\u7ECF Cloudflare \u516C\u7F51\u8BBF\u95EE\uFF1A\u4FDD\u5B58\u4F1A\u91CD\u542F\u96A7\u9053\u5E76\u65AD\u5F00\u5F53\u524D\u8FDE\u63A5\uFF0C\u6B64\u5904\u53EA\u8BFB\u3002\u8BF7\u5728\u672C\u673A DSH \u9875\u9762\uFF08localOrigin\uFF09\u7684 Plugins \u914D\u7F6E\u9875\u4FEE\u6539\u5E76\u4FDD\u5B58\u3002", 403, "remote-save-disabled");
   }
-  if (!isRecord2(body)) throw new AdminError("\u8BF7\u6C42\u4F53\u5FC5\u987B\u662F JSON \u5BF9\u8C61", 400, "invalid-json");
+  if (!isRecord3(body)) throw new AdminError("\u8BF7\u6C42\u4F53\u5FC5\u987B\u662F JSON \u5BF9\u8C61", 400, "invalid-json");
   const patch = sanitizeUiConfig(body.config);
   if (body.tunnelToken !== void 0 && typeof body.tunnelToken !== "string") throw new AdminError("tunnelToken \u5FC5\u987B\u662F\u5B57\u7B26\u4E32", 400, "invalid-config");
   const tunnelToken = typeof body.tunnelToken === "string" ? body.tunnelToken.trim() : "";
@@ -2371,7 +2559,7 @@ async function provisionFromUiLocked(ctx, headers, body, options = {}) {
   const ensureNotAborted = () => {
     if (signal?.aborted === true) throw abortProvision();
   };
-  if (!isRecord2(body)) throw new AdminError("\u8BF7\u6C42\u4F53\u5FC5\u987B\u662F JSON \u5BF9\u8C61", 400, "invalid-json");
+  if (!isRecord3(body)) throw new AdminError("\u8BF7\u6C42\u4F53\u5FC5\u987B\u662F JSON \u5BF9\u8C61", 400, "invalid-json");
   const patch = sanitizeUiConfig(body.config);
   ensureNotAborted();
   const apiTokenInput = readApiTokenInput(body);
@@ -2560,7 +2748,7 @@ async function cleanupFromUiLocked(ctx, headers, body, options = {}) {
   if (isViaCloudflare(headers, current.publicHostname, remoteAddress)) {
     throw new AdminError("\u6B63\u5728\u7ECF Cloudflare \u516C\u7F51\u8BBF\u95EE\uFF1A\u4FDD\u5B58\u4F1A\u91CD\u542F\u96A7\u9053\u5E76\u65AD\u5F00\u5F53\u524D\u8FDE\u63A5\uFF0C\u6B64\u5904\u53EA\u8BFB\u3002\u8BF7\u5728\u672C\u673A DSH \u9875\u9762\uFF08localOrigin\uFF09\u7684 Plugins \u914D\u7F6E\u9875\u4FEE\u6539\u5E76\u4FDD\u5B58\u3002", 403, "remote-save-disabled");
   }
-  if (!isRecord2(body)) throw new AdminError("\u8BF7\u6C42\u4F53\u5FC5\u987B\u662F JSON \u5BF9\u8C61", 400, "invalid-json");
+  if (!isRecord3(body)) throw new AdminError("\u8BF7\u6C42\u4F53\u5FC5\u987B\u662F JSON \u5BF9\u8C61", 400, "invalid-json");
   if (body.deleteCloudflareResources !== void 0 && typeof body.deleteCloudflareResources !== "boolean") {
     throw new AdminError("deleteCloudflareResources \u5FC5\u987B\u662F\u5E03\u5C14\u503C", 400, "invalid-config");
   }
@@ -2680,8 +2868,12 @@ function createRequestAbort(req, res) {
   return { controller, cleanup };
 }
 async function updatePluginFromUi(ctx, options = {}) {
-  const opts = isRecord2(options) ? options : {};
-  const state = isRecord2(opts.state) ? opts.state : defaultUpdateState;
+  const opts = isRecord3(options) ? options : {};
+  const state = isRecord3(opts.state) ? opts.state : defaultUpdateState;
+  const targetName = opts.name === void 0 ? PACKAGE_NAME : opts.name;
+  if (!isPackageName(targetName)) {
+    throw new AdminError("\u66F4\u65B0\u76EE\u6807\u5FC5\u987B\u662F\u6709\u6548\u7684\u63D2\u4EF6\u5305\u540D\u3002", 400, "invalid-package-name");
+  }
   if (state.inFlight === true) {
     throw new AdminError("\u63D2\u4EF6\u6B63\u5728\u66F4\u65B0\uFF0C\u8BF7\u7A0D\u5019\u518D\u8BD5\u3002", 409, "update-in-progress");
   }
@@ -2694,23 +2886,35 @@ async function updatePluginFromUi(ctx, options = {}) {
   }
   const profileDir = profileDirFromOptions(opts);
   if (typeof profileDir !== "string" || profileDir === "") {
-    throw new AdminError("\u5F53\u524D\u73AF\u5883\u65E0\u6CD5\u81EA\u52A8\u66F4\u65B0\u63D2\u4EF6\uFF08\u627E\u4E0D\u5230 DSH profile \u76EE\u5F55\uFF09\uFF1B\u8BF7\u5728\u7EC8\u7AEF\u8FD0\u884C easydsh-update\u3002", 503, "update-unavailable");
+    throw new AdminError(`\u5F53\u524D\u73AF\u5883\u65E0\u6CD5\u81EA\u52A8\u66F4\u65B0\u63D2\u4EF6\uFF08\u627E\u4E0D\u5230 DSH profile \u76EE\u5F55\uFF09\uFF1B\u8BF7\u5728 profile \u76EE\u5F55\u8FD0\u884C pnpm update ${targetName}\u3002`, 503, "update-unavailable");
   }
   const env = opts.env ?? process.env;
   const execPath = typeof opts.execPath === "string" ? opts.execPath : process.execPath;
-  const exists = typeof opts.exists === "function" ? opts.exists : existsSync2;
+  const exists = typeof opts.exists === "function" ? opts.exists : existsSync3;
+  const owned = listOwnedPackages(profileDir, { exists });
+  if (!owned.some((pkg) => pkg.name === targetName)) {
+    throw new AdminError(`${targetName} \u4E0D\u5728\u53EF\u66F4\u65B0\u7684\u81EA\u5199\u63D2\u4EF6\u6E05\u5355\u4E2D\uFF08\u53EA\u66F4\u65B0 profile \u4F9D\u8D56\u91CC\u6765\u6E90\u4E3A github:chenpey/... \u7684\u5DF2\u5B89\u88C5\u63D2\u4EF6\uFF09\u3002`, 403, "package-not-allowed");
+  }
   const pnpm = opts.pnpm !== void 0 ? opts.pnpm : resolveBundledPnpm({ env, execPath, exists });
   if (pnpm === null || pnpm === void 0) {
-    throw new AdminError("\u5F53\u524D\u73AF\u5883\u65E0\u6CD5\u81EA\u52A8\u66F4\u65B0\u63D2\u4EF6\uFF08\u627E\u4E0D\u5230\u968F DSH \u5B89\u88C5\u7684 pnpm\uFF09\uFF1B\u8BF7\u5728\u7EC8\u7AEF\u8FD0\u884C easydsh-update\u3002", 503, "update-unavailable");
+    throw new AdminError(`\u5F53\u524D\u73AF\u5883\u65E0\u6CD5\u81EA\u52A8\u66F4\u65B0\u63D2\u4EF6\uFF08\u627E\u4E0D\u5230\u968F DSH \u5B89\u88C5\u7684 pnpm\uFF09\uFF1B\u8BF7\u5728 profile \u76EE\u5F55\u8FD0\u884C pnpm update ${targetName}\u3002`, 503, "update-unavailable");
   }
   state.inFlight = true;
-  state.reloadStatus = null;
   let handoffToReload = false;
   try {
+    const busy = await probeDshBusy(ctx);
+    if (busy === "busy") {
+      throw new AdminError("DSH \u6B63\u5728\u8FD0\u884C\u4EFB\u52A1\u6216\u5B58\u5728\u6392\u961F/\u5B9A\u65F6\u4EFB\u52A1\uFF0C\u8BF7\u7B49\u4EFB\u52A1\u7ED3\u675F\u540E\u518D\u66F4\u65B0\u63D2\u4EF6\u3002", 409, "dsh-busy");
+    }
+    if (busy !== "idle") {
+      throw new AdminError("\u65E0\u6CD5\u786E\u8BA4 DSH \u5F53\u524D\u662F\u5426\u7A7A\u95F2\uFF0C\u4E3A\u907F\u514D\u4E2D\u65AD\u6B63\u5728\u8FDB\u884C\u7684\u4EFB\u52A1\uFF0C\u6682\u65F6\u4E0D\u5141\u8BB8\u66F4\u65B0\u63D2\u4EF6\u3002", 503, "busy-unknown");
+    }
+    setPackageReloadStatus(state, targetName, null);
     const runUpdate = typeof opts.runUpdate === "function" ? opts.runUpdate : runPnpmUpdateAsync;
     const runLocked = () => runUpdate({
       cwd: profileDir,
       pnpmPath: pnpm,
+      packageName: targetName,
       env,
       execPath,
       ...typeof opts.readVersion === "function" ? { readVersion: opts.readVersion } : {},
@@ -2743,28 +2947,28 @@ async function updatePluginFromUi(ctx, options = {}) {
     if (before !== null && after !== null && before === after) {
       return {
         statusCode: 200,
-        payload: { ok: true, status: "up-to-date", before, after, bootId: BOOT_ID },
+        payload: { ok: true, name: targetName, status: "up-to-date", before, after, bootId: BOOT_ID },
         reload: null
       };
     }
     handoffToReload = true;
-    state.reloadStatus = { phase: "reloading", sourceBootId: BOOT_ID };
+    setPackageReloadStatus(state, targetName, { phase: "reloading", sourceBootId: BOOT_ID });
     const reload = () => {
       void Promise.resolve().then(() => hmr.runExclusive(() => hmr.reconcileProfile())).then((reconciliation) => {
         const hasRestartReason = typeof reconciliation?.restartReason === "string" && reconciliation.restartReason !== "";
         const hasPending = Array.isArray(reconciliation?.pending) && reconciliation.pending.length > 0;
         if (hasRestartReason || hasPending) {
-          state.reloadStatus = {
+          setPackageReloadStatus(state, targetName, {
             phase: "restart-required",
             reason: hasRestartReason ? reconciliation.restartReason : reconciliation.pending[0]?.reason ?? "pending-modules",
             sourceBootId: BOOT_ID
-          };
+          });
           ctx?.logger?.warn?.("easydsh: \u63D2\u4EF6\u5DF2\u66F4\u65B0\uFF0C\u4F46\u9700\u8981\u91CD\u542F DSH \u624D\u80FD\u751F\u6548", reconciliation);
         } else {
-          state.reloadStatus = { phase: "reloaded", sourceBootId: BOOT_ID };
+          setPackageReloadStatus(state, targetName, targetName === PACKAGE_NAME ? { phase: "reloaded", sourceBootId: BOOT_ID } : { phase: "reloaded", sourceBootId: BOOT_ID, before, after, postUpdateHint: true });
         }
       }).catch((error) => {
-        state.reloadStatus = { phase: "failed", detail: errorMessage(error), sourceBootId: BOOT_ID };
+        setPackageReloadStatus(state, targetName, { phase: "failed", detail: errorMessage(error), sourceBootId: BOOT_ID });
         ctx?.logger?.warn?.("easydsh: HMR \u91CD\u8F7D\u63D2\u4EF6\u5931\u8D25", error);
       }).finally(() => {
         state.inFlight = false;
@@ -2772,7 +2976,7 @@ async function updatePluginFromUi(ctx, options = {}) {
     };
     return {
       statusCode: 202,
-      payload: { ok: true, status: "reloading", before, after, bootId: BOOT_ID },
+      payload: { ok: true, name: targetName, status: "reloading", before, after, bootId: BOOT_ID },
       reload
     };
   } finally {
@@ -2780,7 +2984,7 @@ async function updatePluginFromUi(ctx, options = {}) {
   }
 }
 async function deleteSessionFromUi(ctx, body) {
-  if (!isRecord2(body)) throw new AdminError("\u8BF7\u6C42\u4F53\u5FC5\u987B\u662F JSON \u5BF9\u8C61", 400, "invalid-json");
+  if (!isRecord3(body)) throw new AdminError("\u8BF7\u6C42\u4F53\u5FC5\u987B\u662F JSON \u5BF9\u8C61", 400, "invalid-json");
   const sessionId = body.sessionId;
   if (typeof sessionId !== "string" || sessionId.trim() === "" || sessionId !== sessionId.trim() || sessionId.length > MAX_SESSION_ID_LENGTH) {
     throw new AdminError("sessionId \u5FC5\u987B\u662F\u975E\u7A7A\u5B57\u7B26\u4E32", 400, "invalid-session-id");
@@ -2812,7 +3016,7 @@ async function deleteSessionFromUi(ctx, body) {
   return { ok: true, sessionId, deletedSessionIds: deletedIds.length > 0 ? deletedIds : [sessionId] };
 }
 async function handleApi(ctx, req, res, peer, options = {}) {
-  const apiOptions = isRecord2(options) ? options : {};
+  const apiOptions = isRecord3(options) ? options : {};
   try {
     if (!isOwnerPeer(peer)) throw new AdminError("\u53EA\u6709 DSH owner \u624D\u80FD\u8BFB\u53D6\u6216\u4FEE\u6539\u6B64\u914D\u7F6E", 403, "owner-only");
     const url = new URL(req.url ?? "/", "http://localhost");
@@ -2824,7 +3028,8 @@ async function handleApi(ctx, req, res, peer, options = {}) {
           return;
         }
         if (req.method === "POST") {
-          const outcome = await updatePluginFromUi(ctx, apiOptions);
+          const body = await readOptionalJsonBody(req);
+          const outcome = await updatePluginFromUi(ctx, { ...apiOptions, name: body.name });
           if (typeof outcome.reload === "function") {
             let triggered = false;
             const triggerReload = () => {
@@ -2848,6 +3053,37 @@ async function handleApi(ctx, req, res, peer, options = {}) {
           return;
         }
         sendJson(res, 405, { ok: false, code: "method-not-allowed", error: "\u53EA\u652F\u6301 GET \u548C POST" }, { allow: "GET, POST" });
+        return;
+      }
+      if (sub === "/plugins") {
+        if (req.method !== "GET") {
+          sendJson(res, 405, { ok: false, code: "method-not-allowed", error: "\u53EA\u652F\u6301 GET" }, { allow: "GET" });
+          return;
+        }
+        const profileDir = profileDirFromOptions(apiOptions);
+        if (typeof profileDir !== "string" || profileDir === "") {
+          throw new AdminError("\u5F53\u524D\u73AF\u5883\u65E0\u6CD5\u8BFB\u53D6\u81EA\u5199\u63D2\u4EF6\u5217\u8868\uFF08\u627E\u4E0D\u5230 DSH profile \u76EE\u5F55\uFF09\u3002", 503, "update-unavailable");
+        }
+        const exists = typeof apiOptions.exists === "function" ? apiOptions.exists : existsSync3;
+        const owned = listOwnedPackages(profileDir, { exists });
+        const refresh = url.searchParams.get("refresh") === "1" || url.searchParams.get("refresh") === "true";
+        const answer = await packageUpdatesChecker.check({ packages: owned, refresh });
+        const updates = new Map(answer.packages.map((pkg) => [pkg.name, pkg]));
+        sendJson(res, 200, {
+          ok: true,
+          checkedAt: answer.checkedAt,
+          plugins: owned.map((pkg) => {
+            const entry = updates.get(pkg.name);
+            return {
+              name: pkg.name,
+              version: pkg.version,
+              spec: pkg.spec,
+              latest: typeof entry?.latest === "string" ? entry.latest : null,
+              hasUpdate: entry?.hasUpdate === true,
+              ...typeof entry?.error === "string" ? { error: entry.error } : {}
+            };
+          })
+        });
         return;
       }
       if (sub === "/provision") {
@@ -2897,7 +3133,7 @@ async function handleApi(ctx, req, res, peer, options = {}) {
       return;
     }
     if (req.method === "GET") {
-      const updateState = isRecord2(apiOptions.state) ? apiOptions.state : defaultUpdateState;
+      const updateState = isRecord3(apiOptions.state) ? apiOptions.state : defaultUpdateState;
       sendJson(res, 200, await describeState(ctx, req.headers, req.socket?.remoteAddress, { updateState }));
       return;
     }
@@ -2951,5 +3187,6 @@ export {
   provisionFromUi,
   sanitizeUiConfig,
   saveConfig,
+  setPackageReloadStatus,
   updatePluginFromUi
 };

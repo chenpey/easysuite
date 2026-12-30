@@ -80,7 +80,7 @@ window.__ModuleLoader__.load({
       updateAvailable: 'EasyDSH 有新版本 {latest}（当前 {current}），在终端运行下面命令获取更新：\ndsh plugin --profile desktop exec easydsh-update',
       updateNow: '直接更新',
       updatingPlugin: '正在更新插件…',
-      pluginUpToDate: '插件已是最新版本，无需重启。',
+      pluginUpToDate: '插件已是最新版本，无需重复更新。',
       pluginUpdatedRestart: '插件已更新，必须重启 DSH，新版本才会生效。',
       pluginUpdateFailed: '更新插件失败',
       pluginUpdateInProgress: '插件更新或配置写入正在进行，请稍候再试。',

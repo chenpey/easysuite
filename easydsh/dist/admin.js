@@ -1574,6 +1574,41 @@ function shortMessage(error) {
   const text = error instanceof Error ? error.message : String(error);
   return text.length > 200 ? `${text.slice(0, 199)}\u2026` : text;
 }
+var OWNED_OWNER = "chenpey";
+var SAFE_SPEC_SEGMENT_RE = /^[0-9A-Za-z._-]+$/u;
+function packageManifestUrl(spec) {
+  if (typeof spec !== "string" || !spec.startsWith("github:")) return null;
+  if (/[\s?\\]/u.test(spec) || spec.includes("..")) return null;
+  const body = spec.slice("github:".length);
+  const hashIndex = body.indexOf("#");
+  const base = hashIndex === -1 ? body : body.slice(0, hashIndex);
+  const fragment = hashIndex === -1 ? "" : body.slice(hashIndex + 1);
+  const [owner, repo, ...extra] = base.split("/");
+  if (extra.length > 0 || owner !== OWNED_OWNER || typeof repo !== "string" || !SAFE_SPEC_SEGMENT_RE.test(repo)) return null;
+  let ref = "HEAD";
+  let subdir = "";
+  if (hashIndex !== -1) {
+    if (fragment === "" || fragment.includes("#")) return null;
+    let refSeen = false;
+    let pathSeen = false;
+    for (const param of fragment.split("&")) {
+      if (param === "") return null;
+      if (param.startsWith("path:")) {
+        if (pathSeen) return null;
+        pathSeen = true;
+        const raw = param.slice("path:".length);
+        const segments = (raw.startsWith("/") ? raw.slice(1) : raw).split("/");
+        if (segments.some((segment) => segment === "." || !SAFE_SPEC_SEGMENT_RE.test(segment))) return null;
+        subdir = segments.join("/");
+        continue;
+      }
+      if (refSeen || !SAFE_SPEC_SEGMENT_RE.test(param)) return null;
+      refSeen = true;
+      ref = param;
+    }
+  }
+  return `https://raw.githubusercontent.com/${OWNED_OWNER}/${repo}/${ref}/${subdir === "" ? "" : `${subdir}/`}package.json`;
+}
 function createUpdateChecker(internals = {}) {
   const ttlMs = internals.ttlMs ?? DEFAULT_TTL_MS;
   const timeoutMs = internals.timeoutMs ?? DEFAULT_TIMEOUT_MS2;
@@ -1623,6 +1658,58 @@ function createUpdateChecker(internals = {}) {
     }
   };
 }
+function createPackageUpdatesChecker(internals = {}) {
+  const ttlMs = internals.ttlMs ?? DEFAULT_TTL_MS;
+  const timeoutMs = internals.timeoutMs ?? DEFAULT_TIMEOUT_MS2;
+  const now = internals.now ?? Date.now;
+  let cached = null;
+  const probeOne = async (pkg) => {
+    const name2 = typeof pkg?.name === "string" ? pkg.name : "";
+    const failed = (error) => ({ name: name2, latest: null, hasUpdate: false, error });
+    try {
+      const manifestUrl = packageManifestUrl(pkg?.spec);
+      if (manifestUrl === null) return failed("package spec is not a mappable github:chenpey repository spec");
+      const fetchImpl = internals.fetch ?? ((url, init) => globalThis.fetch(url, init));
+      const response = await fetchImpl(manifestUrl, {
+        signal: AbortSignal.timeout(timeoutMs),
+        headers: { accept: "application/json" }
+      });
+      if (!response?.ok) {
+        return failed(`manifest request failed with HTTP ${response?.status ?? "error"}`);
+      }
+      let manifest;
+      try {
+        manifest = await response.json();
+      } catch (error) {
+        return failed(`manifest is not valid JSON: ${shortMessage(error)}`);
+      }
+      const latest = typeof manifest?.version === "string" ? manifest.version.trim() : "";
+      if (!VERSION_RE.test(latest)) {
+        return failed("manifest version is missing or not a valid x.y.z version");
+      }
+      const installed = typeof pkg?.version === "string" ? pkg.version.trim() : "";
+      if (!VERSION_RE.test(installed)) {
+        return { name: name2, latest, hasUpdate: false, error: "installed version is missing or not a valid x.y.z version" };
+      }
+      return { name: name2, latest, hasUpdate: compareVersions(latest, installed) > 0 };
+    } catch (error) {
+      return failed(shortMessage(error));
+    }
+  };
+  return {
+    async check(options = {}) {
+      const checkedAt = now();
+      const packages = Array.isArray(options?.packages) ? options.packages : [];
+      const key = packages.map((pkg) => `${String(pkg?.name ?? "")}\0${String(pkg?.version ?? "")}\0${String(pkg?.spec ?? "")}`).join("");
+      if (options?.refresh !== true && cached !== null && cached.key === key && checkedAt - cached.checkedAt < ttlMs) {
+        return cached.result;
+      }
+      const result = { checkedAt, packages: await Promise.all(packages.map((pkg) => probeOne(pkg))) };
+      cached = { key, checkedAt, result };
+      return result;
+    }
+  };
+}
 
 // src/admin.js
 var name = "easydsh-admin";
@@ -1644,6 +1731,7 @@ var SESSION_DELETE_ERROR_MAP = {
 var FIBER_STATE_ACTIVE = 2;
 var RESTART_BUSY_POLL_MS = 5e3;
 var updateChecker = createUpdateChecker();
+var packageUpdatesChecker = createPackageUpdatesChecker();
 var AdminError = class extends Error {
   constructor(message, statusCode = 400, code = "invalid-request", extra = {}) {
     super(message);
@@ -1868,18 +1956,22 @@ function describeMaintenance(options = {}) {
     BOOT_ID
   );
   const lastRestart = readRestartSummary(profileDir, readFile);
-  const packages = listOwnedPackages(profileDir, {
-    ...typeof opts.exists === "function" ? { exists: opts.exists } : {},
-    ...readFile === void 0 ? {} : { readFile }
-  });
   return {
     ok: true,
     platformCanRestart: RESTART_PLATFORMS.includes(platform),
     bootId: BOOT_ID,
     restart,
     lastRestart,
-    packages
+    packages: ownedPackagesFromOptions(opts)
   };
+}
+function ownedPackagesFromOptions(options) {
+  const opts = isRecord2(options) ? options : {};
+  const readFile = typeof opts.readFile === "function" ? opts.readFile : void 0;
+  return listOwnedPackages(restartProfileDirFromOptions(opts), {
+    ...typeof opts.exists === "function" ? { exists: opts.exists } : {},
+    ...readFile === void 0 ? {} : { readFile }
+  });
 }
 async function describeState(ctx, headers, remoteAddress = "", { strictApiToken = false, restart = {} } = {}) {
   const { main, connection } = findEntries(ctx);
@@ -2961,6 +3053,14 @@ async function handleApi(ctx, req, res, peer, options = {}) {
           return;
         }
         sendJson(res, 200, { ok: true, ...await updateChecker.check() });
+        return;
+      }
+      if (sub === "/package-updates") {
+        if (req.method !== "GET") {
+          sendJson(res, 405, { ok: false, code: "method-not-allowed", error: "\u53EA\u652F\u6301 GET" }, { allow: "GET" });
+          return;
+        }
+        sendJson(res, 200, { ok: true, ...await packageUpdatesChecker.check({ packages: ownedPackagesFromOptions(restartOptions) }) });
         return;
       }
       if (sub === "/provision") {

@@ -4,8 +4,10 @@
  * It outlives the main plugin's config reloads and serves the settings page's
  * JSON API: read state, save configuration, store or clear the Tunnel token in
  * DSH Credentials, add the public hostname to connection.trustedHosts, report
- * whether a newer EasyDSH exists on GitHub (`/update`, a reminder only), and
- * expose the global maintenance panel (`/maintenance`, `/restart`).
+ * whether a newer EasyDSH exists on GitHub (`/update`, a reminder only), report
+ * each self-authored plugin's upstream latest version (`/package-updates`, a
+ * reminder only), and expose the global maintenance panel (`/maintenance`,
+ * `/restart`).
  * Saving is allowed only on a direct (non-Cloudflare) request because a main
  * plugin reload restarts cloudflared and would cut a request arriving through
  * the tunnel.
@@ -58,7 +60,7 @@ import {
   writeRestartBusyMarker,
   writeRestartStatus,
 } from '../scripts/lifecycle-core.mjs'
-import { createUpdateChecker } from './update-check.js'
+import { createPackageUpdatesChecker, createUpdateChecker } from './update-check.js'
 
 export const name = 'easydsh-admin'
 export const inject = ['webServer', 'configEditor', 'credentials']
@@ -91,9 +93,10 @@ const FIBER_STATE_ACTIVE = 2
 /** How often the Host refreshes the busy marker while it holds the restart lock. */
 const RESTART_BUSY_POLL_MS = 5000
 
-// Instance-level TTL cache must survive across requests, so the checker lives
+// Instance-level TTL caches must survive across requests, so the checkers live
 // at module scope rather than being created per request.
 const updateChecker = createUpdateChecker()
+const packageUpdatesChecker = createPackageUpdatesChecker()
 
 class AdminError extends Error {
   constructor(message, statusCode = 400, code = 'invalid-request', extra = {}) {
@@ -395,18 +398,28 @@ function describeMaintenance(options = {}) {
     BOOT_ID,
   )
   const lastRestart = readRestartSummary(profileDir, readFile)
-  const packages = listOwnedPackages(profileDir, {
-    ...(typeof opts.exists === 'function' ? { exists: opts.exists } : {}),
-    ...(readFile === undefined ? {} : { readFile }),
-  })
   return {
     ok: true,
     platformCanRestart: RESTART_PLATFORMS.includes(platform),
     bootId: BOOT_ID,
     restart,
     lastRestart,
-    packages,
+    packages: ownedPackagesFromOptions(opts),
   }
+}
+
+/**
+ * The profile's own `github:chenpey/...` plugin dependencies, resolved through
+ * the same injected profile/io options as the maintenance panel.
+ * @returns [{ name, version, spec, updatable }]
+ */
+function ownedPackagesFromOptions(options) {
+  const opts = isRecord(options) ? options : {}
+  const readFile = typeof opts.readFile === 'function' ? opts.readFile : undefined
+  return listOwnedPackages(restartProfileDirFromOptions(opts), {
+    ...(typeof opts.exists === 'function' ? { exists: opts.exists } : {}),
+    ...(readFile === undefined ? {} : { readFile }),
+  })
 }
 
 async function describeState(ctx, headers, remoteAddress = '', { strictApiToken = false, restart = {} } = {}) {
@@ -1634,6 +1647,17 @@ export async function handleApi(ctx, req, res, peer, options = {}) {
           return
         }
         sendJson(res, 200, { ok: true, ...(await updateChecker.check()) })
+        return
+      }
+      if (sub === '/package-updates') {
+        // Background reminder for the 插件更新 list: the panel already rendered
+        // from `/maintenance`, so every failure here is a silent per-package
+        // answer instead of an error response.
+        if (req.method !== 'GET') {
+          sendJson(res, 405, { ok: false, code: 'method-not-allowed', error: '只支持 GET' }, { allow: 'GET' })
+          return
+        }
+        sendJson(res, 200, { ok: true, ...(await packageUpdatesChecker.check({ packages: ownedPackagesFromOptions(restartOptions) })) })
         return
       }
       if (sub === '/provision') {

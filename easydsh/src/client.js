@@ -13,6 +13,7 @@ window.__ModuleLoader__.load({
     const MAINTENANCE_API = 'easydsh/api/maintenance'
     const RESTART_API = 'easydsh/api/restart'
     const UPDATE_API = 'easydsh/api/update'
+    const PACKAGE_UPDATES_API = 'easydsh/api/package-updates'
     const DELETE_SESSION_API = 'easydsh/api/sessions/delete'
     // plugins.bundle.config is keyed by the npm package name of the bundle
     // itself (no "#<row id>" suffix); DSH renders it on the EasyDSH bundle
@@ -113,6 +114,9 @@ window.__ModuleLoader__.load({
       maintenanceLoading: '正在读取更新与重启信息…',
       maintenanceEmpty: '没有可更新的自写插件；仍可仅重启 DSH。',
       maintenanceLoadFailed: '读取更新与重启信息失败',
+      packageUpdateTo: '可更新到 {latest}',
+      packageUpToDate: '已是最新 {latest}',
+      packagesUpdateSummary: '{count} 个自写插件可更新：{list}',
       restartConfirm: '现在仅重启 DSH？有运行中任务或定时提醒时会保持当前状态并提示。',
       updateConfirm: '现在更新并重启「{name}」？有运行中任务或定时提醒时会保持当前状态并提示；更新失败时不会重启 DSH。',
       updateAllConfirm: '现在更新并重启以下自写插件：{packages}？有运行中任务或定时提醒时会保持当前状态并提示；更新失败时不会重启 DSH。',
@@ -213,6 +217,9 @@ window.__ModuleLoader__.load({
       maintenanceLoading: 'Loading update and restart details…',
       maintenanceEmpty: 'No self-authored plugins to update; restarting DSH alone still works.',
       maintenanceLoadFailed: 'Could not load update and restart details',
+      packageUpdateTo: 'Update to {latest}',
+      packageUpToDate: 'Up to date ({latest})',
+      packagesUpdateSummary: '{count} self-authored plugin(s) can be updated: {list}',
       restartConfirm: 'Restart DSH now? Running tasks or scheduled reminders keep the current state and show a notice.',
       updateConfirm: 'Update and restart “{name}” now? Running tasks or scheduled reminders keep the current state and show a notice; a failed update does not restart DSH.',
       updateAllConfirm: 'Update and restart these self-authored plugins now: {packages}? Running tasks or scheduled reminders keep the current state and show a notice; a failed update does not restart DSH.',
@@ -285,6 +292,9 @@ ${UPDATE_CSS}
 .cfr-package-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .cfr-package-name { font-size: 13px; font-weight: 500; line-height: 1.5; color: var(--dsw-alias-label-primary); overflow-wrap: anywhere; }
 .cfr-package-spec { margin: 0; font-size: 12px; line-height: 1.5; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
+.cfr-package-update { margin: 0; font-size: 12px; line-height: 1.5; font-weight: 500; color: var(--dsw-alias-state-warn-primary); overflow-wrap: anywhere; }
+.cfr-package-current { margin: 0; font-size: 12px; line-height: 1.5; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
+.cfr-packages-summary { position: static; margin: 0 0 8px; }
 @media (max-width: 520px) { .cfr-panel { padding: 0 12px; } .cfr-actions { flex-direction: column; align-items: stretch; } .cfr-button { width: 100%; } .cfr-package { flex-direction: column; align-items: stretch; } }
 `
 
@@ -352,6 +362,22 @@ ${UPDATE_CSS}
       // `lastRestart` is optional history: lastRestartOf() treats a missing or
       // malformed record as absent instead of failing the whole page.
       return data.packages.every(maintenancePackage)
+    }
+
+    // One entry of `GET /easydsh/api/package-updates` → `packages`: `latest` is
+    // the upstream version (or null when the check failed) and only a known
+    // latest version may ever be rendered.
+    function packageUpdateEntry(pkg) {
+      return isRecord(pkg)
+        && typeof pkg.name === 'string' && pkg.name !== ''
+        && (pkg.latest === null || (typeof pkg.latest === 'string' && pkg.latest !== ''))
+        && typeof pkg.hasUpdate === 'boolean'
+        && (pkg.hasUpdate !== true || typeof pkg.latest === 'string')
+        && (pkg.error === undefined || typeof pkg.error === 'string')
+    }
+
+    function validPackageUpdatesData(data) {
+      return isRecord(data) && data.ok === true && Array.isArray(data.packages) && data.packages.every(packageUpdateEntry)
     }
 
     // Fixed phase and code enums of the persisted last-restart record behind
@@ -1100,6 +1126,7 @@ ${UPDATE_CSS}
       const [data, setData] = useState(null)
       const [busyMode, setBusyMode] = useState('')
       const [notice, setNotice] = useState(null)
+      const [packageUpdates, setPackageUpdates] = useState({})
       const mounted = useRef(true)
       const actionLock = useRef(false)
       const loadSeq = useRef(0)
@@ -1111,6 +1138,7 @@ ${UPDATE_CSS}
       const restartController = useRef(null)
       const restartTimer = useRef(null)
       const reloadRequested = useRef(false)
+      const packageUpdatesRequested = useRef(false)
 
       const invalidateLoad = useCallback(() => {
         activeLoad.current = 0
@@ -1214,6 +1242,54 @@ ${UPDATE_CSS}
           cancelRestart()
         }
       }, [load, invalidateLoad, cancelRestart])
+
+      // Background upstream latest-version reminder for the 插件更新 list:
+      // strictly once per mount, only after the panel has rendered from
+      // `/maintenance`, and silent on every failure (offline host, abort, bad
+      // JSON, malformed payload) — a reminder must never surface as an error.
+      useEffect(() => {
+        if (phase !== 'ready' || packageUpdatesRequested.current) return
+        packageUpdatesRequested.current = true
+        const controller = new AbortController()
+        let active = true
+        const run = async () => {
+          try {
+            const res = await fetch(PACKAGE_UPDATES_API, {
+              method: 'GET',
+              credentials: 'same-origin',
+              cache: 'no-store',
+              headers: { accept: 'application/json' },
+              signal: controller.signal,
+            })
+            if (!res?.ok) return
+            let payload = null
+            try {
+              payload = await res.json()
+            } catch {
+              payload = null
+            }
+            if (!active || !validPackageUpdatesData(payload)) return
+            const latest = {}
+            for (const pkg of payload.packages) {
+              // A failed check has no comparable answer — no latest version,
+              // or a comparison error such as an unreadable installed version —
+              // and renders nothing for that package: no placeholder, no
+              // flicker while pending and never a confident 「已是最新」.
+              if (typeof pkg.latest !== 'string') continue
+              if (typeof pkg.error === 'string' && pkg.error !== '') continue
+              latest[pkg.name] = { latest: pkg.latest, hasUpdate: pkg.hasUpdate === true }
+            }
+            if (Object.keys(latest).length > 0) setPackageUpdates(latest)
+          } catch {
+            // Offline host, abort, network failure: a reminder must never surface as an error.
+          }
+        }
+        void run()
+        return () => {
+          active = false
+          if (typeof controller.abort === 'function') controller.abort()
+        }
+      }, [phase])
 
       const runAction = async ({ mode, name, all, confirmText }) => {
         if (mounted.current !== true || data === null) return
@@ -1415,6 +1491,15 @@ ${UPDATE_CSS}
       const platformCanRestart = ready && data.platformCanRestart === true
       const packages = ready ? data.packages : []
       const updatablePackages = packages.filter((pkg) => pkg.updatable === true)
+      // shortcut: 列表分隔符按 zh / en 两套词典区分（英文模板 → ', '，其它 → '、'）; 新增语言时改为在词典内声明分隔符。
+      const packageListSeparator = t('packagesUpdateSummary') === en.packagesUpdateSummary ? ', ' : '、'
+      const updatedPackages = packages.filter((pkg) => packageUpdates[pkg.name]?.hasUpdate === true)
+      const packageUpdateSummary = ready && updatedPackages.length > 0
+        ? h('p', { className: 'cfr-update cfr-packages-summary', role: 'status' },
+          t('packagesUpdateSummary')
+            .replace('{count}', String(updatedPackages.length))
+            .replace('{list}', updatedPackages.map((pkg) => `${pkg.name} ${packageUpdates[pkg.name].latest}`).join(packageListSeparator)))
+        : null
       const allPackageNames = updatablePackages.map((pkg) => pkg.name).join(', ')
       const busy = busyMode !== ''
       const restartDisabled = !platformCanRestart || busy
@@ -1476,33 +1561,42 @@ ${UPDATE_CSS}
         ),
         h('section', { className: 'cfr-section', 'aria-labelledby': 'cfr-update-heading' },
           h('h4', { className: 'cfr-section-title', id: 'cfr-update-heading' }, t('sectionPackages')),
+          packageUpdateSummary,
           h('div', { className: 'cfr-panel' },
             ready && packages.length === 0
               ? h('p', { className: 'cfr-hint', style: { paddingTop: '12px' } }, t('maintenanceEmpty'))
               : null,
             ready && packages.length > 0
-              ? h('div', { className: 'cfr-packages' }, packages.map((pkg) => h('div', { className: 'cfr-package', key: pkg.name },
-                h('div', { className: 'cfr-package-meta' },
-                  h('span', { className: 'cfr-package-name' }, pkg.name),
-                  h('p', { className: 'cfr-package-spec' },
-                    pkg.version === null || pkg.version === undefined
-                      ? pkg.spec
-                      : `${pkg.version} · ${pkg.spec}`),
-                ),
-                h('button', {
-                  type: 'button',
-                  className: 'cfr-button cfr-button-secondary',
-                  'aria-label': `${t('updateAndRestart')} ${pkg.name}`,
-                  disabled: !platformCanRestart || busy || pkg.updatable !== true,
-                  onClick: () => {
-                    void runAction({
-                      mode: 'update-and-restart',
-                      name: pkg.name,
-                      confirmText: t('updateConfirm').replace('{name}', pkg.name),
-                    })
-                  },
-                }, t('updateAndRestart')),
-              )))
+              ? h('div', { className: 'cfr-packages' }, packages.map((pkg) => {
+                const latest = packageUpdates[pkg.name]
+                return h('div', { className: 'cfr-package', key: pkg.name },
+                  h('div', { className: 'cfr-package-meta' },
+                    h('span', { className: 'cfr-package-name' }, pkg.name),
+                    h('p', { className: 'cfr-package-spec' },
+                      pkg.version === null || pkg.version === undefined
+                        ? pkg.spec
+                        : `${pkg.version} · ${pkg.spec}`),
+                    latest === undefined
+                      ? null
+                      : latest.hasUpdate
+                        ? h('p', { className: 'cfr-package-update' }, t('packageUpdateTo').replace('{latest}', latest.latest))
+                        : h('p', { className: 'cfr-package-current' }, t('packageUpToDate').replace('{latest}', latest.latest)),
+                  ),
+                  h('button', {
+                    type: 'button',
+                    className: 'cfr-button cfr-button-secondary',
+                    'aria-label': `${t('updateAndRestart')} ${pkg.name}`,
+                    disabled: !platformCanRestart || busy || pkg.updatable !== true,
+                    onClick: () => {
+                      void runAction({
+                        mode: 'update-and-restart',
+                        name: pkg.name,
+                        confirmText: t('updateConfirm').replace('{name}', pkg.name),
+                      })
+                    },
+                  }, t('updateAndRestart')),
+                )
+              }))
               : null,
             h('div', { className: 'cfr-actions', style: { paddingTop: '12px', paddingBottom: '12px' } },
               h('button', {

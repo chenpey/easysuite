@@ -9,6 +9,7 @@ const CLEANUP_URL = 'easydsh/api/cleanup'
 const MAINTENANCE_URL = 'easydsh/api/maintenance'
 const RESTART_URL = 'easydsh/api/restart'
 const UPDATE_URL = 'easydsh/api/update'
+const PACKAGE_UPDATES_URL = 'easydsh/api/package-updates'
 function createElement(type, props, ...children) {
   const nextProps = { ...(props ?? {}) }
   if (children.length === 1) nextProps.children = children[0]
@@ -170,7 +171,7 @@ async function mountSettings(server, options = {}) {
   const fetchImpl = async (url, init = {}) => {
     const method = init.method ?? 'GET'
     const body = typeof init.body === 'string' ? JSON.parse(init.body) : undefined
-    fetchCalls.push({ url, method, body, signal: init.signal })
+    fetchCalls.push({ url, method, body, signal: init.signal, credentials: init.credentials, cache: init.cache })
     if (method === 'GET' && url === CONFIG_URL) {
       if (options.getResponse !== undefined) return options.getResponse(url, init)
       return jsonResponse(options.getServer?.() ?? options.server ?? server)
@@ -183,6 +184,11 @@ async function mountSettings(server, options = {}) {
     if (method === 'GET' && url === UPDATE_URL) {
       if (options.updateResponse !== undefined) return options.updateResponse(url, init)
       return jsonResponse({ ok: false, error: 'test stop' }, 400)
+    }
+    if (method === 'GET' && url === PACKAGE_UPDATES_URL) {
+      if (options.packageUpdatesResponse !== undefined) return options.packageUpdatesResponse(url, init)
+      const value = typeof options.packageUpdates === 'function' ? options.packageUpdates() : options.packageUpdates
+      return jsonResponse(value ?? { ok: true, checkedAt: 1_000, packages: [] })
     }
     if (options.postResponse !== undefined) return options.postResponse(url, init)
     return jsonResponse({ ok: false, error: 'test stop' }, 400)
@@ -1586,6 +1592,7 @@ test('the dictionaries drop the removed controls and never reference them again'
   for (const key of [
     'sectionMaintenance', 'sectionPackages', 'restartOnly', 'updateAndRestart', 'updateAllAndRestart',
     'maintenanceHint', 'maintenancePlatformUnavailable', 'maintenanceLoading', 'maintenanceEmpty', 'maintenanceLoadFailed',
+    'packageUpdateTo', 'packageUpToDate', 'packagesUpdateSummary',
     'restartConfirm', 'updateConfirm', 'updateAllConfirm',
     'restartWorking', 'restartUpdating', 'restartRestarting', 'restartReconnecting',
     'restartSameBootTimeout', 'restartTotalTimeout', 'restartAuthRequired', 'restartFailed', 'restartSubmitFailed',
@@ -1596,6 +1603,12 @@ test('the dictionaries drop the removed controls and never reference them again'
     assert.ok(zh[key]?.length > 0, `zh is missing ${key}`)
     assert.ok(en[key]?.length > 0, `en is missing ${key}`)
   }
+  assert.match(zh.packageUpdateTo, /^可更新到 \{latest\}$/)
+  assert.match(en.packageUpdateTo, /^Update to \{latest\}$/)
+  assert.match(zh.packageUpToDate, /^已是最新 \{latest\}$/)
+  assert.match(en.packageUpToDate, /^Up to date \(\{latest\}\)$/)
+  assert.match(zh.packagesUpdateSummary, /^\{count\} 个自写插件可更新：\{list\}$/)
+  assert.match(en.packagesUpdateSummary, /^\{count\} self-authored plugin\(s\) can be updated: \{list\}$/)
   assert.equal(zh.sectionMaintenance, '重启与更新')
   assert.match(en.sectionMaintenance, /Restart/)
   assert.match(zh.maintenanceHint, /支持 macOS \/ Windows \/ Linux/)
@@ -1821,6 +1834,188 @@ test('the maintenance list shows loading while pending and never acts before it 
   await page.settle()
   assert.equal(findElement(page.tree, (node) => node.props?.id === 'cfr-maintenance-hint').props.children, zh.maintenanceHint)
   assert.deepEqual(buttonsOf(page).map((button) => button.props.disabled), [false, false, false])
+})
+
+test('the plugin list shows each package upstream latest version and a section reminder for pending updates', async () => {
+  const packages = [
+    maintenancePackage({ name: 'easydsh', version: '0.12.2', spec: 'github:chenpey/easysuite#main&path:/easydsh' }),
+    maintenancePackage({ name: 'easydev', version: '0.43.0', spec: 'github:chenpey/easydev' }),
+  ]
+  const updatePayload = {
+    ok: true,
+    checkedAt: 1,
+    packages: [
+      { name: 'easydsh', latest: '0.13.0', hasUpdate: true },
+      { name: 'easydev', latest: '0.44.0', hasUpdate: true },
+    ],
+  }
+  const page = await mountMaintenance(maintenanceState({ packages }), {
+    useDictionary: true,
+    locale: 'zh',
+    packageUpdates: updatePayload,
+  })
+  const zh = page.dictionaries.zh
+  const summary = findElement(page.tree, (node) => node.props?.className === 'cfr-update cfr-packages-summary')
+  assert.ok(summary, 'the section reminder is rendered above the plugin list')
+  assert.equal(summary.props.role, 'status')
+  assert.equal(summary.props.children, '2 个自写插件可更新：easydsh 0.13.0、easydev 0.44.0')
+  assert.equal(findElement(page.tree, (node) => node.props?.className === 'cfr-package-update' && node.props.children === zh.packageUpdateTo.replace('{latest}', '0.13.0'))?.props.children, '可更新到 0.13.0')
+  assert.equal(findElement(page.tree, (node) => node.props?.className === 'cfr-package-update' && node.props.children === '可更新到 0.44.0')?.props.children, '可更新到 0.44.0')
+  assert.equal(findElement(page.tree, (node) => node.props?.className === 'cfr-package-current'), undefined, 'no up-to-date line while an update is pending')
+  // The installed version and spec line stay exactly as before, and the action
+  // buttons (behaviour, disabled state, order) are untouched by the reminder.
+  assert.ok(findElement(page.tree, (node) => node.props?.className === 'cfr-package-spec' && node.props.children === '0.43.0 · github:chenpey/easydev'))
+  assert.ok(findElement(page.tree, (node) => node.props?.className === 'cfr-package-spec' && node.props.children === '0.12.2 · github:chenpey/easysuite#main&path:/easydsh'))
+  assert.deepEqual(buttonsOf(page).map((button) => button.props.children), [
+    zh.restartOnly, zh.updateAndRestart, zh.updateAndRestart, zh.updateAllAndRestart,
+  ])
+  assert.deepEqual(buttonsOf(page).map((button) => button.props.disabled), [false, false, false, false])
+  assert.equal(findElement(page.tree, (node) => node.props?.role === 'alert'), undefined)
+  const gets = page.fetchCalls.filter((call) => call.method === 'GET' && call.url === PACKAGE_UPDATES_URL)
+  assert.equal(gets.length, 1)
+  assert.equal(gets[0].credentials, 'same-origin')
+  assert.equal(gets[0].cache, 'no-store')
+  assert.ok(gets[0].signal, 'the background check carries an abort signal')
+
+  const english = await mountMaintenance(maintenanceState({ packages }), {
+    useDictionary: true,
+    locale: 'en',
+    packageUpdates: updatePayload,
+  })
+  const englishSummary = findElement(english.tree, (node) => node.props?.className === 'cfr-update cfr-packages-summary')
+  assert.equal(englishSummary.props.children, '2 self-authored plugin(s) can be updated: easydsh 0.13.0, easydev 0.44.0')
+  assert.ok(findElement(english.tree, (node) => node.props?.className === 'cfr-package-update' && node.props.children === 'Update to 0.44.0'))
+})
+
+test('an up-to-date plugin shows its latest version muted and renders no section reminder', async () => {
+  const packages = [maintenancePackage({ name: 'easydsh', version: '0.12.2' })]
+  const page = await mountMaintenance(maintenanceState({ packages }), {
+    useDictionary: true,
+    locale: 'zh',
+    packageUpdates: { ok: true, checkedAt: 1, packages: [{ name: 'easydsh', latest: '0.12.2', hasUpdate: false }] },
+  })
+  const zh = page.dictionaries.zh
+  const row = findElement(page.tree, (node) => node.props?.className === 'cfr-package-current')
+  assert.ok(row, 'the up-to-date line is rendered on the package row')
+  assert.equal(row.props.children, zh.packageUpToDate.replace('{latest}', '0.12.2'))
+  assert.equal(row.props.children, '已是最新 0.12.2')
+  assert.equal(findElement(page.tree, (node) => node.props?.className === 'cfr-package-update'), undefined)
+  assert.equal(findElement(page.tree, (node) => node.props?.className === 'cfr-update'), undefined)
+  assert.equal(findElement(page.tree, (node) => node.props?.role === 'alert'), undefined)
+})
+
+test('a mixed latest-version payload renders only the known versions and lists only pending updates in the reminder', async () => {
+  const packages = [
+    maintenancePackage({ name: 'easydsh', version: '0.12.2' }),
+    maintenancePackage({ name: 'easydev', version: '0.43.0', spec: 'github:chenpey/easydev' }),
+    maintenancePackage({ name: 'broken', version: null, spec: 'github:chenpey/broken#main', updatable: false }),
+  ]
+  const page = await mountMaintenance(maintenanceState({ packages }), {
+    useDictionary: true,
+    locale: 'zh',
+    packageUpdates: {
+      ok: true,
+      checkedAt: 1,
+      packages: [
+        { name: 'easydsh', latest: '0.12.2', hasUpdate: false },
+        { name: 'easydev', latest: '0.44.0', hasUpdate: true },
+        // An unreadable installed version still reaches a latest version from
+        // GitHub, so the entry carries a comparison error: it must stay silent
+        // instead of claiming 「已是最新 0.5.0」.
+        { name: 'broken', latest: '0.5.0', hasUpdate: false, error: 'installed version is missing or not a valid x.y.z version' },
+      ],
+    },
+  })
+  const summary = findElement(page.tree, (node) => node.props?.className === 'cfr-update cfr-packages-summary')
+  assert.equal(summary.props.children, '1 个自写插件可更新：easydev 0.44.0')
+  const rendered = []
+  const collect = (node) => {
+    if (node === null || node === undefined || typeof node !== 'object') return
+    if (typeof node.type === 'function') return collect(node.type(node.props))
+    if (node.props?.className === 'cfr-package-update' || node.props?.className === 'cfr-package-current') rendered.push(node.props.children)
+    for (const child of Array.isArray(node.props?.children) ? node.props.children : [node.props?.children]) collect(child)
+  }
+  collect(page.tree)
+  assert.deepEqual(rendered, ['已是最新 0.12.2', '可更新到 0.44.0'], 'the failed package renders no latest-version line')
+})
+
+test('a failing or malformed latest-version check renders nothing new and stays silent', async () => {
+  for (const [label, packageUpdatesResponse] of [
+    ['HTTP 500', async () => jsonResponse({ ok: false, error: 'boom' }, 500)],
+    ['non-JSON body', async () => nonJsonResponse(502)],
+    ['offline fetch', async () => { throw new Error('offline') }],
+    ['ok is not true', async () => jsonResponse({ ok: false, packages: [] })],
+    ['packages is not a list', async () => jsonResponse({ ok: true, packages: 'bad' })],
+    ['malformed entry', async () => jsonResponse({ ok: true, packages: [{ name: 'easydsh', latest: 7, hasUpdate: 'yes' }] })],
+    ['update without latest', async () => jsonResponse({ ok: true, packages: [{ name: 'easydsh', latest: null, hasUpdate: true }] })],
+    ['failed check entry', async () => jsonResponse({ ok: true, packages: [{ name: 'easydsh', latest: null, hasUpdate: false, error: 'offline' }] })],
+  ]) {
+    const page = await mountMaintenance(maintenanceState(), {
+      useDictionary: true,
+      locale: 'zh',
+      packageUpdatesResponse,
+    })
+    const zh = page.dictionaries.zh
+    assert.equal(findElement(page.tree, (node) => node.props?.className === 'cfr-package-update'), undefined, label)
+    assert.equal(findElement(page.tree, (node) => node.props?.className === 'cfr-package-current'), undefined, label)
+    assert.equal(findElement(page.tree, (node) => node.props?.className === 'cfr-update'), undefined, label)
+    assert.equal(findElement(page.tree, (node) => node.props?.role === 'alert'), undefined, label)
+    assert.equal(findElement(page.tree, (node) => String(node.props?.className ?? '').includes('cfr-notice')), undefined, label)
+    assert.ok(findElement(page.tree, (node) => node.props?.className === 'cfr-package-spec' && node.props.children === '0.11.13 · github:chenpey/easysuite#main&path:/easydsh'), label)
+    assert.deepEqual(buttonsOf(page).map((button) => button.props.children), [zh.restartOnly, zh.updateAndRestart, zh.updateAllAndRestart], label)
+    assert.deepEqual(buttonsOf(page).map((button) => button.props.disabled), [false, false, false], label)
+    assert.equal(page.fetchCalls.filter((call) => call.method === 'GET' && call.url === PACKAGE_UPDATES_URL).length, 1, label)
+  }
+})
+
+test('the latest-version check runs once per mount after the panel renders and renders nothing while pending', async () => {
+  const pending = deferred()
+  const page = await mountMaintenance(maintenanceState(), {
+    useDictionary: true,
+    locale: 'zh',
+    packageUpdatesResponse: () => pending.promise,
+  })
+  const updatesGets = () => page.fetchCalls.filter((call) => call.method === 'GET' && call.url === PACKAGE_UPDATES_URL)
+  assert.equal(updatesGets().length, 1)
+  // The panel is already rendered and interactive; nothing latest-version-shaped
+  // shows while the background answer is pending (no placeholder, no flicker).
+  assert.deepEqual(buttonsOf(page).map((button) => button.props.disabled), [false, false, false])
+  assert.equal(findElement(page.tree, (node) => node.props?.className === 'cfr-package-update'), undefined)
+  assert.equal(findElement(page.tree, (node) => node.props?.className === 'cfr-package-current'), undefined)
+  assert.equal(findElement(page.tree, (node) => node.props?.className === 'cfr-update'), undefined)
+  const signal = updatesGets()[0].signal
+  pending.resolve(jsonResponse({ ok: true, checkedAt: 1, packages: [{ name: 'easydsh', latest: '0.13.0', hasUpdate: true }] }))
+  await page.settle()
+  assert.equal(findElement(page.tree, (node) => node.props?.className === 'cfr-package-update').props.children, '可更新到 0.13.0')
+  await page.settle()
+  await page.settle()
+  assert.equal(updatesGets().length, 1, 're-renders never re-check the latest versions')
+  assert.equal(signal.aborted, false)
+  page.unmount()
+  assert.equal(signal.aborted, true, 'unmount aborts the background check')
+})
+
+test('the latest-version check waits for the maintenance panel and never runs when the panel fails', async () => {
+  const pending = deferred()
+  const page = await mountMaintenance(maintenanceState(), {
+    useDictionary: true,
+    locale: 'zh',
+    maintenanceResponse: () => pending.promise,
+    packageUpdates: { ok: true, checkedAt: 1, packages: [{ name: 'easydsh', latest: '0.13.0', hasUpdate: true }] },
+  })
+  assert.equal(page.fetchCalls.filter((call) => call.url === PACKAGE_UPDATES_URL).length, 0)
+  pending.resolve(jsonResponse(maintenanceState()))
+  await page.settle()
+  assert.equal(page.fetchCalls.filter((call) => call.url === PACKAGE_UPDATES_URL).length, 1)
+  assert.equal(findElement(page.tree, (node) => node.props?.className === 'cfr-package-update').props.children, '可更新到 0.13.0')
+
+  const failed = await mountMaintenance(maintenanceState(), {
+    useDictionary: true,
+    locale: 'zh',
+    maintenanceResponse: async () => jsonResponse({ ok: false, error: '维护信息暂时不可用' }, 500),
+    packageUpdates: { ok: true, checkedAt: 1, packages: [{ name: 'easydsh', latest: '0.13.0', hasUpdate: true }] },
+  })
+  assert.equal(failed.fetchCalls.filter((call) => call.url === PACKAGE_UPDATES_URL).length, 0, 'no latest-version check without panel data')
 })
 
 test('maintenance actions ask for confirmation with the affected packages and cancelling sends no request', async () => {

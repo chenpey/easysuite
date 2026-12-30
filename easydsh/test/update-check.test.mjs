@@ -1,8 +1,15 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { handleApi } from '../src/admin.js'
-import { compareVersions, createUpdateChecker, UPDATE_MANIFEST_URL } from '../src/update-check.js'
+import {
+  compareVersions,
+  createPackageUpdatesChecker,
+  createUpdateChecker,
+  packageManifestUrl,
+  UPDATE_MANIFEST_URL,
+} from '../src/update-check.js'
 
 const PACKAGE_VERSION = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8')).version
 
@@ -46,6 +53,51 @@ test('compareVersions orders release triples numerically and prereleases below t
 
 test('UPDATE_MANIFEST_URL points at easydsh/package.json on the main branch', () => {
   assert.equal(UPDATE_MANIFEST_URL, 'https://raw.githubusercontent.com/chenpey/easysuite/main/easydsh/package.json')
+})
+
+test('packageManifestUrl maps owned pnpm git specs to raw GitHub package.json URLs and fails closed otherwise', () => {
+  // The easysuite spec in the profile derives exactly the EasyDSH manifest URL.
+  assert.equal(packageManifestUrl('github:chenpey/easysuite#main&path:/easydsh'), UPDATE_MANIFEST_URL)
+  assert.equal(packageManifestUrl('github:chenpey/easydev'), 'https://raw.githubusercontent.com/chenpey/easydev/HEAD/package.json')
+  assert.equal(packageManifestUrl('github:chenpey/easydev#main'), 'https://raw.githubusercontent.com/chenpey/easydev/main/package.json')
+  // `&` params may arrive in any order and `path:` may omit the leading slash.
+  assert.equal(packageManifestUrl('github:chenpey/easysuite#path:/easydsh&main'), UPDATE_MANIFEST_URL)
+  assert.equal(packageManifestUrl('github:chenpey/easysuite#main&path:easydsh'), UPDATE_MANIFEST_URL)
+  assert.equal(packageManifestUrl('github:chenpey/mono#v1.2.3&path:/packages/pkg-a'),
+    'https://raw.githubusercontent.com/chenpey/mono/v1.2.3/packages/pkg-a/package.json')
+  for (const spec of [
+    null,
+    undefined,
+    7,
+    '',
+    '^1.0.0',
+    'github:',
+    'github:chenpey',
+    'github:chenpey/',
+    'github:chenpey/easysuite/extra',
+    'github:other/easysuite#main&path:/easydsh',
+    'github:chenpey/../etc#main',
+    'github:chenpey/easysuite#../main',
+    'github:chenpey/easysuite#main&path:/../etc',
+    'github:chenpey/easysuite#main&path:/',
+    'github:chenpey/easysuite#main&path://easydsh',
+    'github:chenpey/easysuite#main&path:/./easydsh',
+    'github:chenpey/easysuite#',
+    'github:chenpey/easysuite#main#extra',
+    'github:chenpey/easysuite#main&',
+    'github:chenpey/easysuite#&main',
+    'github:chenpey/easysuite#main&path:/easydsh&path:/other',
+    'github:chenpey/easysuite#main&also',
+    'github:chenpey/easysuite#feature/x',
+    'github:chenpey/easysuite#ma in',
+    'github:chenpey/easy suite',
+    'github:chenpey/easysuite#main?x=1',
+    'github:chenpey/easysuite#main&foo=bar',
+    'github:chenpey/easydev\\..\\etc',
+    'git+https://github.com/chenpey/easydev',
+  ]) {
+    assert.equal(packageManifestUrl(spec), null, `rejects ${String(spec)}`)
+  }
 })
 
 test('createUpdateChecker reports newer, equal and older manifests over injected boundaries', async () => {
@@ -189,6 +241,230 @@ test('the default readLocalVersion reads the installed easydsh package version',
   assert.equal(result.current, PACKAGE_VERSION)
   assert.equal(result.latest, '999.0.0')
   assert.equal(result.hasUpdate, true)
+})
+
+test('createPackageUpdatesChecker reports newer, equal and older manifests per package', async () => {
+  const packages = [
+    { name: 'easydsh', version: '0.12.2', spec: 'github:chenpey/easysuite#main&path:/easydsh', updatable: true },
+    { name: 'easydev', version: '0.43.0', spec: 'github:chenpey/easydev', updatable: true },
+    { name: 'older', version: '2.0.0', spec: 'github:chenpey/older#main', updatable: true },
+  ]
+  const versions = {
+    [UPDATE_MANIFEST_URL]: '0.13.0',
+    'https://raw.githubusercontent.com/chenpey/easydev/HEAD/package.json': '0.43.0',
+    'https://raw.githubusercontent.com/chenpey/older/main/package.json': '1.9.9',
+  }
+  const fetches = []
+  const checker = createPackageUpdatesChecker({
+    now: () => 42,
+    fetch: async (url) => { fetches.push(url); return manifestResponse(versions[url]) },
+  })
+  const result = await checker.check({ packages })
+  assert.equal(result.checkedAt, 42)
+  assert.deepEqual(result.packages, [
+    { name: 'easydsh', latest: '0.13.0', hasUpdate: true },
+    { name: 'easydev', latest: '0.43.0', hasUpdate: false },
+    { name: 'older', latest: '1.9.9', hasUpdate: false },
+  ])
+  assert.deepEqual([...fetches].sort(), Object.keys(versions).sort(), 'one manifest request per package')
+})
+
+test('createPackageUpdatesChecker degrades every per-package failure silently and never throws', async () => {
+  const packages = [
+    { name: 'http-error', version: '1.0.0', spec: 'github:chenpey/http-error#main', updatable: true },
+    { name: 'non-json', version: '1.0.0', spec: 'github:chenpey/non-json#main', updatable: true },
+    { name: 'missing', version: '1.0.0', spec: 'github:chenpey/missing#main', updatable: true },
+    { name: 'invalid', version: '1.0.0', spec: 'github:chenpey/invalid#main', updatable: true },
+    { name: 'throws', version: '1.0.0', spec: 'github:chenpey/throws#main', updatable: true },
+    { name: 'bad-spec', version: '1.0.0', spec: '^1.0.0', updatable: true },
+    { name: 'no-version', version: null, spec: 'github:chenpey/no-version#main', updatable: false },
+  ]
+  const responses = {
+    'https://raw.githubusercontent.com/chenpey/http-error/main/package.json': async () => ({ ok: false, status: 500 }),
+    'https://raw.githubusercontent.com/chenpey/non-json/main/package.json': async () => ({ ok: true, status: 200, async json() { throw new SyntaxError('not json') } }),
+    'https://raw.githubusercontent.com/chenpey/missing/main/package.json': async () => ({ ok: true, status: 200, async json() { return {} } }),
+    'https://raw.githubusercontent.com/chenpey/invalid/main/package.json': async () => manifestResponse('next'),
+    'https://raw.githubusercontent.com/chenpey/throws/main/package.json': async () => { throw new Error('offline') },
+    // A readable manifest cannot be mapped to an update when the installed
+    // version is unreadable: latest is still reported, hasUpdate stays false.
+    'https://raw.githubusercontent.com/chenpey/no-version/main/package.json': async () => manifestResponse('0.5.0'),
+  }
+  const fetched = []
+  const checker = createPackageUpdatesChecker({
+    now: () => 7,
+    fetch: async (url) => {
+      fetched.push(url)
+      if (!Object.hasOwn(responses, url)) throw new Error(`unexpected request: ${url}`)
+      return responses[url]()
+    },
+  })
+  const result = await checker.check({ packages })
+  assert.equal(result.checkedAt, 7)
+  assert.equal(fetched.includes('https://raw.githubusercontent.com/chenpey/bad-spec'), false)
+  assert.equal(fetched.some((url) => url.includes('bad-spec')), false, 'an unmappable spec never reaches the network')
+  assert.equal(fetched.length, 6)
+  assert.deepEqual(result.packages.map((pkg) => pkg.name), packages.map((pkg) => pkg.name))
+  for (const entry of result.packages.slice(0, 6)) {
+    assert.equal(entry.latest, null, entry.name)
+    assert.equal(entry.hasUpdate, false, entry.name)
+    assert.equal(typeof entry.error, 'string', entry.name)
+    assert.ok(entry.error.length > 0 && entry.error.length <= 200, entry.name)
+  }
+  const noVersion = result.packages[6]
+  assert.equal(noVersion.name, 'no-version')
+  assert.equal(noVersion.latest, '0.5.0')
+  assert.equal(noVersion.hasUpdate, false)
+  assert.equal(typeof noVersion.error, 'string')
+  // Malformed input degrades to an empty answer instead of throwing.
+  const malformed = createPackageUpdatesChecker({
+    now: () => 9,
+    fetch: async () => { throw new Error('must not fetch') },
+  })
+  assert.deepEqual(await malformed.check({ packages: 'bad' }), { checkedAt: 9, packages: [] })
+  assert.deepEqual(await malformed.check(), { checkedAt: 9, packages: [] })
+})
+
+test('createPackageUpdatesChecker caches success and failure for the TTL, honors refresh and a changed package list', async () => {
+  const clock = fixedClock(1_000)
+  let fetches = 0
+  const packages = [
+    { name: 'easydsh', version: '0.12.2', spec: 'github:chenpey/easysuite#main&path:/easydsh', updatable: true },
+    { name: 'easydev', version: '0.43.0', spec: 'github:chenpey/easydev', updatable: true },
+  ]
+  const checker = createPackageUpdatesChecker({
+    ttlMs: 60_000,
+    now: clock.now,
+    fetch: async (url) => {
+      fetches += 1
+      // The easysuite manifest fails, the easydev manifest succeeds: both
+      // outcomes are cached alike.
+      if (url === UPDATE_MANIFEST_URL) return { ok: false, status: 500 }
+      return manifestResponse('0.44.0')
+    },
+  })
+  const first = await checker.check({ packages })
+  assert.equal(fetches, 2)
+  assert.equal(first.packages[0].latest, null)
+  assert.equal(typeof first.packages[0].error, 'string')
+  assert.deepEqual(first.packages[1], { name: 'easydev', latest: '0.44.0', hasUpdate: true })
+  clock.advance(59_000)
+  const cached = await checker.check({ packages })
+  assert.deepEqual(cached, first, 'success and failure stay cached inside the TTL')
+  assert.equal(fetches, 2)
+  const refreshed = await checker.check({ packages, refresh: true })
+  assert.equal(fetches, 4, 'refresh bypasses the cache')
+  assert.equal(refreshed.checkedAt, 60_000)
+  clock.advance(61_000)
+  await checker.check({ packages })
+  assert.equal(fetches, 6, 'the TTL re-asks GitHub for every package')
+  // A changed package list never reuses the cached answer.
+  const changed = [...packages, { name: 'extra', version: '1.0.0', spec: 'github:chenpey/extra#main', updatable: true }]
+  const afterChange = await checker.check({ packages: changed })
+  assert.equal(fetches, 9)
+  assert.equal(afterChange.packages.length, 3)
+})
+
+test('the package-updates API is owner-only, GET-only, cached at module scope and served by dist', async () => {
+  const owner = { principal: { kind: 'owner' } }
+  const virtualDir = '/virtual/package-updates-profile'
+  const files = new Map([
+    [join(virtualDir, 'package.json'), JSON.stringify({
+      dependencies: {
+        easydsh: 'github:chenpey/easysuite#main&path:/easydsh',
+        easydev: 'github:chenpey/easydev',
+      },
+    })],
+    [join(virtualDir, 'node_modules', 'easydsh', 'package.json'), JSON.stringify({ name: 'easydsh', version: '0.12.2' })],
+    [join(virtualDir, 'node_modules', 'easydev', 'package.json'), JSON.stringify({ name: 'easydev', version: '0.43.0' })],
+  ])
+  const options = {
+    profileDir: virtualDir,
+    exists: (file) => files.has(file),
+    readFile: (file) => {
+      if (!files.has(file)) throw new Error('ENOENT')
+      return files.get(file)
+    },
+  }
+  const request = (method = 'GET') => ({ url: '/easydsh/api/package-updates', method, headers: {} })
+
+  const forbiddenRes = apiResponse()
+  await handleApi(undefined, request(), forbiddenRes, { principal: { kind: 'share-viewer' } }, options)
+  assert.equal(forbiddenRes.status, 403)
+  assert.equal(JSON.parse(forbiddenRes.body).code, 'owner-only')
+
+  const wrongMethodRes = apiResponse()
+  await handleApi(undefined, request('POST'), wrongMethodRes, owner, options)
+  assert.equal(wrongMethodRes.status, 405)
+  assert.equal(wrongMethodRes.headers.allow, 'GET')
+  assert.equal(JSON.parse(wrongMethodRes.body).code, 'method-not-allowed')
+
+  const originalFetch = globalThis.fetch
+  const fetched = []
+  globalThis.fetch = async (url) => {
+    fetched.push(url)
+    if (url === UPDATE_MANIFEST_URL) return manifestResponse('0.13.0')
+    assert.equal(url, 'https://raw.githubusercontent.com/chenpey/easydev/HEAD/package.json')
+    return manifestResponse('0.44.0')
+  }
+  try {
+    const firstRes = apiResponse()
+    await handleApi(undefined, request(), firstRes, owner, options)
+    assert.equal(firstRes.status, 200)
+    const first = JSON.parse(firstRes.body)
+    assert.deepEqual(first, {
+      ok: true,
+      checkedAt: first.checkedAt,
+      packages: [
+        { name: 'easydev', latest: '0.44.0', hasUpdate: true },
+        { name: 'easydsh', latest: '0.13.0', hasUpdate: true },
+      ],
+    })
+    assert.equal(typeof first.checkedAt, 'number')
+    assert.equal(firstRes.body.includes(virtualDir), false, 'the endpoint never returns a path')
+    const secondRes = apiResponse()
+    await handleApi(undefined, request(), secondRes, owner, options)
+    assert.deepEqual(JSON.parse(secondRes.body), first)
+    assert.equal(fetched.length, 2, 'the module-level checker must reuse its cached answer between requests')
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+
+  const dist = await import('../dist/admin.js')
+  const distFiles = new Map([
+    ['/virtual/dist-packages/package.json', JSON.stringify({
+      dependencies: { easydsh: 'github:chenpey/easysuite#main&path:/easydsh' },
+    })],
+    ['/virtual/dist-packages/node_modules/easydsh/package.json', JSON.stringify({ name: 'easydsh', version: '0.12.2' })],
+  ])
+  const distOptions = {
+    profileDir: '/virtual/dist-packages',
+    exists: (file) => distFiles.has(file),
+    readFile: (file) => {
+      if (!distFiles.has(file)) throw new Error('ENOENT')
+      return distFiles.get(file)
+    },
+  }
+  const distOriginalFetch = globalThis.fetch
+  let distFetches = 0
+  globalThis.fetch = async (url) => {
+    assert.equal(url, UPDATE_MANIFEST_URL)
+    distFetches += 1
+    return manifestResponse('0.13.0')
+  }
+  try {
+    const res = apiResponse()
+    await dist.handleApi(undefined, request(), res, owner, distOptions)
+    assert.equal(res.status, 200)
+    const payload = JSON.parse(res.body)
+    assert.equal(payload.ok, true)
+    assert.deepEqual(payload.packages, [{ name: 'easydsh', latest: '0.13.0', hasUpdate: true }])
+    const cachedRes = apiResponse()
+    await dist.handleApi(undefined, request(), cachedRes, owner, distOptions)
+    assert.deepEqual(JSON.parse(cachedRes.body), payload)
+    assert.equal(distFetches, 1, 'the bundled dist admin keeps its own module-scope cache')
+  } finally {
+    globalThis.fetch = distOriginalFetch
+  }
 })
 
 test('the update API is owner-only, GET-only and caches across requests at module scope', async () => {

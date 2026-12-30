@@ -7,11 +7,15 @@
  * update when a newer release exists.
  *
  * Every answer reports two local versions: `current` (the version loaded by the
- * running DSH process) and `installed` (the version on disk right now). pnpm
- * overwrites `package.json` in place, so after an update the disk already holds
- * the new release while DSH keeps running the previous one until it restarts;
- * `restartRequired` flags that state, and `hasUpdate` compares `latest` with
- * `installed` because a newer release still sitting on disk needs no download.
+ * running DSH process, captured when this module loaded) and `installed` (the
+ * version on disk right now). The admin half injects an `installed` reader that
+ * reads the profile's `node_modules/easydsh/package.json` (falling back to this
+ * module's own `package.json`); the checker's own default reader just re-reads
+ * this module's `../package.json`. pnpm overwrites the installed package in
+ * place, so after an update the disk already holds the new release while DSH
+ * keeps running the previous one until it restarts; `restartRequired` flags
+ * that state, and `hasUpdate` compares `latest` with `installed` because a
+ * newer release still sitting on disk needs no download.
  *
  * Every failure path — offline Host, GitHub hiccup, non-JSON body, malformed
  * version — degrades to a silent answer (`{ current, installed, latest: null,
@@ -21,7 +25,10 @@
  *
  * Answers are cached in the Host process for a single short TTL (60 seconds by
  * default), successful and failed alike; `{ refresh: true }` bypasses and
- * rewrites the cache entry.
+ * rewrites the cache entry, and `invalidate()` drops it so the next check reads
+ * the on-disk version again (the admin layer calls it after an in-place update);
+ * a check already in flight when `invalidate()` runs never caches its pre-update
+ * answer.
  *
  * Pure Node built-ins only, so the Host admin half and tests can import it
  * without Cordis or any Host service.
@@ -61,18 +68,28 @@ export function compareVersions(a, b) {
   return left.prerelease < right.prerelease ? -1 : 1
 }
 
-function defaultReadInstalledVersion() {
+/**
+ * Read the version of the `package.json` that ships beside this module
+ * (`../package.json`, i.e. easydsh's own manifest). Throws when the file is
+ * unreadable or not valid JSON; returns '' when the version is not a string.
+ * Shared by the default readers here and the admin half's fallback when no DSH
+ * profile can be resolved.
+ */
+export function readModulePackageVersion() {
   const manifest = JSON.parse(readFileSync(fileURLToPath(new URL('../package.json', import.meta.url)), 'utf8'))
-  return String(manifest?.version ?? '')
+  return typeof manifest?.version === 'string' ? manifest.version.trim() : ''
 }
 
-// DSH loads this module once, at startup; pnpm overwrites `package.json` in
-// place afterwards. The version read HERE is therefore the running version,
-// while re-reading the file later yields the on-disk installed version.
+function defaultReadInstalledVersion() {
+  return readModulePackageVersion()
+}
+
+// DSH loads this module once, at startup; pnpm overwrites the installed
+// package in place afterwards. The version read HERE is therefore the running
+// version, while reading the profile on disk later yields the installed one.
 const MODULE_VERSION = (() => {
   try {
-    const manifest = JSON.parse(readFileSync(fileURLToPath(new URL('../package.json', import.meta.url)), 'utf8'))
-    return typeof manifest?.version === 'string' ? manifest.version.trim() : ''
+    return readModulePackageVersion()
   } catch {
     return ''
   }
@@ -90,9 +107,11 @@ function shortMessage(error) {
 /**
  * Build one update checker over its injected boundaries.
  *
- * `readInstalledVersion` (default: re-read `../package.json`) is the on-disk
- * installed version; `readRunningVersion` (default: the version captured when
- * this module loaded) is the version the running DSH process still uses.
+ * `readInstalledVersion` (default: re-read this module's own `../package.json`)
+ * is the on-disk installed version; the admin half injects a reader that looks
+ * at the DSH profile's `node_modules/easydsh/package.json` and falls back to
+ * this module's manifest. `readRunningVersion` (default: the version captured
+ * when this module loaded) is the version the running DSH process still uses.
  *
  * `check({ refresh })` returns `{ current, installed, latest, hasUpdate,
  * restartRequired, checkedAt, error? }`.
@@ -105,6 +124,9 @@ export function createUpdateChecker(internals = {}) {
   const readInstalledVersion = internals.readInstalledVersion ?? defaultReadInstalledVersion
   const readRunningVersion = internals.readRunningVersion ?? defaultReadRunningVersion
   let cached = null
+  // Bumped by invalidate(): a probe that started before the bump must not write
+  // its pre-update answer into the cache after the update finished.
+  let generation = 0
 
   const failed = (checkedAt, versions, error) => ({
     current: versions.current,
@@ -180,9 +202,14 @@ export function createUpdateChecker(internals = {}) {
     async check(options = {}) {
       const checkedAt = now()
       if (options?.refresh !== true && cached && checkedAt - cached.checkedAt < ttlMs) return cached
+      const startedAt = generation
       const result = await probe(checkedAt)
-      cached = result
+      if (startedAt === generation) cached = result
       return result
+    },
+    invalidate() {
+      generation += 1
+      cached = null
     },
   }
 }

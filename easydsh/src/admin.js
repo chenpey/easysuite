@@ -4,9 +4,9 @@
  * It outlives the main plugin's config reloads and serves the settings page's
  * JSON API: read state, save configuration, store or clear the Tunnel token in
  * DSH Credentials, add the public hostname to connection.trustedHosts, check
- * whether a newer EasyDSH exists on GitHub (`GET /update`), and update an
- * installed plugin in place (`POST /update`); the new version takes effect only
- * after DSH is restarted.
+ * whether a newer EasyDSH exists on GitHub (`GET /update`, `?refresh=1`
+ * bypasses the one-minute cache), and update an installed plugin in place
+ * (`POST /update`); the new version takes effect only after DSH is restarted.
  * Saving is allowed only on a direct (non-Cloudflare) request because a main
  * plugin config reload restarts cloudflared and would cut a request arriving
  * through the tunnel.
@@ -31,13 +31,14 @@ import { errorMessage } from './errors.js'
 import {
   PACKAGE_NAME,
   isPackageName,
+  readInstalledPackageVersion,
   resolveBundledPnpm,
   resolveProfileDir,
   runPnpmUpdateAsync,
   withProfileLock,
 } from '../scripts/lifecycle-core.mjs'
 import { listOwnedPackages, probeDshBusy } from './owned-plugins.js'
-import { createPackageUpdatesChecker, createUpdateChecker } from './update-check.js'
+import { createPackageUpdatesChecker, createUpdateChecker, readModulePackageVersion } from './update-check.js'
 
 export const name = 'easydsh-admin'
 export const inject = ['webServer', 'configEditor', 'credentials']
@@ -69,7 +70,23 @@ const FIBER_STATE_ACTIVE = 2
 
 // Instance-level TTL cache must survive across requests, so the checkers live
 // at module scope rather than being created per request.
-const updateChecker = createUpdateChecker()
+// `installed` is the profile's on-disk `node_modules/easydsh/package.json` (the
+// package pnpm replaces in place), falling back to this module's own
+// `package.json` when no profile dir can be resolved or the profile yields no
+// version. `current` stays update-check.js's module-load version.
+const readInstalledVersion = () => {
+  try {
+    const profileDir = profileDirFromOptions({})
+    if (typeof profileDir === 'string' && profileDir !== '') {
+      const version = readInstalledPackageVersion(profileDir, PACKAGE_NAME)
+      if (version !== '') return version
+    }
+  } catch {
+    // Unresolvable profile: fall through to this module's own manifest.
+  }
+  return readModulePackageVersion()
+}
+const updateChecker = createUpdateChecker({ readInstalledVersion })
 const packageUpdatesChecker = createPackageUpdatesChecker()
 
 class AdminError extends Error {
@@ -1443,13 +1460,21 @@ export async function handleApi(ctx, req, res, peer, options = {}) {
     if (sub !== '/config') {
       if (sub === '/update') {
         if (req.method === 'GET') {
-          sendJson(res, 200, { ok: true, ...(await updateChecker.check()) })
+          const refresh = url.searchParams.get('refresh') === '1' || url.searchParams.get('refresh') === 'true'
+          sendJson(res, 200, { ok: true, ...(await updateChecker.check({ refresh })) })
           return
         }
         if (req.method === 'POST') {
           const body = await readOptionalJsonBody(req)
-          const outcome = await updatePluginFromUi(ctx, { ...apiOptions, name: body.name })
-          sendJson(res, outcome.statusCode, outcome.payload)
+          try {
+            const outcome = await updatePluginFromUi(ctx, { ...apiOptions, name: body.name })
+            sendJson(res, outcome.statusCode, outcome.payload)
+          } finally {
+            // An update attempt may have replaced the package on disk: drop the
+            // cached /update answer so the next page load reports `installed` and
+            // `restartRequired` from what is on disk now, not the pre-update TTL.
+            updateChecker.invalidate()
+          }
           return
         }
         sendJson(res, 405, { ok: false, code: 'method-not-allowed', error: '只支持 GET 和 POST' }, { allow: 'GET, POST' })

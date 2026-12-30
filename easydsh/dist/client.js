@@ -11,6 +11,7 @@ window.__ModuleLoader__.load({
     const PROVISION_API = 'easydsh/api/provision'
     const CLEANUP_API = 'easydsh/api/cleanup'
     const UPDATE_API = 'easydsh/api/update'
+    const UPDATE_REFRESH_API = 'easydsh/api/update?refresh=1'
     const PLUGINS_API = 'easydsh/api/plugins'
     const DELETE_SESSION_API = 'easydsh/api/sessions/delete'
     // plugins.bundle.config is keyed by the npm package name of the bundle
@@ -26,6 +27,7 @@ window.__ModuleLoader__.load({
     const WRITE_TIMEOUT_CLEANUP_MS = 190000
     const WRITE_TIMEOUT_DELETE_SESSION_MS = 15000
     const UPDATE_SUBMIT_TIMEOUT_MS = 180000
+    const UPDATE_REFRESH_TIMEOUT_MS = 15000
 
     const zh = {
       summary: 'EasyDSH：从手机、平板或另一台电脑远程连接并访问你的 DSH。',
@@ -393,6 +395,48 @@ ${UPDATE_CSS}
       )
     }
 
+    // Shape gate for one `GET easydsh/api/update` answer: only an `ok: true`
+    // JSON frame becomes banner state, and a restart flag or an update flag
+    // without a latest version never renders as an empty line. Shared by the
+    // page-load reminder and the post-update refresh so both read the frame
+    // identically; returns null for anything else.
+    function updateFrameFrom(data) {
+      if (!isRecord(data) || data.ok !== true) return null
+      const latest = typeof data.latest === 'string' ? data.latest : ''
+      return {
+        latest,
+        current: typeof data.current === 'string' ? data.current : '',
+        installed: typeof data.installed === 'string' ? data.installed : '',
+        hasUpdate: data.hasUpdate === true && latest !== '',
+        restartRequired: data.restartRequired === true,
+      }
+    }
+
+    // One abortable, uncached `GET easydsh/api/update` read. Resolves to the
+    // parsed frame, or null on any HTTP, body or network/abort failure: an
+    // update reminder must never surface as an error banner.
+    async function fetchUpdateFrame(url, signal) {
+      try {
+        const res = await fetch(url, {
+          method: 'GET',
+          credentials: 'same-origin',
+          cache: 'no-store',
+          headers: { accept: 'application/json' },
+          signal,
+        })
+        if (res?.ok !== true) return null
+        let data = null
+        try {
+          data = await res.json()
+        } catch {
+          data = null
+        }
+        return updateFrameFrom(data)
+      } catch {
+        return null
+      }
+    }
+
     // Background update reminder for the EasyDSH bundle Settings tab: strictly
     // once per mount, only on a full page view, and silent on every failure.
     function useUpdateReminder(view) {
@@ -404,37 +448,9 @@ ${UPDATE_CSS}
         const controller = new AbortController()
         let active = true
         const run = async () => {
-          try {
-            const res = await fetch(UPDATE_API, {
-              method: 'GET',
-              credentials: 'same-origin',
-              cache: 'no-store',
-              headers: { accept: 'application/json' },
-              signal: controller.signal,
-            })
-            if (!res?.ok) return
-            let data = null
-            try {
-              data = await res.json()
-            } catch {
-              data = null
-            }
-            if (!active || data === null || typeof data !== 'object') return
-            const latest = typeof data.latest === 'string' ? data.latest : ''
-            const hasUpdate = data.hasUpdate === true && latest !== ''
-            const restartRequired = data.restartRequired === true
-            if (data.ok === true && (hasUpdate || restartRequired)) {
-              setUpdate({
-                latest,
-                current: typeof data.current === 'string' ? data.current : '',
-                installed: typeof data.installed === 'string' ? data.installed : '',
-                hasUpdate,
-                restartRequired,
-              })
-            }
-          } catch {
-            // Offline host, abort, network failure: a reminder must never surface as an error.
-          }
+          const frame = await fetchUpdateFrame(UPDATE_API, controller.signal)
+          if (!active || frame === null) return
+          if (frame.hasUpdate || frame.restartRequired) setUpdate(frame)
         }
         void run()
         return () => {
@@ -443,7 +459,7 @@ ${UPDATE_CSS}
         }
       }, [view])
       const clearUpdate = useCallback(() => { setUpdate(null) }, [])
-      return { update, clearUpdate }
+      return { update, setUpdate, clearUpdate }
     }
 
     // Rendered as the first visible node of the Settings page so every EasyDSH
@@ -814,7 +830,7 @@ ${UPDATE_CSS}
         }
       }, [applyServer, beginGet, beginGetTimeout, isCurrentGet, isCurrentWrite])
 
-      const { update, clearUpdate } = useUpdateReminder(view)
+      const { update, setUpdate, clearUpdate } = useUpdateReminder(view)
       const { plugins: ownedPlugins } = useOwnedPlugins(view)
 
       if (view === 'summary') return t('summary')
@@ -1116,22 +1132,44 @@ ${UPDATE_CSS}
           setUpdateResult({ kind: 'error', text: pluginUpdateErrorText(t, submitStatus, submitData) })
           return
         }
-        if (submitStatus === 200 && submitData.status === 'up-to-date') {
-          release()
+        if (submitStatus === 200 && (submitData.status === 'updated' || submitData.status === 'up-to-date')) {
+          const updated = submitData.status === 'updated'
           const after = typeof submitData.after === 'string' && submitData.after !== '' ? submitData.after : ''
           const running = update !== null && typeof update.current === 'string' ? update.current : ''
-          // 磁盘安装版本与运行中版本不同：包已装好，但必须重启 DSH 才生效
-          setUpdateResult(after !== '' && running !== '' && after !== running
-            ? { kind: 'restart', version: after }
-            : { kind: 'uptodate' })
-          clearUpdate()
-          return
-        }
-        if (submitStatus === 200 && submitData.status === 'updated') {
+          // The package on disk changed, so the page-load frame may be stale:
+          // re-ask the Host with `?refresh=1` for the live `installed` /
+          // `restartRequired` / `hasUpdate` answer instead of rendering the
+          // pre-update banner. The read reuses updateController/updateTimer so
+          // leaving the page or unmounting aborts it and its timeout is cleared.
+          const refreshController = new AbortController()
+          updateController.current = refreshController
+          const refreshTimer = window.setTimeout(() => {
+            if (typeof refreshController.abort === 'function') refreshController.abort()
+          }, UPDATE_REFRESH_TIMEOUT_MS)
+          updateTimer.current = refreshTimer
+          let frame = null
+          try {
+            frame = await fetchUpdateFrame(UPDATE_REFRESH_API, refreshController.signal)
+          } finally {
+            window.clearTimeout(refreshTimer)
+            if (updateTimer.current === refreshTimer) updateTimer.current = null
+            if (updateController.current === refreshController) updateController.current = null
+          }
+          if (!isCurrent()) return
           release()
-          const after = typeof submitData.after === 'string' && submitData.after !== '' ? submitData.after : ''
+          if (frame !== null) {
+            setUpdate(frame)
+            // The live frame drives the banner: a pending restart or a newer
+            // upstream release keeps it actionable, otherwise it is up to date.
+            setUpdateResult(frame.restartRequired === true || frame.hasUpdate === true ? null : { kind: 'uptodate' })
+            return
+          }
+          // The follow-up check failed, but the files are already on disk:
+          // derive the pending restart from the POST versions and drop the
+          // stale update frame so the old clickable offer never stays behind.
           clearUpdate()
-          setUpdateResult({ kind: 'restart', version: after })
+          const needsRestart = updated || (after !== '' && running !== '' && after !== running)
+          setUpdateResult(needsRestart ? { kind: 'restart', version: after } : { kind: 'uptodate' })
           return
         }
         release()

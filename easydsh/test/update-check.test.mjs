@@ -1,6 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { handleApi } from '../src/admin.js'
 import {
   compareVersions,
@@ -30,6 +32,23 @@ function fixedClock(start = 1_000) {
   return {
     now: () => tick,
     advance(ms) { tick += ms },
+  }
+}
+
+// The module-scope checker reads `installed` from the DSH profile on disk, so
+// every test that goes through `handleApi` pins `DSH_HOME` at a throwaway dir
+// (no profile) to stay hermetic on machines that have a real profile; the
+// reader then falls back to the module's own package.json.
+async function withDshHome(fn) {
+  const home = await mkdtemp(join(tmpdir(), 'easydsh-dsh-home-'))
+  const original = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  try {
+    return await fn(home)
+  } finally {
+    if (original === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = original
+    await rm(home, { recursive: true, force: true })
   }
 }
 
@@ -290,6 +309,7 @@ test('the default version readers both see the installed easydsh package version
 })
 
 test('the update API is owner-only, supports GET and POST, and caches GET across requests at module scope', async () => {
+  await withDshHome(async () => {
   const owner = { principal: { kind: 'owner' } }
   const forbiddenRes = apiResponse()
   await handleApi(undefined, { url: '/easydsh/api/update', method: 'GET', headers: {} }, forbiddenRes, { principal: { kind: 'share-viewer' } })
@@ -329,9 +349,11 @@ test('the update API is owner-only, supports GET and POST, and caches GET across
   } finally {
     globalThis.fetch = originalFetch
   }
+  })
 })
 
 test('the bundled dist admin resolves ../package.json from dist and serves /update', async () => {
+  await withDshHome(async () => {
   const { handleApi: distHandleApi } = await import('../dist/admin.js')
   const originalFetch = globalThis.fetch
   let fetches = 0
@@ -350,6 +372,78 @@ test('the bundled dist admin resolves ../package.json from dist and serves /upda
     assert.equal(fetches, 1)
   } finally {
     globalThis.fetch = originalFetch
+  }
+  })
+})
+
+test('GET /easydsh/api/update reads installed from the profile node_modules package.json and falls back to the module manifest', async () => {
+  const owner = { principal: { kind: 'owner' } }
+  const originalHome = process.env.DSH_HOME
+  const originalFetch = globalThis.fetch
+  const [major, minor, patch] = PACKAGE_VERSION.split('-')[0].split('.').map(Number)
+  const olderInstalled = '0.0.1'
+  const newerInstalled = `${major}.${minor}.${patch + 1}`
+  const getUpdate = async (url) => {
+    const res = apiResponse()
+    await handleApi(undefined, { url, method: 'GET', headers: {} }, res, owner)
+    assert.equal(res.status, 200)
+    return JSON.parse(res.body)
+  }
+  const emptyHome = await mkdtemp(join(tmpdir(), 'easydsh-dsh-home-empty-'))
+  try {
+    await withDshHome(async (home) => {
+      const profileDir = join(home, 'profiles', 'desktop')
+      await mkdir(join(profileDir, 'node_modules', 'easydsh'), { recursive: true })
+      await writeFile(join(profileDir, 'package.json'), JSON.stringify({
+        name: 'dsh-profile-desktop',
+        private: true,
+        dsh: { profile: { bundles: ['easydsh'] } },
+        dependencies: { easydsh: 'github:chenpey/easysuite#main&path:/easydsh' },
+      }))
+      const writeInstalled = (version) => writeFile(
+        join(profileDir, 'node_modules', 'easydsh', 'package.json'),
+        JSON.stringify({ name: 'easydsh', version }),
+      )
+      await writeInstalled(olderInstalled)
+      let fetches = 0
+      globalThis.fetch = async () => { fetches += 1; return manifestResponse('999.0.0') }
+
+      const older = await getUpdate('/easydsh/api/update?refresh=1')
+      assert.equal(older.ok, true)
+      assert.equal(older.installed, olderInstalled, 'installed is read from the profile node_modules package.json')
+      assert.equal(older.current, PACKAGE_VERSION, 'current stays the running module version')
+      assert.equal(older.latest, '999.0.0')
+      assert.equal(older.hasUpdate, true)
+      assert.equal(older.restartRequired, false)
+      assert.equal(fetches, 1)
+
+      // The refreshed answer is cached: a plain GET replays it, while
+      // ?refresh=1 re-reads the profile after the installed version changed.
+      await writeInstalled(newerInstalled)
+      const cached = await getUpdate('/easydsh/api/update')
+      assert.equal(cached.installed, olderInstalled, 'a plain GET reuses the cached frame')
+      assert.equal(fetches, 1)
+      const newer = await getUpdate('/easydsh/api/update?refresh=1')
+      assert.equal(newer.installed, newerInstalled, '?refresh=1 bypasses the one-minute cache')
+      assert.equal(newer.current, PACKAGE_VERSION)
+      assert.equal(newer.restartRequired, true, 'a profile version newer than the running module needs a restart')
+      assert.equal(newer.hasUpdate, true)
+      assert.equal(fetches, 2)
+
+      // No profile at all: installed falls back to the module's own package.json.
+      process.env.DSH_HOME = emptyHome
+      const fallback = await getUpdate('/easydsh/api/update?refresh=1')
+      assert.equal(fallback.installed, PACKAGE_VERSION)
+      assert.equal(fallback.current, PACKAGE_VERSION)
+      assert.equal(fallback.restartRequired, false)
+      assert.equal(fallback.hasUpdate, true)
+      assert.equal(fetches, 3)
+    })
+  } finally {
+    globalThis.fetch = originalFetch
+    if (originalHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = originalHome
+    await rm(emptyHome, { recursive: true, force: true })
   }
 })
 
@@ -429,5 +523,112 @@ test('createPackageUpdatesChecker fetches per package, degrades silently, and ca
     assert.deepEqual(explicitRefresh.packages, [{ name: 'easydsh', latest: '0.15.0', hasUpdate: false }])
   } finally {
     globalThis.fetch = originalFetch
+  }
+})
+
+test('invalidate() keeps an in-flight check from re-caching its pre-update answer', async () => {
+  const clock = fixedClock(1_000)
+  let installed = '0.15.2'
+  let fetches = 0
+  let releaseFirstFetch
+  const checker = createUpdateChecker({
+    ttlMs: 60_000,
+    now: clock.now,
+    readInstalledVersion: () => installed,
+    readRunningVersion: () => '0.15.2',
+    fetch: async () => {
+      fetches += 1
+      if (fetches === 1) return new Promise((resolve) => { releaseFirstFetch = () => resolve(manifestResponse('0.15.3')) })
+      return manifestResponse('0.15.3')
+    },
+  })
+
+  // The page load probes the pre-update disk, then the update finishes while
+  // that probe's manifest fetch is still pending.
+  const inFlight = checker.check()
+  installed = '0.15.3'
+  checker.invalidate()
+  releaseFirstFetch()
+  const stale = await inFlight
+  assert.equal(stale.installed, '0.15.2')
+
+  clock.advance(1_000)
+  const fresh = await checker.check()
+  assert.equal(fetches, 2, 'the stale in-flight answer must not have been cached')
+  assert.equal(fresh.installed, '0.15.3')
+  assert.equal(fresh.restartRequired, true)
+  assert.equal(fresh.hasUpdate, false)
+})
+
+test('a page reload right after POST /easydsh/api/update reports the installed version instead of offering the update again', async () => {
+  // Regression: the module-level checker kept its pre-update answer for a full
+  // TTL, so reloading the Settings page right after a successful one-click
+  // update showed 「有新版本 … 直接更新」 instead of the pending restart.
+  const profileDir = await mkdtemp(join(tmpdir(), 'easydsh-update-cache-'))
+  const originalFetch = globalThis.fetch
+  try {
+    await withDshHome(async () => {
+      await mkdir(join(profileDir, 'node_modules', 'easydsh'), { recursive: true })
+      await writeFile(join(profileDir, 'package.json'), JSON.stringify({
+        name: 'dsh-profile-desktop',
+        private: true,
+        dsh: { profile: { bundles: ['easydsh'] } },
+        dependencies: { easydsh: 'github:chenpey/easysuite#main&path:/easydsh' },
+      }))
+      await writeFile(join(profileDir, 'node_modules', 'easydsh', 'package.json'), JSON.stringify({ name: 'easydsh', version: '0.15.4' }))
+
+      let upstream = '999.0.0'
+      let fetches = 0
+      globalThis.fetch = async () => { fetches += 1; return manifestResponse(upstream) }
+      const owner = { principal: { kind: 'owner' } }
+      // The GET path reads `installed` from the DSH profile resolved via
+      // DSH_HOME (pinned empty by withDshHome), so it falls back to the
+      // module's own package.json — the version the mocked update installed.
+      const getUpdate = async () => {
+        const res = apiResponse()
+        await handleApi(undefined, { url: '/easydsh/api/update', method: 'GET', headers: {} }, res, owner)
+        assert.equal(res.status, 200)
+        return JSON.parse(res.body)
+      }
+
+      const before = await getUpdate()
+      assert.equal(before.hasUpdate, true)
+      const primedFetches = fetches
+      assert.equal((await getUpdate()).hasUpdate, true, 'the answer is cached for the TTL')
+      assert.equal(fetches, primedFetches)
+
+      const ctx = {
+        get: (name) => (name === 'agents' ? { list: async () => [] } : name === 'jobs' ? { list: () => [] } : undefined),
+        waterfall: async (_event, _arg, next) => next(),
+      }
+      const payload = Buffer.from('{}')
+      const postRes = apiResponse()
+      await handleApi(ctx, {
+        url: '/easydsh/api/update',
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'content-length': String(payload.length) },
+        async *[Symbol.asyncIterator]() { yield payload },
+      }, postRes, owner, {
+        state: { inFlight: false },
+        profileDir,
+        pnpm: '/tmp/easydsh-fixture/pnpm.mjs',
+        skipProfileLock: true,
+        runUpdate: async () => ({ ok: true, before: '0.15.4', after: PACKAGE_VERSION }),
+      })
+      assert.equal(postRes.status, 200)
+      assert.equal(JSON.parse(postRes.body).status, 'updated')
+
+      // Upstream now equals the release that was just installed: the reload must
+      // re-probe instead of replaying the cached pre-update answer.
+      upstream = PACKAGE_VERSION
+      const after = await getUpdate()
+      assert.equal(after.hasUpdate, false)
+      assert.equal(after.latest, PACKAGE_VERSION)
+      assert.equal(after.installed, PACKAGE_VERSION)
+      assert.equal(fetches, primedFetches + 1, 'the cached answer is dropped after the update')
+    })
+  } finally {
+    globalThis.fetch = originalFetch
+    await rm(profileDir, { recursive: true, force: true })
   }
 })

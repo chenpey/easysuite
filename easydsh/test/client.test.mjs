@@ -7,6 +7,7 @@ const CONFIG_URL = 'easydsh/api/config'
 const PROVISION_URL = 'easydsh/api/provision'
 const CLEANUP_URL = 'easydsh/api/cleanup'
 const UPDATE_URL = 'easydsh/api/update'
+const UPDATE_REFRESH_URL = 'easydsh/api/update?refresh=1'
 const PLUGINS_URL = 'easydsh/api/plugins'
 function createElement(type, props, ...children) {
   const nextProps = { ...(props ?? {}) }
@@ -100,6 +101,18 @@ function deferred() {
 }
 function jsonResponse(data, status = 200) { return { ok: status >= 200 && status < 300, status, async json() { return data } } }
 function nonJsonResponse(status = 502) { return { ok: false, status, async json() { throw new SyntaxError('not json') } } }
+// `updateResponse` for a page whose update succeeds: the mount-time check
+// serves the pre-update frame and the post-update `?refresh=1` re-check serves
+// the live frame derived from the profile on disk.
+function updateFrames(mount, refresh) {
+  return async (url) => jsonResponse(url === UPDATE_REFRESH_URL ? refresh : mount)
+}
+function updateAvailableFrame(current, installed, latest) {
+  return { ok: true, current, installed, latest, hasUpdate: true, restartRequired: false, checkedAt: 1 }
+}
+function updateRefreshGets(page) {
+  return page.fetchCalls.filter((call) => call.method === 'GET' && call.url === UPDATE_REFRESH_URL)
+}
 function serverState({ enabled = false, publicHostname = 'dsh.example.com', teamDomain = '', audience = '', apiTokenConfigured = false, hostTrusted = false, tokenSource = null, tunnelMode = 'token', canSave = true } = {}) {
   return {
     ok: true,
@@ -228,7 +241,7 @@ async function mountSettings(server, options = {}) {
       if (options.getResponse !== undefined) return options.getResponse(url, init)
       return jsonResponse(options.getServer?.() ?? options.server ?? server)
     }
-    if (method === 'GET' && url === UPDATE_URL) {
+    if (method === 'GET' && (url === UPDATE_URL || url === UPDATE_REFRESH_URL)) {
       if (options.updateResponse !== undefined) return options.updateResponse(url, init)
       return jsonResponse({ ok: false, error: 'test stop' }, 400)
     }
@@ -1674,7 +1687,10 @@ test('clicking 直接更新 posts /easydsh/api/update and reports the installed 
     useDictionary: true,
     locale: 'zh',
     location: { reload() { reloads += 1 } },
-    updateResponse: async () => jsonResponse({ ok: true, current: '0.13.2', installed: '0.13.2', latest: '0.13.3', hasUpdate: true, restartRequired: false, checkedAt: 1 }),
+    updateResponse: updateFrames(
+      updateAvailableFrame('0.13.2', '0.13.2', '0.13.3'),
+      { ok: true, current: '0.13.2', installed: '0.13.3', latest: '0.13.3', hasUpdate: false, restartRequired: true, checkedAt: 2 },
+    ),
     postResponse: async (url) => {
       assert.equal(url, UPDATE_URL)
       return jsonResponse({ ok: true, name: 'easydsh', status: 'updated', before: '0.13.2', after: '0.13.3' }, 200)
@@ -1686,6 +1702,10 @@ test('clicking 直接更新 posts /easydsh/api/update and reports the installed 
   const posts = await page.clickButton(zh.updateNow)
   assert.equal(posts.length, 1)
   assert.equal(posts[0].url, UPDATE_URL)
+  const refreshGets = updateRefreshGets(page)
+  assert.equal(refreshGets.length, 1, 'a successful update forces one ?refresh=1 re-check')
+  assert.equal(refreshGets[0].cache, 'no-store')
+  assert.equal(refreshGets[0].credentials, 'same-origin')
   assert.ok(bannerComesFirst(page), 'the update result stays in the top banner slot of .cfr-root')
   assert.equal(updateBannerOf(page).props.role, 'status')
   assert.equal(updateBannerOf(page).props.className, 'cfr-update')
@@ -1703,7 +1723,10 @@ test('the 直接更新 button shows updatingPlugin while the update request is i
   const page = await mountSettings(serverState(), {
     useDictionary: true,
     locale: 'zh',
-    updateResponse: async () => jsonResponse({ ok: true, current: '0.13.2', installed: '0.13.2', latest: '0.13.3', hasUpdate: true, restartRequired: false, checkedAt: 1 }),
+    updateResponse: updateFrames(
+      updateAvailableFrame('0.13.2', '0.13.2', '0.13.3'),
+      { ok: true, current: '0.13.2', installed: '0.13.3', latest: '0.13.3', hasUpdate: false, restartRequired: true, checkedAt: 2 },
+    ),
     postResponse: () => pendingPost.promise,
   })
   const zh = page.dictionaries.zh
@@ -1714,8 +1737,10 @@ test('the 直接更新 button shows updatingPlugin while the update request is i
   assert.equal(noticeOf(page), undefined, 'the in-progress state lives on the banner button, not in the bottom notice')
   assert.deepEqual(updateBannerLines(page), [zh.updateAvailable.replace('{latest}', '0.13.3').replace('{current}', '0.13.2')])
   assert.deepEqual(page.pendingTimers().map((timer) => timer.ms), [180000])
+  assert.equal(updateRefreshGets(page).length, 0, 'no refresh is issued while the POST is still pending')
   pendingPost.resolve(jsonResponse({ ok: true, name: 'easydsh', status: 'updated', before: '0.13.2', after: '0.13.3' }, 200))
   await page.settle()
+  assert.equal(updateRefreshGets(page).length, 1)
   assert.deepEqual(updateBannerLines(page), ['已安装版本 0.13.3，重启 DSH 生效。'])
   assert.equal(updateButtonOf(page), undefined)
   assert.equal(noticeOf(page), undefined)
@@ -1728,11 +1753,15 @@ test('an up-to-date answer from 直接更新 shows pluginUpToDate at the top ban
     useDictionary: true,
     locale: 'zh',
     location: { reload() { reloads += 1 } },
-    updateResponse: async () => jsonResponse({ ok: true, current: '0.13.3', installed: '0.13.3', latest: '0.13.4', hasUpdate: true, restartRequired: false, checkedAt: 1 }),
+    updateResponse: updateFrames(
+      updateAvailableFrame('0.13.3', '0.13.3', '0.13.4'),
+      { ok: true, current: '0.13.3', installed: '0.13.3', latest: '0.13.4', hasUpdate: false, restartRequired: false, checkedAt: 2 },
+    ),
     postResponse: async () => jsonResponse({ ok: true, name: 'easydsh', status: 'up-to-date', before: '0.13.3', after: '0.13.3' }, 200),
   })
   const zh = page.dictionaries.zh
   await page.clickButton(zh.updateNow)
+  assert.equal(updateRefreshGets(page).length, 1)
   assert.ok(bannerComesFirst(page), 'the up-to-date result stays in the top banner slot of .cfr-root')
   assert.equal(updateBannerOf(page).props.role, 'status')
   assert.equal(updateBannerOf(page).props.className, 'cfr-update cfr-update-ok')
@@ -1747,13 +1776,17 @@ test('an up-to-date answer reports the pending restart when the disk already hol
   const page = await mountSettings(serverState(), {
     useDictionary: true,
     locale: 'zh',
-    updateResponse: async () => jsonResponse({ ok: true, current: '0.13.2', installed: '0.13.2', latest: '0.13.3', hasUpdate: true, restartRequired: false, checkedAt: 1 }),
+    updateResponse: updateFrames(
+      updateAvailableFrame('0.13.2', '0.13.2', '0.13.3'),
+      { ok: true, current: '0.13.2', installed: '0.13.3', latest: '0.13.3', hasUpdate: false, restartRequired: true, checkedAt: 2 },
+    ),
     // The disk was already updated to 0.13.3 while this DSH still runs 0.13.2,
     // so pnpm answers up-to-date and the old defect claimed "already current".
     postResponse: async () => jsonResponse({ ok: true, name: 'easydsh', status: 'up-to-date', before: '0.13.3', after: '0.13.3' }, 200),
   })
   const zh = page.dictionaries.zh
   await page.clickButton(zh.updateNow)
+  assert.equal(updateRefreshGets(page).length, 1)
   assert.equal(updateBannerOf(page).props.role, 'status')
   assert.equal(updateBannerOf(page).props.className, 'cfr-update')
   assert.deepEqual(updateBannerLines(page), ['已安装版本 0.13.3，重启 DSH 生效。'])
@@ -1761,6 +1794,139 @@ test('an up-to-date answer reports the pending restart when the disk already hol
   assert.equal(updateButtonOf(page), undefined)
   assert.equal(noticeOf(page), undefined)
   assert.deepEqual(page.pendingTimers(), [])
+})
+
+test('a failed post-update refresh falls back to the POST versions and drops the stale update offer', async () => {
+  const failures = [
+    ['HTTP 500', async () => jsonResponse({ ok: false, error: 'update check failed' }, 500)],
+    ['non-JSON body', async () => nonJsonResponse(502)],
+    ['network error', async () => { throw new Error('offline') }],
+    ['non-object body', async () => jsonResponse('nope')],
+    ['ok:false body', async () => jsonResponse({ ok: false })],
+  ]
+  for (const [label, fail] of failures) {
+    const page = await mountSettings(serverState(), {
+      useDictionary: true,
+      locale: 'zh',
+      updateResponse: async (url) => url === UPDATE_REFRESH_URL
+        ? fail()
+        : jsonResponse(updateAvailableFrame('0.13.2', '0.13.2', '0.13.3')),
+      postResponse: async () => jsonResponse({ ok: true, name: 'easydsh', status: 'updated', before: '0.13.2', after: '0.13.3' }, 200),
+    })
+    const zh = page.dictionaries.zh
+    await page.clickButton(zh.updateNow)
+    assert.equal(updateRefreshGets(page).length, 1, label)
+    assert.equal(updateBannerOf(page).props.role, 'status', label)
+    assert.equal(updateBannerOf(page).props.className, 'cfr-update', label)
+    assert.deepEqual(updateBannerLines(page), [zh.pluginInstalledRestart.replace('{version}', '0.13.3')], label)
+    assert.equal(updateButtonOf(page), undefined, `${label}: the stale update offer is gone`)
+    assert.equal(noticeOf(page), undefined, label)
+    assert.deepEqual(page.pendingTimers(), [], label)
+  }
+  // A hanging refresh times out, aborts, and falls back the same way.
+  let refreshSignal = null
+  const hanging = await mountSettings(serverState(), {
+    useDictionary: true,
+    locale: 'zh',
+    updateResponse: (url, init) => url === UPDATE_REFRESH_URL
+      ? new Promise((_resolve, reject) => {
+        refreshSignal = init.signal
+        init.signal.addEventListener('abort', () => reject(Object.assign(new Error('The operation was aborted'), { name: 'AbortError' })))
+      })
+      : jsonResponse(updateAvailableFrame('0.13.2', '0.13.2', '0.13.3')),
+    postResponse: async () => jsonResponse({ ok: true, name: 'easydsh', status: 'updated', before: '0.13.2', after: '0.13.3' }, 200),
+  })
+  const zhHanging = hanging.dictionaries.zh
+  await hanging.clickButton(zhHanging.updateNow)
+  assert.deepEqual(hanging.pendingTimers().map((timer) => timer.ms), [15000], 'the refresh re-check carries its own timeout')
+  hanging.advanceClock(15000)
+  await hanging.fireTimer(hanging.pendingTimers()[0].id)
+  assert.equal(refreshSignal.aborted, true)
+  assert.deepEqual(updateBannerLines(hanging), [zhHanging.pluginInstalledRestart.replace('{version}', '0.13.3')])
+  assert.equal(updateButtonOf(hanging), undefined)
+  assert.deepEqual(hanging.pendingTimers(), [])
+})
+
+test('a failed post-update refresh on an up-to-date answer still reports the disk state from the POST versions', async () => {
+  // Disk matches the running DSH: nothing to restart, the plugin is current.
+  const current = await mountSettings(serverState(), {
+    useDictionary: true,
+    locale: 'zh',
+    updateResponse: async (url) => url === UPDATE_REFRESH_URL
+      ? jsonResponse({ ok: false, error: 'refresh failed' }, 500)
+      : jsonResponse(updateAvailableFrame('0.13.3', '0.13.3', '0.13.4')),
+    postResponse: async () => jsonResponse({ ok: true, name: 'easydsh', status: 'up-to-date', before: '0.13.3', after: '0.13.3' }, 200),
+  })
+  await current.clickButton(current.dictionaries.zh.updateNow)
+  assert.equal(updateRefreshGets(current).length, 1)
+  assert.equal(updateBannerOf(current).props.role, 'status')
+  assert.equal(updateBannerOf(current).props.className, 'cfr-update cfr-update-ok')
+  assert.deepEqual(updateBannerLines(current), [current.dictionaries.zh.pluginUpToDate])
+  assert.equal(updateButtonOf(current), undefined)
+  assert.equal(noticeOf(current), undefined)
+  assert.deepEqual(current.pendingTimers(), [])
+
+  // Disk already newer than the running DSH: the same failure reports the pending restart.
+  const pending = await mountSettings(serverState(), {
+    useDictionary: true,
+    locale: 'zh',
+    updateResponse: async (url) => url === UPDATE_REFRESH_URL
+      ? nonJsonResponse(502)
+      : jsonResponse(updateAvailableFrame('0.13.2', '0.13.2', '0.13.3')),
+    postResponse: async () => jsonResponse({ ok: true, name: 'easydsh', status: 'up-to-date', before: '0.13.3', after: '0.13.3' }, 200),
+  })
+  await pending.clickButton(pending.dictionaries.zh.updateNow)
+  assert.equal(updateRefreshGets(pending).length, 1)
+  assert.deepEqual(updateBannerLines(pending), [pending.dictionaries.zh.pluginInstalledRestart.replace('{version}', '0.13.3')])
+  assert.equal(updateBannerLines(pending)[0].includes(pending.dictionaries.zh.pluginUpToDate), false)
+  assert.equal(updateButtonOf(pending), undefined)
+  assert.deepEqual(pending.pendingTimers(), [])
+})
+
+test('a post-update refresh frame with both a pending restart and a newer upstream shows both lines and keeps the update button', async () => {
+  const page = await mountSettings(serverState(), {
+    useDictionary: true,
+    locale: 'zh',
+    updateResponse: updateFrames(
+      updateAvailableFrame('0.15.2', '0.15.2', '0.15.3'),
+      { ok: true, current: '0.15.2', installed: '0.15.3', latest: '0.15.4', hasUpdate: true, restartRequired: true, checkedAt: 2 },
+    ),
+    postResponse: async () => jsonResponse({ ok: true, name: 'easydsh', status: 'updated', before: '0.15.2', after: '0.15.3' }, 200),
+  })
+  const zh = page.dictionaries.zh
+  await page.clickButton(zh.updateNow)
+  assert.equal(updateRefreshGets(page).length, 1)
+  assert.equal(updateBannerOf(page).props.role, 'status')
+  assert.equal(updateBannerOf(page).props.className, 'cfr-update')
+  assert.deepEqual(updateBannerLines(page), [
+    zh.pluginInstalledRestart.replace('{version}', '0.15.3'),
+    zh.updateAvailable.replace('{latest}', '0.15.4').replace('{current}', '0.15.2'),
+  ])
+  assert.equal(updateButtonOf(page).props.children, zh.updateNow)
+  assert.equal(updateButtonOf(page).props.disabled, false)
+  assert.equal(noticeOf(page), undefined)
+  assert.deepEqual(page.pendingTimers(), [])
+})
+
+test('a failed update POST never issues the post-update refresh GET', async () => {
+  for (const scenario of [
+    { label: 'in progress', status: 409, body: { ok: false, code: 'update-in-progress', error: 'busy' } },
+    { label: 'failed', status: 502, body: { ok: false, code: 'update-failed', error: 'pnpm error' } },
+    { label: 'unexpected success shape', status: 200, body: { ok: true, status: 'reloading', before: '0.13.2', after: '0.13.3' } },
+  ]) {
+    const page = await mountSettings(serverState(), {
+      useDictionary: true,
+      locale: 'zh',
+      updateResponse: async () => jsonResponse(updateAvailableFrame('0.13.2', '0.13.2', '0.13.3')),
+      postResponse: async () => jsonResponse(scenario.body, scenario.status),
+    })
+    await page.clickButton(page.dictionaries.zh.updateNow)
+    assert.equal(page.fetchCalls.filter((call) => call.method === 'GET' && call.url === UPDATE_URL).length, 1, scenario.label)
+    assert.equal(updateRefreshGets(page).length, 0, `${scenario.label}: no refresh after a failed POST`)
+    assert.equal(updateBannerOf(page).props.role, 'alert', scenario.label)
+    assert.equal(updateButtonOf(page).props.children, page.dictionaries.zh.updateNow, scenario.label)
+    assert.deepEqual(page.pendingTimers(), [], scenario.label)
+  }
 })
 
 test('a pending restart reported by GET /update shows on page load without an update button', async () => {

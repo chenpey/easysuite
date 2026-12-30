@@ -1671,14 +1671,16 @@ function compareVersions(a, b) {
   if (right.prerelease === null) return -1;
   return left.prerelease < right.prerelease ? -1 : 1;
 }
-function defaultReadInstalledVersion() {
+function readModulePackageVersion() {
   const manifest = JSON.parse(readFileSync3(fileURLToPath2(new URL("../package.json", import.meta.url)), "utf8"));
-  return String(manifest?.version ?? "");
+  return typeof manifest?.version === "string" ? manifest.version.trim() : "";
+}
+function defaultReadInstalledVersion() {
+  return readModulePackageVersion();
 }
 var MODULE_VERSION = (() => {
   try {
-    const manifest = JSON.parse(readFileSync3(fileURLToPath2(new URL("../package.json", import.meta.url)), "utf8"));
-    return typeof manifest?.version === "string" ? manifest.version.trim() : "";
+    return readModulePackageVersion();
   } catch {
     return "";
   }
@@ -1695,9 +1697,10 @@ function createUpdateChecker(internals = {}) {
   const timeoutMs = internals.timeoutMs ?? DEFAULT_TIMEOUT_MS2;
   const manifestUrl = internals.manifestUrl ?? UPDATE_MANIFEST_URL;
   const now = internals.now ?? Date.now;
-  const readInstalledVersion = internals.readInstalledVersion ?? defaultReadInstalledVersion;
+  const readInstalledVersion2 = internals.readInstalledVersion ?? defaultReadInstalledVersion;
   const readRunningVersion = internals.readRunningVersion ?? defaultReadRunningVersion;
   let cached = null;
+  let generation = 0;
   const failed = (checkedAt, versions, error) => ({
     current: versions.current,
     installed: versions.installed,
@@ -1710,7 +1713,7 @@ function createUpdateChecker(internals = {}) {
   const probe = async (checkedAt) => {
     let installed = "";
     try {
-      const value = readInstalledVersion();
+      const value = readInstalledVersion2();
       installed = typeof value === "string" ? value.trim() : "";
     } catch (error) {
       return failed(checkedAt, { current: "", installed: "", restartRequired: false }, shortMessage(error));
@@ -1767,9 +1770,14 @@ function createUpdateChecker(internals = {}) {
     async check(options = {}) {
       const checkedAt = now();
       if (options?.refresh !== true && cached && checkedAt - cached.checkedAt < ttlMs) return cached;
+      const startedAt = generation;
       const result = await probe(checkedAt);
-      cached = result;
+      if (startedAt === generation) cached = result;
       return result;
+    },
+    invalidate() {
+      generation += 1;
+      cached = null;
     }
   };
 }
@@ -1883,7 +1891,18 @@ var SESSION_DELETE_ERROR_MAP = {
   WorkspaceSessionDeleteFailedError: { statusCode: 500, code: "session-delete-failed", error: "\u5220\u9664\u4F1A\u8BDD\u672A\u80FD\u5B8C\u5168\u5B8C\u6210\uFF0C\u90E8\u5206\u5386\u53F2\u6216\u8BB0\u5F55\u53EF\u80FD\u4ECD\u5B58\u5728\uFF0C\u8BF7\u5237\u65B0\u5217\u8868\u6838\u5BF9\u3002" }
 };
 var FIBER_STATE_ACTIVE = 2;
-var updateChecker = createUpdateChecker();
+var readInstalledVersion = () => {
+  try {
+    const profileDir = profileDirFromOptions({});
+    if (typeof profileDir === "string" && profileDir !== "") {
+      const version = readInstalledPackageVersion(profileDir, PACKAGE_NAME);
+      if (version !== "") return version;
+    }
+  } catch {
+  }
+  return readModulePackageVersion();
+};
+var updateChecker = createUpdateChecker({ readInstalledVersion });
 var packageUpdatesChecker = createPackageUpdatesChecker();
 var AdminError = class extends Error {
   constructor(message, statusCode = 400, code = "invalid-request", extra = {}) {
@@ -3030,13 +3049,18 @@ async function handleApi(ctx, req, res, peer, options = {}) {
     if (sub !== "/config") {
       if (sub === "/update") {
         if (req.method === "GET") {
-          sendJson(res, 200, { ok: true, ...await updateChecker.check() });
+          const refresh = url.searchParams.get("refresh") === "1" || url.searchParams.get("refresh") === "true";
+          sendJson(res, 200, { ok: true, ...await updateChecker.check({ refresh }) });
           return;
         }
         if (req.method === "POST") {
           const body = await readOptionalJsonBody(req);
-          const outcome = await updatePluginFromUi(ctx, { ...apiOptions, name: body.name });
-          sendJson(res, outcome.statusCode, outcome.payload);
+          try {
+            const outcome = await updatePluginFromUi(ctx, { ...apiOptions, name: body.name });
+            sendJson(res, outcome.statusCode, outcome.payload);
+          } finally {
+            updateChecker.invalidate();
+          }
           return;
         }
         sendJson(res, 405, { ok: false, code: "method-not-allowed", error: "\u53EA\u652F\u6301 GET \u548C POST" }, { allow: "GET, POST" });

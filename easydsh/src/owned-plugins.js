@@ -21,6 +21,14 @@ import { isPackageName, readInstalledPackageVersion } from '../scripts/lifecycle
  */
 export const OWNED_SPEC_RE = /^github:chenpey\//iu
 
+/**
+ * Plugins that maintain their own update reminder and update flow on their own
+ * settings page. EasyDev is mounted through DSH's session preset, so an update
+ * only takes effect after a full DSH restart rather than an in-process HMR
+ * reconcile; EasyDSH therefore neither lists nor updates it here.
+ */
+const SELF_MANAGED_PACKAGES = new Set(['@local/easydev'])
+
 function isRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
@@ -52,6 +60,7 @@ export function listOwnedPackages(profileDir, { exists = existsSync, readFile } 
   const packages = []
   for (const [name, spec] of Object.entries(manifest.dependencies)) {
     if (typeof spec !== 'string' || !OWNED_SPEC_RE.test(spec.trim())) continue
+    if (SELF_MANAGED_PACKAGES.has(name)) continue
     if (!isPackageName(name)) continue
     const version = readInstalledPackageVersion(profileDir, name)
     if (version === '') continue

@@ -7,10 +7,11 @@
  * optional `{ name }`), the fail-closed DSH busy gate, and the per-package
  * reload status map (`pluginUpdates`) that keeps two rows from mixing states.
  *
- * Fixtures: one throwaway profile whose `dependencies` carry two installed
- * `github:chenpey/...` plugins (`easydsh`, `easydev`), one declared but
- * uninstalled self-authored plugin (`easyfoo`), and one non-owned dependency
- * (`lodash`).
+ * Fixtures: one throwaway profile whose `dependencies` carry installed
+ * `github:chenpey/...` plugins (`easydsh`, `easydev`, and the real-form
+ * `@local/easydev` scoped package that EasyDSH must leave to EasyDev's own
+ * settings page), one declared but uninstalled self-authored plugin (`easyfoo`),
+ * and one non-owned dependency (`lodash`).
  */
 import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
@@ -36,6 +37,7 @@ async function makeProfile() {
   const dir = join(FIXTURE_ROOT, `profile-${profileSeq}`)
   await mkdir(join(dir, 'node_modules', 'easydsh'), { recursive: true })
   await mkdir(join(dir, 'node_modules', 'easydev'), { recursive: true })
+  await mkdir(join(dir, 'node_modules', '@local', 'easydev'), { recursive: true })
   await writeFile(join(dir, 'package.json'), JSON.stringify({
     name: 'dsh-profile-desktop',
     private: true,
@@ -43,12 +45,14 @@ async function makeProfile() {
     dependencies: {
       easydsh: 'github:chenpey/easysuite#main&path:/easydsh',
       easydev: 'github:chenpey/easydev',
+      '@local/easydev': 'github:chenpey/easydev',
       easyfoo: 'github:chenpey/easyfoo',
       lodash: '^4.17.21',
     },
   }))
   await writeFile(join(dir, 'node_modules', 'easydsh', 'package.json'), JSON.stringify({ name: 'easydsh', version: '0.14.0' }))
   await writeFile(join(dir, 'node_modules', 'easydev', 'package.json'), JSON.stringify({ name: 'easydev', version: '0.4.0' }))
+  await writeFile(join(dir, 'node_modules', '@local', 'easydev', 'package.json'), JSON.stringify({ name: '@local/easydev', version: '0.44.3' }))
   return dir
 }
 
@@ -160,9 +164,12 @@ test('GET /easydsh/api/plugins lists installed self-authored plugins with upstre
   const payload = JSON.parse(res.body)
   assert.equal(payload.ok, true)
   assert.equal(typeof payload.checkedAt, 'number')
-  // Only installed github:chenpey packages survive: `lodash` is foreign and
-  // `easyfoo` is declared but not installed. Plain name order puts easydev first.
+  // Only installed github:chenpey packages survive: `lodash` is foreign,
+  // `easyfoo` is declared but not installed, and real-form `@local/easydev` is
+  // excluded because EasyDev owns its update reminder on its own settings page.
+  // Plain name order puts easydev first.
   assert.deepEqual(payload.plugins.map((plugin) => plugin.name), ['easydev', 'easydsh'])
+  assert.equal(payload.plugins.some((plugin) => plugin.name === '@local/easydev'), false)
   assert.equal(payload.plugins[0].name, 'easydev')
   assert.equal(payload.plugins[0].version, '0.4.0')
   assert.equal(payload.plugins[0].spec, 'github:chenpey/easydev')
@@ -293,6 +300,7 @@ test('POST /easydsh/api/update refuses unsafe names, non-owned plugins and a bus
     { label: 'non-string name', request: jsonRequest('/easydsh/api/update', { name: 42 }), status: 400, code: 'invalid-package-name' },
     { label: 'non-owned dependency', request: jsonRequest('/easydsh/api/update', { name: 'lodash' }), status: 403, code: 'package-not-allowed' },
     { label: 'declared but not installed owned plugin', request: jsonRequest('/easydsh/api/update', { name: 'easyfoo' }), status: 403, code: 'package-not-allowed' },
+    { label: 'EasyDev manages its own update flow', request: jsonRequest('/easydsh/api/update', { name: '@local/easydev' }), status: 403, code: 'package-not-allowed' },
     {
       label: 'unsupported media type',
       request: {

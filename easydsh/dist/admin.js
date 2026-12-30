@@ -1578,6 +1578,7 @@ function runPnpmUpdateAsync({
 import { existsSync as existsSync2, readFileSync as readFileSync2 } from "node:fs";
 import { join as join2 } from "node:path";
 var OWNED_SPEC_RE = /^github:chenpey\//iu;
+var SELF_MANAGED_PACKAGES = /* @__PURE__ */ new Set(["@local/easydev"]);
 function isRecord2(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -1595,6 +1596,7 @@ function listOwnedPackages(profileDir, { exists = existsSync2, readFile } = {}) 
   const packages = [];
   for (const [name2, spec] of Object.entries(manifest.dependencies)) {
     if (typeof spec !== "string" || !OWNED_SPEC_RE.test(spec.trim())) continue;
+    if (SELF_MANAGED_PACKAGES.has(name2)) continue;
     if (!isPackageName(name2)) continue;
     const version = readInstalledPackageVersion(profileDir, name2);
     if (version === "") continue;

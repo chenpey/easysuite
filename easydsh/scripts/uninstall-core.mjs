@@ -33,7 +33,7 @@ import { PACKAGE_NAME, PNPM_JS_ENTRY_RE, readInstalledVersion } from './lifecycl
 const LEGACY_PACKAGE_NAME = 'dsh-cloudflare-remote'
 const OWNED_ROW_IDS = Object.freeze(['easydsh', 'easydsh-admin', 'easydsh-client'])
 const LEGACY_ROW_IDS = Object.freeze(['cloudflare-remote'])
-const KNOWN_BIN_NAMES = Object.freeze(['easydsh', 'easydsh-update', 'easydsh-uninstall'])
+const KNOWN_BIN_NAMES = Object.freeze(['easydsh', 'easydsh-update', 'easydsh-uninstall', 'easydsh-restart'])
 const CREDENTIAL_REFS = Object.freeze(['CLOUDFLARE_TUNNEL_TOKEN', 'CLOUDFLARE_API_TOKEN'])
 const API_TOKEN_REF = 'CLOUDFLARE_API_TOKEN'
 const API_TOKEN_ENV = 'CLOUDFLARE_API_TOKEN'

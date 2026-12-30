@@ -138,13 +138,15 @@ function makeFixture(options = {}) {
   write(join(profileDir, 'node_modules', 'easydsh', 'package.json'), JSON.stringify({
     name: 'easydsh',
     version: '0.9.1',
-    bin: { 'easydsh-update': './scripts/easydsh-update.mjs', 'easydsh-uninstall': './scripts/easydsh-uninstall.mjs' },
+    bin: { 'easydsh-update': './scripts/easydsh-update.mjs', 'easydsh-uninstall': './scripts/easydsh-uninstall.mjs', 'easydsh-restart': './scripts/easydsh-restart.mjs' },
   }))
   write(join(profileDir, 'node_modules', 'easydsh', 'scripts', 'easydsh-update.mjs'), '#!/usr/bin/env node\n')
   write(join(profileDir, 'node_modules', 'easydsh', 'scripts', 'easydsh-uninstall.mjs'), '#!/usr/bin/env node\n')
+  write(join(profileDir, 'node_modules', 'easydsh', 'scripts', 'easydsh-restart.mjs'), '#!/usr/bin/env node\n')
   symlinkSync('../easydsh/scripts/easydsh.mjs', join(profileDir, 'node_modules', '.bin', 'easydsh'))
   symlinkSync('../easydsh/scripts/easydsh-update.mjs', join(profileDir, 'node_modules', '.bin', 'easydsh-update'))
   symlinkSync('../easydsh/scripts/easydsh-uninstall.mjs', join(profileDir, 'node_modules', '.bin', 'easydsh-uninstall'))
+  symlinkSync('../easydsh/scripts/easydsh-restart.mjs', join(profileDir, 'node_modules', '.bin', 'easydsh-restart'))
   symlinkSync('../some-other/cli.js', join(profileDir, 'node_modules', '.bin', 'unrelated'))
   if (options.modulesState === undefined) {
     write(join(profileDir, 'node_modules', '.modules.yaml'), JSON.stringify({
@@ -228,6 +230,7 @@ test('planUninstall reports every removal and touches nothing', () => {
     assert.equal(plan.files.stateFiles.length, 2)
     assert.ok(plan.binShims.some((shim) => shim.endsWith('.bin/easydsh')))
     assert.ok(plan.binShims.some((shim) => shim.endsWith('.bin/easydsh-update')))
+    assert.ok(plan.binShims.some((shim) => shim.endsWith('.bin/easydsh-restart')))
     assert.ok(!plan.binShims.some((shim) => shim.endsWith('.bin/unrelated')))
     assert.equal(plan.cloud.blocked, false)
     assert.equal(readFileSync(join(fixture.profileDir, 'cordis.patch.yml'), 'utf8'), before)
@@ -281,7 +284,7 @@ test('applyUninstall cleans Cloudflare, profile config, credentials, approvals, 
     assert.deepEqual(manifest.dependencies, { '@local/dsh-pure': 'github:chenpey/DSH-Pure' })
     assert.deepEqual(manifest.dsh.profile.bundles, ['@deepseek-ai/dsh-base', '@local/dsh-pure'])
     assert.equal(existsSync(join(fixture.profileDir, 'node_modules', 'easydsh')), false)
-    for (const name of ['easydsh', 'easydsh-update', 'easydsh-uninstall']) {
+    for (const name of ['easydsh', 'easydsh-update', 'easydsh-uninstall', 'easydsh-restart']) {
       assert.equal(existsSync(join(fixture.profileDir, 'node_modules', '.bin', name)), false, name)
     }
     assert.equal(lstatSync(join(fixture.profileDir, 'node_modules', '.bin', 'unrelated')).isSymbolicLink(), true)
@@ -797,6 +800,7 @@ test('an orphan node_modules copy without a dependency entry is still removed', 
     assert.equal(outcome.ok, true, outcome.error)
     assert.equal(existsSync(join(fixture.profileDir, 'node_modules', 'easydsh')), false)
     assert.equal(existsSync(join(fixture.profileDir, 'node_modules', '.bin', 'easydsh-update')), false)
+    assert.equal(existsSync(join(fixture.profileDir, 'node_modules', '.bin', 'easydsh-restart')), false)
     assert.ok(outcome.notes.some((note) => /残留的 node_modules/u.test(note)))
   } finally {
     fixture.cleanup()

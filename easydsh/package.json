@@ -10,7 +10,8 @@
   },
   "bin": {
     "easydsh-update": "./scripts/easydsh-update.mjs",
-    "easydsh-uninstall": "./scripts/easydsh-uninstall.mjs"
+    "easydsh-uninstall": "./scripts/easydsh-uninstall.mjs",
+    "easydsh-restart": "./scripts/easydsh-restart.mjs"
   },
   "exports": {
     ".": "./index.js",
@@ -39,6 +40,7 @@
     "THIRD_PARTY_NOTICES.md",
     "scripts/easydsh-update.mjs",
     "scripts/easydsh-uninstall.mjs",
+    "scripts/easydsh-restart.mjs",
     "scripts/uninstall-core.mjs",
     "scripts/lifecycle-core.mjs"
   ],

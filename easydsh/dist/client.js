@@ -10,6 +10,8 @@ window.__ModuleLoader__.load({
     const API = 'easydsh/api/config'
     const PROVISION_API = 'easydsh/api/provision'
     const CLEANUP_API = 'easydsh/api/cleanup'
+    const MAINTENANCE_API = 'easydsh/api/maintenance'
+    const RESTART_API = 'easydsh/api/restart'
     const UPDATE_API = 'easydsh/api/update'
     const DELETE_SESSION_API = 'easydsh/api/sessions/delete'
     // plugins.bundle.config is keyed by the npm package name of the bundle
@@ -20,10 +22,19 @@ window.__ModuleLoader__.load({
     const PROTOCOL_ERROR = Symbol('protocol-error')
     const LOAD_TIMEOUT = Symbol('load-timeout')
     const GET_TIMEOUT_CONFIG_MS = 30000
+    const MAINTENANCE_LOAD_TIMEOUT_MS = 15000
     const WRITE_TIMEOUT_CONFIG_MS = 30000
     const WRITE_TIMEOUT_PROVISION_MS = 310000
     const WRITE_TIMEOUT_CLEANUP_MS = 190000
     const WRITE_TIMEOUT_DELETE_SESSION_MS = 15000
+    const RESTART_SUBMIT_TIMEOUT_MS = 15000
+    const RESTART_POLL_INTERVAL_MS = 2500
+    const RESTART_POLL_TIMEOUT_MS = 5000
+    const RESTART_SAME_BOOT_TIMEOUT_MS = 45000
+    // Cover the helper's own ceiling: 1.5s settle + 120s pnpm update + 20s quit/exit poll.
+    const UPDATE_SAME_BOOT_TIMEOUT_MS = 160000
+    const RESTART_TOTAL_TIMEOUT_MS = 90000
+    const UPDATE_TOTAL_TIMEOUT_MS = 180000
 
     const zh = {
       summary: 'EasyDSH：从手机、平板或另一台电脑远程连接并访问你的 DSH。',
@@ -90,6 +101,37 @@ window.__ModuleLoader__.load({
       deleteSessionOwnerOnly: '删除失败：只有 DSH owner 可以删除会话。',
       deleteSessionUnavailable: '删除失败：工作区服务当前不可用。',
       deleteSessionRequestTimeout: '删除会话请求超时，请刷新页面确认会话是否已删除。',
+      sectionMaintenance: '重启与更新',
+      sectionPackages: '插件更新',
+      restartOnly: '仅重启',
+      updateAndRestart: '更新并重启',
+      updateAllAndRestart: '全部更新并重启',
+      maintenanceHint: '支持 macOS / Windows / Linux；手机经 Cloudflare Access 远程访问同样可用；macOS 请求 DSH 优雅退出，Windows 与 Linux 先请求退出、超时后强制结束 DSH 主进程再重新打开（强杀前会复查是否又有任务在运行，macOS 在请求退出前也会先复查）；有运行中任务或定时提醒时保持当前状态并提示；更新失败时不会重启 DSH；失败原因见 easydsh-restart.log。',
+      maintenancePlatformUnavailable: '当前平台暂无法一键重启 DSH；请在机器上手动退出 DSH 并重新打开。',
+      maintenanceLoading: '正在读取更新与重启信息…',
+      maintenanceEmpty: '没有可更新的自写插件；仍可仅重启 DSH。',
+      maintenanceLoadFailed: '读取更新与重启信息失败',
+      restartConfirm: '现在仅重启 DSH？有运行中任务或定时提醒时会保持当前状态并提示。',
+      updateConfirm: '现在更新并重启「{name}」？有运行中任务或定时提醒时会保持当前状态并提示；更新失败时不会重启 DSH。',
+      updateAllConfirm: '现在更新并重启以下自写插件：{packages}？有运行中任务或定时提醒时会保持当前状态并提示；更新失败时不会重启 DSH。',
+      restartWorking: '正在更新或重启 DSH，请稍候…',
+      restartUpdating: '正在更新插件并重启 DSH，请稍候…',
+      restartRestarting: '正在重启 DSH，请稍候…',
+      restartReconnecting: 'DSH 已重启，正在刷新页面…',
+      restartSameBootTimeout: '等待 DSH 重启超时：DSH 仍是同一个会话，可能停在退出确认框或更新耗时较长；请稍后刷新页面确认。',
+      restartTotalTimeout: '等待 DSH 重启超时：暂时连不上 DSH；请稍后刷新页面确认。',
+      restartAuthRequired: '登录状态已失效，请重新登录后再试。',
+      restartFailed: '更新或重启未完成（{code}）；DSH 保持运行，请查看 easydsh-restart.log 后重试。',
+      restartSubmitFailed: '请求未完成，请稍后刷新页面确认 DSH 状态。',
+      restartFailedAutomation: '未获得自动化授权：请在 系统设置 → 隐私与安全性 → 自动化 中允许控制 DeepSeek Harness 后重试。',
+      restartErrorInvalidMode: '重启请求的参数无效；请刷新页面后重试。',
+      restartErrorInvalidPackage: '找不到可更新的插件包；请刷新页面后重试。',
+      restartErrorPlatform: '当前平台暂无法一键重启 DSH；请在机器上手动退出 DSH 并重新打开。',
+      restartErrorInProgress: '已有更新或重启正在进行，请稍候再试。',
+      restartErrorDshBusy: 'DSH 有正在运行的任务或定时提醒，已保持当前状态；请等任务结束后重试。',
+      restartErrorBusyUnknown: '无法确认 DSH 当前是否空闲，已保持当前状态；请稍后重试。',
+      restartErrorUpdateUnavailable: '当前环境无法自动更新插件；请在终端更新后重试。',
+      restartErrorSpawnFailed: '无法启动重启助手，DSH 保持运行；请稍后重试或手动重启。',
     }
 
     const en = {
@@ -157,6 +199,37 @@ window.__ModuleLoader__.load({
       deleteSessionOwnerOnly: 'Delete failed: only the DSH owner can delete sessions.',
       deleteSessionUnavailable: 'Delete failed: the workspace service is currently unavailable.',
       deleteSessionRequestTimeout: 'Delete session request timed out. Refresh the page to confirm whether the session was deleted.',
+      sectionMaintenance: 'Restart & update',
+      sectionPackages: 'Plugin updates',
+      restartOnly: 'Restart only',
+      updateAndRestart: 'Update and restart',
+      updateAllAndRestart: 'Update all and restart',
+      maintenanceHint: 'macOS, Windows and Linux are supported; works remotely through Cloudflare Access on phones and tablets too; on macOS DSH is asked to quit gracefully, while on Windows and Linux DSH is first asked to exit and its main process is ended if it does not exit within the grace period, then DSH reopens; the helper re-checks whether tasks are running again right before it ends the main process, and macOS gives up early before asking DSH to quit; running tasks or scheduled reminders keep the current state and show a notice; a failed update does not restart DSH; see easydsh-restart.log if a restart fails.',
+      maintenancePlatformUnavailable: 'One-click restart is not available on this platform; quit DSH on the machine and open it again.',
+      maintenanceLoading: 'Loading update and restart details…',
+      maintenanceEmpty: 'No self-authored plugins to update; restarting DSH alone still works.',
+      maintenanceLoadFailed: 'Could not load update and restart details',
+      restartConfirm: 'Restart DSH now? Running tasks or scheduled reminders keep the current state and show a notice.',
+      updateConfirm: 'Update and restart “{name}” now? Running tasks or scheduled reminders keep the current state and show a notice; a failed update does not restart DSH.',
+      updateAllConfirm: 'Update and restart these self-authored plugins now: {packages}? Running tasks or scheduled reminders keep the current state and show a notice; a failed update does not restart DSH.',
+      restartWorking: 'Updating or restarting DSH, please wait…',
+      restartUpdating: 'Updating plugins and restarting DSH, please wait…',
+      restartRestarting: 'Restarting DSH, please wait…',
+      restartReconnecting: 'DSH restarted; reloading the page…',
+      restartSameBootTimeout: 'Timed out waiting for DSH to restart: the same DSH session is still running; it may be waiting in a quit confirmation or a long update. Reload the page later to confirm.',
+      restartTotalTimeout: 'Timed out waiting for DSH to restart: DSH is unreachable right now. Reload the page later to confirm.',
+      restartAuthRequired: 'Your sign-in has expired; sign in again and retry.',
+      restartFailed: 'The update or restart did not finish ({code}); DSH keeps running. Check easydsh-restart.log and try again.',
+      restartSubmitFailed: 'The request did not complete. Refresh the page shortly to check the DSH state.',
+      restartFailedAutomation: 'Automation permission is missing: allow control of DeepSeek Harness under System Settings → Privacy & Security → Automation, then try again.',
+      restartErrorInvalidMode: 'The restart request was invalid; reload the page and try again.',
+      restartErrorInvalidPackage: 'No updatable plugin package was found; reload the page and try again.',
+      restartErrorPlatform: 'One-click restart is not available on this platform; quit DSH on the machine and open it again.',
+      restartErrorInProgress: 'An update or restart is already in progress; try again shortly.',
+      restartErrorDshBusy: 'DSH has running tasks or scheduled reminders, so nothing changed; try again once they finish.',
+      restartErrorBusyUnknown: 'Could not confirm that DSH is idle, so nothing changed; try again shortly.',
+      restartErrorUpdateUnavailable: 'Automatic plugin updates are unavailable here; update from a terminal and try again.',
+      restartErrorSpawnFailed: 'Could not start the restart helper; DSH keeps running. Try again shortly or restart manually.',
     }
 
     // Update reminder banner rule, injected through STYLE below. Inside the
@@ -170,6 +243,7 @@ window.__ModuleLoader__.load({
 
     const STYLE = String.raw`
 .cfr-root { display: flex; flex-direction: column; gap: 24px; max-width: 720px; font-size: 13px; line-height: 1.5; color: var(--dsw-alias-label-primary); }
+.cfr-page-title { margin: 0; font-size: 18px; font-weight: 600; line-height: 1.4; color: var(--dsw-alias-label-primary); }
 .cfr-section { display: flex; flex-direction: column; }
 .cfr-section-title { margin: 0 0 8px; font-size: 14px; font-weight: 500; line-height: 20px; color: var(--dsw-alias-label-primary); }
 .cfr-panel { display: flex; flex-direction: column; padding: 0 16px; border-radius: var(--dsw-radius-md, 8px); background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-layer-1)); }
@@ -199,7 +273,13 @@ ${UPDATE_CSS}
 .cfr-links { display: flex; flex-wrap: wrap; gap: 12px; }
 .cfr-link { align-self: flex-start; font-size: 12px; line-height: 1.5; font-weight: 500; color: var(--dsw-alias-link); text-decoration: none; }
 .cfr-link:hover, .cfr-link:focus-visible { text-decoration: underline dotted; text-underline-offset: 3px; }
-@media (max-width: 520px) { .cfr-panel { padding: 0 12px; } .cfr-actions { flex-direction: column; align-items: stretch; } .cfr-button { width: 100%; } }
+.cfr-packages { display: flex; flex-direction: column; }
+.cfr-package { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 0; }
+.cfr-package + .cfr-package { border-top: 0.5px solid var(--dsw-alias-border-l1); }
+.cfr-package-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.cfr-package-name { font-size: 13px; font-weight: 500; line-height: 1.5; color: var(--dsw-alias-label-primary); overflow-wrap: anywhere; }
+.cfr-package-spec { margin: 0; font-size: 12px; line-height: 1.5; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
+@media (max-width: 520px) { .cfr-panel { padding: 0 12px; } .cfr-actions { flex-direction: column; align-items: stretch; } .cfr-button { width: 100%; } .cfr-package { flex-direction: column; align-items: stretch; } }
 `
 
     function splitIdentities(text) {
@@ -249,6 +329,23 @@ ${UPDATE_CSS}
       return isRecord(data) && data.ok === true && isRecord(data.config) && Array.isArray(data.config.allowedIdentities)
     }
 
+    function maintenancePackage(pkg) {
+      return isRecord(pkg)
+        && typeof pkg.name === 'string' && pkg.name !== ''
+        && (typeof pkg.version === 'string' || pkg.version === null)
+        && typeof pkg.spec === 'string'
+        && typeof pkg.updatable === 'boolean'
+    }
+
+    function validMaintenanceData(data) {
+      if (!isRecord(data) || data.ok !== true) return false
+      if (typeof data.platformCanRestart !== 'boolean') return false
+      if (typeof data.bootId !== 'string' || data.bootId === '') return false
+      if (!Array.isArray(data.packages)) return false
+      if (data.restart !== null && data.restart !== undefined && !isRecord(data.restart)) return false
+      return data.packages.every(maintenancePackage)
+    }
+
     function isUsableSavedHostname(host) {
       if (typeof host !== 'string' || host === '' || host.length > 253) return false
       if (host.includes('://') || /[\s/?#@*:\\]/.test(host)) return false
@@ -288,6 +385,36 @@ ${UPDATE_CSS}
 
     function confirmDestructive(message) {
       return typeof window.confirm === 'function' && window.confirm(message) === true
+    }
+
+    // Map a helper failure code to localized text; the status file only ever
+    // carries the fixed enum, never paths or command output.
+    function restartFailureText(t, code) {
+      const value = typeof code === 'string' && code !== '' ? code : 'unknown'
+      if (value === 'automation-denied') return t('restartFailedAutomation')
+      // The helper re-checked the busy state before quitting and kept DSH as is.
+      if (value === 'busy-again') return t('restartErrorDshBusy')
+      return t('restartFailed').replace('{code}', value)
+    }
+
+    // Fixed POST /easydsh/api/restart rejection codes; anything else falls back
+    // to the server's own message (or the HTTP status).
+    const RESTART_REQUEST_ERROR_KEYS = {
+      'invalid-mode': 'restartErrorInvalidMode',
+      'invalid-package': 'restartErrorInvalidPackage',
+      'unsupported-platform': 'restartErrorPlatform',
+      'restart-in-progress': 'restartErrorInProgress',
+      'dsh-busy': 'restartErrorDshBusy',
+      'busy-unknown': 'restartErrorBusyUnknown',
+      'update-unavailable': 'restartErrorUpdateUnavailable',
+      'restart-spawn-failed': 'restartErrorSpawnFailed',
+    }
+
+    function restartErrorText(t, code, fallback) {
+      if (typeof code === 'string' && Object.hasOwn(RESTART_REQUEST_ERROR_KEYS, code)) {
+        return t(RESTART_REQUEST_ERROR_KEYS[code])
+      }
+      return fallback
     }
 
     function clockSkewValid(text) {
@@ -926,6 +1053,419 @@ ${UPDATE_CSS}
       )
     }
 
+    // Global Settings page (`settings.section`): restart DSH alone, or update
+    // and restart any of the owner's own `github:chenpey/...` plugins. It is
+    // reachable by the remote owner through Cloudflare Access as well; hosts
+    // where the helper cannot run report `platformCanRestart: false` and every
+    // action stays disabled with the platform-unavailable hint.
+    function MaintenanceSettings(props) {
+      const t = props.t
+      const [phase, setPhase] = useState('loading')
+      const [loadError, setLoadError] = useState('')
+      const [data, setData] = useState(null)
+      const [busyMode, setBusyMode] = useState('')
+      const [notice, setNotice] = useState(null)
+      const mounted = useRef(true)
+      const actionLock = useRef(false)
+      const loadSeq = useRef(0)
+      const activeLoad = useRef(0)
+      const loadController = useRef(null)
+      const loadTimer = useRef(null)
+      const restartSeq = useRef(0)
+      const activeRestart = useRef(0)
+      const restartController = useRef(null)
+      const restartTimer = useRef(null)
+      const reloadRequested = useRef(false)
+
+      const invalidateLoad = useCallback(() => {
+        activeLoad.current = 0
+        const controller = loadController.current
+        loadController.current = null
+        if (controller !== null && typeof controller.abort === 'function') controller.abort()
+        const timer = loadTimer.current
+        loadTimer.current = null
+        if (timer !== null) window.clearTimeout(timer)
+      }, [])
+
+      const cancelRestart = useCallback(() => {
+        activeRestart.current = 0
+        const controller = restartController.current
+        restartController.current = null
+        if (controller !== null && typeof controller.abort === 'function') controller.abort()
+        const timer = restartTimer.current
+        restartTimer.current = null
+        if (timer !== null) window.clearTimeout(timer)
+        actionLock.current = false
+      }, [])
+
+      const load = useCallback(async () => {
+        invalidateLoad()
+        loadSeq.current += 1
+        const ticket = loadSeq.current
+        activeLoad.current = ticket
+        const controller = new AbortController()
+        loadController.current = controller
+        setPhase('loading')
+        setLoadError('')
+        setNotice(null)
+        const isCurrent = () => activeLoad.current === ticket && mounted.current === true
+        const timer = window.setTimeout(() => {
+          if (!isCurrent()) return
+          activeLoad.current = 0
+          loadController.current = null
+          loadTimer.current = null
+          if (typeof controller.abort === 'function') controller.abort()
+          setLoadError(LOAD_TIMEOUT)
+          setPhase('error')
+        }, MAINTENANCE_LOAD_TIMEOUT_MS)
+        loadTimer.current = timer
+        const clearTimer = () => {
+          window.clearTimeout(timer)
+          if (loadTimer.current === timer) loadTimer.current = null
+        }
+        try {
+          const res = await fetch(MAINTENANCE_API, {
+            method: 'GET',
+            credentials: 'same-origin',
+            cache: 'no-store',
+            headers: { accept: 'application/json' },
+            signal: controller.signal,
+          })
+          let payload = null
+          try {
+            payload = await res.json()
+          } catch {
+            payload = null
+          }
+          if (!isCurrent()) return
+          if (payload === null || payload === undefined || payload.ok !== true) {
+            const hasError = isRecord(payload) && typeof payload.error === 'string' && payload.error.trim() !== ''
+            throw new Error(hasError ? payload.error.trim() : `HTTP ${res.status}`)
+          }
+          if (!validMaintenanceData(payload)) {
+            setLoadError(PROTOCOL_ERROR)
+            setPhase('error')
+            return
+          }
+          setData({
+            platformCanRestart: payload.platformCanRestart,
+            bootId: payload.bootId,
+            packages: payload.packages.map((pkg) => ({
+              name: pkg.name,
+              version: pkg.version,
+              spec: pkg.spec,
+              updatable: pkg.updatable,
+            })),
+          })
+          setPhase('ready')
+        } catch (error) {
+          if (!isCurrent()) return
+          setLoadError(errorText(error))
+          setPhase('error')
+        } finally {
+          if (loadController.current === controller) loadController.current = null
+          clearTimer()
+        }
+      }, [invalidateLoad])
+
+      useEffect(() => {
+        mounted.current = true
+        void load()
+        return () => {
+          mounted.current = false
+          invalidateLoad()
+          cancelRestart()
+        }
+      }, [load, invalidateLoad, cancelRestart])
+
+      const runAction = async ({ mode, name, all, confirmText }) => {
+        if (mounted.current !== true || data === null) return
+        if (data.platformCanRestart !== true || actionLock.current) return
+        if (all === true && !data.packages.some((pkg) => pkg.updatable === true)) return
+        if (name !== undefined && !data.packages.some((pkg) => pkg.name === name && pkg.updatable === true)) return
+        if (!confirmDestructive(confirmText)) return
+        const updating = mode === 'update-and-restart'
+        const body = mode === 'restart'
+          ? { mode: 'restart' }
+          : all === true
+            ? { mode: 'update-and-restart', all: true }
+            : { mode: 'update-and-restart', name }
+        actionLock.current = true
+        restartSeq.current += 1
+        const seq = restartSeq.current
+        activeRestart.current = seq
+        setBusyMode(mode)
+        setNotice({ kind: 'ok', text: t('restartWorking') })
+        const isCurrent = () => activeRestart.current === seq && mounted.current === true
+        const clearRestartTimer = () => {
+          const timer = restartTimer.current
+          restartTimer.current = null
+          if (timer !== null) window.clearTimeout(timer)
+        }
+        const release = () => {
+          const activeController = restartController.current
+          restartController.current = null
+          if (activeController !== null && typeof activeController.abort === 'function') activeController.abort()
+          clearRestartTimer()
+          if (activeRestart.current === seq) activeRestart.current = 0
+          actionLock.current = false
+          if (mounted.current === true) setBusyMode('')
+        }
+        const controller = new AbortController()
+        restartController.current = controller
+        let submitTimedOut = false
+        const submitTimer = window.setTimeout(() => {
+          submitTimedOut = true
+          if (typeof controller.abort === 'function') controller.abort()
+        }, RESTART_SUBMIT_TIMEOUT_MS)
+        restartTimer.current = submitTimer
+        const clearSubmitTimer = () => {
+          window.clearTimeout(submitTimer)
+          if (restartTimer.current === submitTimer) restartTimer.current = null
+        }
+        let submitStatus = 0
+        let submitData = null
+        try {
+          const res = await fetch(RESTART_API, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'content-type': 'application/json', accept: 'application/json' },
+            body: JSON.stringify(body),
+            signal: controller.signal,
+          })
+          submitStatus = res.status
+          try {
+            submitData = await res.json()
+          } catch {
+            submitData = null
+          }
+        } catch {
+          clearSubmitTimer()
+          if (restartController.current === controller) restartController.current = null
+          if (!isCurrent()) return
+          release()
+          setNotice({
+            kind: 'error',
+            // A dropped connection says nothing about the server side: it may
+            // have started the helper and only the response was lost.
+            text: submitTimedOut ? t('requestTimeout') : t('restartSubmitFailed'),
+          })
+          return
+        }
+        clearSubmitTimer()
+        if (restartController.current === controller) restartController.current = null
+        if (!isCurrent()) return
+        if (submitStatus === 401 || submitStatus === 403) {
+          release()
+          setNotice({ kind: 'error', text: t('restartAuthRequired') })
+          return
+        }
+        if (submitStatus !== 202 || !isRecord(submitData) || submitData.ok !== true) {
+          const code = isRecord(submitData) && typeof submitData.code === 'string' ? submitData.code : ''
+          const serverError = isRecord(submitData) && typeof submitData.error === 'string' ? submitData.error.trim() : ''
+          release()
+          setNotice({
+            kind: 'error',
+            text: restartErrorText(t, code, serverError !== '' ? serverError : `HTTP ${submitStatus}`),
+          })
+          return
+        }
+        const serverBootId = typeof data.bootId === 'string' ? data.bootId : ''
+        const initialBootId = typeof submitData.bootId === 'string' && submitData.bootId !== '' ? submitData.bootId : serverBootId
+        if (initialBootId === '') {
+          release()
+          setNotice({ kind: 'error', text: restartFailureText(t, 'unknown') })
+          return
+        }
+        setNotice({
+          kind: 'ok',
+          text: submitData.status === 'updating' ? t('restartUpdating') : t('restartRestarting'),
+        })
+        const pollStarted = Date.now()
+        const sameBootTimeoutMs = updating ? UPDATE_SAME_BOOT_TIMEOUT_MS : RESTART_SAME_BOOT_TIMEOUT_MS
+        const totalTimeoutMs = updating ? UPDATE_TOTAL_TIMEOUT_MS : RESTART_TOTAL_TIMEOUT_MS
+        function schedulePoll() {
+          if (!isCurrent()) return
+          const timer = window.setTimeout(() => {
+            if (restartTimer.current === timer) restartTimer.current = null
+            void pollOnce()
+          }, RESTART_POLL_INTERVAL_MS)
+          restartTimer.current = timer
+        }
+        const pollOnce = async () => {
+          if (!isCurrent()) return
+          if (Date.now() - pollStarted >= totalTimeoutMs) {
+            release()
+            setNotice({ kind: 'error', text: t('restartTotalTimeout') })
+            return
+          }
+          const pollController = new AbortController()
+          restartController.current = pollController
+          const pollTimer = window.setTimeout(() => {
+            if (restartTimer.current === pollTimer) restartTimer.current = null
+            if (typeof pollController.abort === 'function') pollController.abort()
+          }, RESTART_POLL_TIMEOUT_MS)
+          restartTimer.current = pollTimer
+          let response = null
+          let failed = false
+          try {
+            response = await fetchConfig(pollController.signal)
+          } catch {
+            failed = true
+          }
+          window.clearTimeout(pollTimer)
+          if (restartTimer.current === pollTimer) restartTimer.current = null
+          if (restartController.current === pollController) restartController.current = null
+          if (!isCurrent()) return
+          if (failed || response === null) {
+            schedulePoll()
+            return
+          }
+          const status = response.status
+          const payload = response.data
+          if (status === 401 || status === 403) {
+            release()
+            setNotice({ kind: 'error', text: t('restartAuthRequired') })
+            return
+          }
+          if (status !== 200 || !isRecord(payload) || payload.ok !== true) {
+            // Network hiccup, 5xx, non-JSON: a restart transition, keep polling until the total timeout.
+            schedulePoll()
+            return
+          }
+          const nextBootId = typeof payload.bootId === 'string' ? payload.bootId : ''
+          if (nextBootId !== '' && nextBootId !== initialBootId) {
+            release()
+            setNotice({ kind: 'ok', text: t('restartReconnecting') })
+            if (!reloadRequested.current) {
+              reloadRequested.current = true
+              window.location?.reload?.()
+            }
+            return
+          }
+          const restartStatus = isRecord(payload.restart) ? payload.restart : null
+          if (restartStatus !== null && restartStatus.phase === 'failed') {
+            release()
+            setNotice({
+              kind: 'error',
+              text: restartFailureText(t, typeof restartStatus.code === 'string' ? restartStatus.code : 'unknown'),
+            })
+            return
+          }
+          if (Date.now() - pollStarted >= sameBootTimeoutMs) {
+            release()
+            setNotice({ kind: 'error', text: t('restartSameBootTimeout') })
+            return
+          }
+          schedulePoll()
+        }
+        schedulePoll()
+      }
+
+      if (phase === 'error') {
+        return h('div', { className: 'cfr-root', 'data-easydsh-maintenance': '' },
+          h('style', null, STYLE),
+          h('h2', { className: 'cfr-page-title' }, t('sectionMaintenance')),
+          h('p', { className: 'cfr-notice cfr-notice-error', role: 'alert' },
+            `${t('maintenanceLoadFailed')}: ${loadError === PROTOCOL_ERROR ? t('invalidResponse') : loadError === LOAD_TIMEOUT ? t('requestTimeout') : loadError}`),
+          h('div', { className: 'cfr-actions' },
+            h('button', { type: 'button', className: 'cfr-button', onClick: () => { void load() } }, t('retry')),
+          ),
+        )
+      }
+
+      const ready = phase === 'ready' && data !== null
+      const platformCanRestart = ready && data.platformCanRestart === true
+      const packages = ready ? data.packages : []
+      const updatablePackages = packages.filter((pkg) => pkg.updatable === true)
+      const allPackageNames = updatablePackages.map((pkg) => pkg.name).join(', ')
+      const busy = busyMode !== ''
+      const restartDisabled = !platformCanRestart || busy
+      const allDisabled = !platformCanRestart || busy || updatablePackages.length === 0
+      const hintText = !ready
+        ? t('maintenanceLoading')
+        : platformCanRestart ? t('maintenanceHint') : t('maintenancePlatformUnavailable')
+      const noticeNode = notice === null
+        ? null
+        : h('p', {
+          className: `cfr-notice ${notice.kind === 'error' ? 'cfr-notice-error' : 'cfr-notice-ok'}`,
+          role: notice.kind === 'error' ? 'alert' : 'status',
+          'aria-live': notice.kind === 'error' ? 'assertive' : 'polite',
+        }, notice.text)
+
+      return h('div', { className: 'cfr-root', 'data-easydsh-maintenance': '' },
+        h('style', null, STYLE),
+        h('h2', { className: 'cfr-page-title' }, t('sectionMaintenance')),
+        h('section', { className: 'cfr-section', 'aria-labelledby': 'cfr-restart-heading' },
+          h('h4', { className: 'cfr-section-title', id: 'cfr-restart-heading' }, t('restartOnly')),
+          h('div', { className: 'cfr-panel' },
+            h('div', { className: 'cfr-actions', style: { paddingTop: '12px' } },
+              h('button', {
+                type: 'button',
+                className: 'cfr-button',
+                disabled: restartDisabled,
+                'aria-describedby': 'cfr-maintenance-hint',
+                onClick: () => { void runAction({ mode: 'restart', confirmText: t('restartConfirm') }) },
+              }, t('restartOnly')),
+            ),
+            h('p', {
+              className: 'cfr-hint',
+              id: 'cfr-maintenance-hint',
+              role: ready ? undefined : 'status',
+              style: { paddingTop: '4px', paddingBottom: '12px' },
+            }, hintText),
+          ),
+        ),
+        h('section', { className: 'cfr-section', 'aria-labelledby': 'cfr-update-heading' },
+          h('h4', { className: 'cfr-section-title', id: 'cfr-update-heading' }, t('sectionPackages')),
+          h('div', { className: 'cfr-panel' },
+            ready && packages.length === 0
+              ? h('p', { className: 'cfr-hint', style: { paddingTop: '12px' } }, t('maintenanceEmpty'))
+              : null,
+            ready && packages.length > 0
+              ? h('div', { className: 'cfr-packages' }, packages.map((pkg) => h('div', { className: 'cfr-package', key: pkg.name },
+                h('div', { className: 'cfr-package-meta' },
+                  h('span', { className: 'cfr-package-name' }, pkg.name),
+                  h('p', { className: 'cfr-package-spec' },
+                    pkg.version === null || pkg.version === undefined
+                      ? pkg.spec
+                      : `${pkg.version} · ${pkg.spec}`),
+                ),
+                h('button', {
+                  type: 'button',
+                  className: 'cfr-button cfr-button-secondary',
+                  'aria-label': `${t('updateAndRestart')} ${pkg.name}`,
+                  disabled: !platformCanRestart || busy || pkg.updatable !== true,
+                  onClick: () => {
+                    void runAction({
+                      mode: 'update-and-restart',
+                      name: pkg.name,
+                      confirmText: t('updateConfirm').replace('{name}', pkg.name),
+                    })
+                  },
+                }, t('updateAndRestart')),
+              )))
+              : null,
+            h('div', { className: 'cfr-actions', style: { paddingTop: '12px', paddingBottom: '12px' } },
+              h('button', {
+                type: 'button',
+                className: 'cfr-button',
+                disabled: allDisabled,
+                onClick: () => {
+                  void runAction({
+                    mode: 'update-and-restart',
+                    all: true,
+                    confirmText: t('updateAllConfirm').replace('{packages}', allPackageNames),
+                  })
+                },
+              }, t('updateAllAndRestart')),
+            ),
+          ),
+        ),
+        noticeNode,
+      )
+    }
+
     // Composer newline button (`conversation.input.right`, Web only). Mobile Web
     // soft keyboards send a plain Enter for 「换行」, while the DSH Web composer
     // hard-binds Enter to submit (`fixed.send`; only Shift+Enter wraps), so phone
@@ -1171,6 +1711,22 @@ ${UPDATE_CSS}
           key: BUNDLE_KEY,
           locale: NS,
         }, CloudflareRemoteSettings))
+        // Global settings page: DSH Settings → 重启与更新. The label thunk is
+        // re-read on every projection so it follows the active locale.
+        ctx.slots.inject('settings.section', () => ctx.slots.register({
+          name: 'settings.section',
+          id: 'easydsh-maintenance',
+          order: 90,
+          label: () => {
+            const locale = ctx.locale
+            if (typeof locale?.bind === 'function') {
+              const translate = locale.bind(NS)
+              if (typeof translate === 'function') return translate('sectionMaintenance')
+            }
+            return 'sectionMaintenance'
+          },
+          locale: NS,
+        }, MaintenanceSettings))
         // `conversation.input.right` is a session-scoped list slot; `inject(sessionId)`
         // resolves the session's composer shell lazily on click (insert at caret, never submit).
         ctx.slots.inject('conversation.input.right', () => ctx.slots.register({

@@ -3,19 +3,16 @@
  *
  * It outlives the main plugin's config reloads and serves the settings page's
  * JSON API: read state, save configuration, store or clear the Tunnel token in
- * DSH Credentials, add the public hostname to connection.trustedHosts, report
- * whether a newer EasyDSH exists on GitHub (`/update`, a reminder only), report
- * each self-authored plugin's upstream latest version (`/package-updates`, a
- * reminder only), and expose the global maintenance panel (`/maintenance`,
- * `/restart`).
+ * DSH Credentials, add the public hostname to connection.trustedHosts, check
+ * whether a newer EasyDSH exists on GitHub (`GET /update`), and trigger an
+ * in-process plugin update + HMR hot-reload (`POST /update`) without
+ * restarting the DSH desktop application.
  * Saving is allowed only on a direct (non-Cloudflare) request because a main
  * plugin reload restarts cloudflared and would cut a request arriving through
  * the tunnel.
  */
 import { randomUUID } from 'node:crypto'
-import { spawn as spawnProcess } from 'node:child_process'
-import { chmodSync, closeSync, existsSync, openSync, writeSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync } from 'node:fs'
 import {
   CLOUDFLARE_API_TOKEN_REF,
   MAX_CLOCK_SKEW_SECONDS,
@@ -32,45 +29,28 @@ import {
 } from './cloudflare.js'
 import { errorMessage } from './errors.js'
 import {
-  acquireRestartLock,
-  abortRestartLock,
-  defaultRestartState,
-  listOwnedPackages,
-  probeDshBusy,
-  readRestartStatusFile,
-  readRestartSummary,
-  releaseRestartLock,
-  resolveHelperScript,
-  resolveProfileDir,
-  restartLockActive,
-  RESTART_COOLDOWN_MS,
-  RESTART_MODES,
-  sanitizeRestartStatus,
-} from './restart-control.js'
-import {
-  buildRestartBusyMarker,
-  buildRestartStatus,
-  isPackageName,
-  looksLikeDesktopApp,
-  resolveAppExecutable,
-  RESTART_LOG_FILENAME,
-  RESTART_PLATFORMS,
   resolveBundledPnpm,
-  sanitizeHelperEnv,
-  writeRestartBusyMarker,
-  writeRestartStatus,
+  resolveProfileDir,
+  runPnpmUpdateAsync,
+  withProfileLock,
 } from '../scripts/lifecycle-core.mjs'
-import { createPackageUpdatesChecker, createUpdateChecker } from './update-check.js'
+import { createUpdateChecker } from './update-check.js'
 
 export const name = 'easydsh-admin'
 export const inject = ['webServer', 'configEditor', 'credentials']
 
 /**
- * Identity of this Host boot. Module-level on purpose: reloading the admin
- * plugin (config reload) must not change it, so the settings page only treats a
- * different `bootId` as a real DSH restart.
+ * Identity of this loaded admin module instance. Module-level on purpose:
+ * config reloads keep the same module, whereas an HMR plugin reload evicts and
+ * re-imports the new version with a fresh `BOOT_ID`.
  */
 export const BOOT_ID = randomUUID()
+
+/** Module-level single-flight lock for in-process plugin updates. */
+// Stored on globalThis under a well-known Symbol so terminal HMR reload status
+// survives when hmr.reconcileProfile() replaces this module with a new instance.
+const UPDATE_STATE_SYMBOL = Symbol.for('easydsh.updateState')
+export const defaultUpdateState = (globalThis[UPDATE_STATE_SYMBOL] ??= { inFlight: false, reloadStatus: null })
 
 /** Route prefix of the settings page API. */
 export const API_PREFIX = '/easydsh/api'
@@ -90,13 +70,10 @@ const SESSION_DELETE_ERROR_MAP = {
 }
 // Cordis FiberState.ACTIVE; DSH's config-editor uses the same numeric check.
 const FIBER_STATE_ACTIVE = 2
-/** How often the Host refreshes the busy marker while it holds the restart lock. */
-const RESTART_BUSY_POLL_MS = 5000
 
-// Instance-level TTL caches must survive across requests, so the checkers live
+// Instance-level TTL cache must survive across requests, so the checker lives
 // at module scope rather than being created per request.
 const updateChecker = createUpdateChecker()
-const packageUpdatesChecker = createPackageUpdatesChecker()
 
 class AdminError extends Error {
   constructor(message, statusCode = 400, code = 'invalid-request', extra = {}) {
@@ -369,7 +346,7 @@ async function snapshotStoredApiToken(ctx) {
 }
 
 /** Resolve the profile directory from admin options (or the running install). */
-function restartProfileDirFromOptions(options) {
+function profileDirFromOptions(options) {
   const opts = isRecord(options) ? options : {}
   if ('profileDir' in opts) return opts.profileDir
   return resolveProfileDir({
@@ -380,49 +357,7 @@ function restartProfileDirFromOptions(options) {
   })
 }
 
-/**
- * Read the global maintenance panel state: whether this platform can restart
- * DSH at all, this boot's helper status (other boots are never shown), the
- * boot-independent outcome of the last restart (so a new Host process can still
- * explain a restart that never finished) and the profile's own
- * `github:chenpey/...` plugin dependencies that can be updated. No field ever
- * carries a path.
- */
-function describeMaintenance(options = {}) {
-  const opts = isRecord(options) ? options : {}
-  const platform = typeof opts.platform === 'string' ? opts.platform : process.platform
-  const profileDir = restartProfileDirFromOptions(opts)
-  const readFile = typeof opts.readFile === 'function' ? opts.readFile : undefined
-  const restart = sanitizeRestartStatus(
-    readRestartStatusFile(profileDir, readFile),
-    BOOT_ID,
-  )
-  const lastRestart = readRestartSummary(profileDir, readFile)
-  return {
-    ok: true,
-    platformCanRestart: RESTART_PLATFORMS.includes(platform),
-    bootId: BOOT_ID,
-    restart,
-    lastRestart,
-    packages: ownedPackagesFromOptions(opts),
-  }
-}
-
-/**
- * The profile's own `github:chenpey/...` plugin dependencies, resolved through
- * the same injected profile/io options as the maintenance panel.
- * @returns [{ name, version, spec, updatable }]
- */
-function ownedPackagesFromOptions(options) {
-  const opts = isRecord(options) ? options : {}
-  const readFile = typeof opts.readFile === 'function' ? opts.readFile : undefined
-  return listOwnedPackages(restartProfileDirFromOptions(opts), {
-    ...(typeof opts.exists === 'function' ? { exists: opts.exists } : {}),
-    ...(readFile === undefined ? {} : { readFile }),
-  })
-}
-
-async function describeState(ctx, headers, remoteAddress = '', { strictApiToken = false, restart = {} } = {}) {
+async function describeState(ctx, headers, remoteAddress = '', { strictApiToken = false, updateState = defaultUpdateState } = {}) {
   const { main, connection } = findEntries(ctx)
   if (main === undefined) throw new AdminError('找不到 easydsh 配置行（插件未安装或未正确加载）', 404, 'missing-entry')
   const effective = entryConfig(main)
@@ -432,13 +367,6 @@ async function describeState(ctx, headers, remoteAddress = '', { strictApiToken 
   const trusted = effectiveTrustedHosts(connection)
   const hostTrusted = isPublicHostTrusted(trusted, config.publicHostname)
   const viaCloudflare = isViaCloudflare(headers, config.publicHostname, remoteAddress)
-  const restartOptions = isRecord(restart) ? restart : {}
-  const restartProfileDir = restartProfileDirFromOptions(restartOptions)
-  const restartStatus = sanitizeRestartStatus(
-    readRestartStatusFile(restartProfileDir, restartOptions.readFile),
-    BOOT_ID,
-  )
-  const platform = typeof restartOptions.platform === 'string' ? restartOptions.platform : process.platform
   return {
     ok: true,
     config,
@@ -451,8 +379,7 @@ async function describeState(ctx, headers, remoteAddress = '', { strictApiToken 
     apiTokenSource: apiTokenState.source,
     localOrigin: ctx.webServer.getOrigin(),
     bootId: BOOT_ID,
-    canRestart: RESTART_PLATFORMS.includes(platform),
-    restart: restartStatus,
+    reloadStatus: isRecord(updateState?.reloadStatus) ? updateState.reloadStatus : null,
   }
 }
 
@@ -501,13 +428,10 @@ function pendingWriteCount(ctx) {
   return pendingWrites.get(ctx) ?? 0
 }
 
-/**
- * Reject settings writes while a restart/update helper owns the single-flight
- * lock: the Host is about to exit or is installing a new package version.
- */
-function assertRestartIdle() {
-  if (restartLockActive(defaultRestartState, Date.now())) {
-    throw new AdminError('更新或重启正在进行，配置暂时只读；请稍后重试。', 409, 'restart-in-progress')
+/** Reject settings writes while an in-process plugin update is running. */
+function assertUpdateIdle(state = defaultUpdateState) {
+  if (state?.inFlight === true) {
+    throw new AdminError('插件正在更新，配置暂时只读；请稍后重试。', 409, 'update-in-progress')
   }
 }
 
@@ -891,7 +815,7 @@ async function describeStateAfterWrite(ctx, headers, remoteAddress = '') {
 }
 
 async function saveConfigLocked(ctx, headers, body, { readState = true, remoteAddress = '', forceCredentialRevision = false, internalPatch } = {}) {
-  assertRestartIdle()
+  assertUpdateIdle()
   const plan = await prepareSavePlan(ctx, headers, body, { remoteAddress, forceCredentialRevision, internalPatch })
   return persistSavePlan(ctx, headers, plan, { readState, remoteAddress })
 }
@@ -971,7 +895,7 @@ export async function provisionFromUi(ctx, headers, body, options = {}) {
 }
 
 async function provisionFromUiLocked(ctx, headers, body, options = {}) {
-  assertRestartIdle()
+  assertUpdateIdle()
   const { main } = findEntries(ctx)
   if (main === undefined) throw new AdminError('找不到 easydsh 配置行（插件未安装或未正确加载）', 404, 'missing-entry')
   const current = projectConfig(entryConfig(main))
@@ -1186,7 +1110,7 @@ function validateDestructiveCleanupHostname(body, current) {
 }
 
 async function cleanupFromUiLocked(ctx, headers, body, options = {}) {
-  assertRestartIdle()
+  assertUpdateIdle()
   const { main } = findEntries(ctx)
   if (main === undefined) throw new AdminError('找不到 easydsh 配置行（插件未安装或未正确加载）', 404, 'missing-entry')
   const current = projectConfig(entryConfig(main))
@@ -1342,237 +1266,130 @@ function createRequestAbort(req, res) {
 
 
 /**
- * Electron main-process PID handed to the restart helper so Windows and Linux
- * can target this DSH instance directly; injectable through `options.appPid`.
- */
-function restartAppPidFromOptions(options) {
-  const opts = isRecord(options) ? options : {}
-  if (typeof opts.appPid === 'number' && Number.isFinite(opts.appPid)) return String(opts.appPid)
-  if (typeof opts.appPid === 'string' && opts.appPid !== '') return opts.appPid
-  return String(process.ppid)
-}
-
-/**
- * Accept a global-maintenance restart request and start the detached helper.
- * Responds 202 immediately: the helper performs the optional single
- * `pnpm update <names...>` and the restart, reporting its phase through
- * `easydsh-restart-status.json` (read back by the maintenance/config APIs for
- * the current boot only) and its outcome through the boot-independent
- * `easydsh-restart-last.json` (read back by the maintenance API). Allowed for
- * local and Cloudflare-remote owners alike, on macOS, Windows and Linux.
+ * Update EasyDSH in-place (`pnpm update easydsh`) and schedule an in-process
+ * DSH HMR profile reconciliation (`hmr.runExclusive(() => hmr.reconcileProfile())`)
+ * to hot-reload the plugin without restarting the DSH desktop application.
  *
- * Body forms:
- * - `{ mode: 'restart' }`: only restart DSH.
- * - `{ mode: 'update-and-restart', name }`: update one installed owned plugin.
- * - `{ mode: 'update-and-restart', all: true }`: update every owned plugin.
+ * Returns `{ statusCode, payload, reload }`:
+ * - When a new version was installed, `statusCode` is `202` and `reload()`
+ *   must be invoked after flushing the HTTP response so the client receives
+ *   the current `bootId` before `easydsh-admin` is stopped and reloaded.
+ * - When the installed version did not change, `statusCode` is `200` and
+ *   `reload` is `null`.
  */
-export async function restartFromUi(ctx, body, options = {}) {
+export async function updatePluginFromUi(ctx, options = {}) {
   const opts = isRecord(options) ? options : {}
-  const platform = typeof opts.platform === 'string' ? opts.platform : process.platform
-  if (!isRecord(body)) throw new AdminError('请求体必须是 JSON 对象', 400, 'invalid-json')
-  const mode = body.mode
-  if (!RESTART_MODES.includes(mode)) throw new AdminError('mode 必须是 restart 或 update-and-restart', 400, 'invalid-mode')
-  const updating = mode === 'update-and-restart'
-  let requestedName = null
-  let wantAll = false
-  if (updating) {
-    const hasName = body.name !== undefined
-    const hasAll = body.all !== undefined
-    if (hasName === hasAll) {
-      throw new AdminError('更新并重启需要且只能指定 name（单个插件）或 all: true（全部插件）', 400, 'invalid-package')
-    }
-    if (hasAll) {
-      if (body.all !== true) throw new AdminError('all 必须是 true', 400, 'invalid-package')
-      wantAll = true
-    } else {
-      if (typeof body.name !== 'string' || !isPackageName(body.name)) {
-        throw new AdminError('name 必须是有效的插件名', 400, 'invalid-package')
-      }
-      requestedName = body.name
-    }
-  }
-  if (!RESTART_PLATFORMS.includes(platform)) {
-    throw new AdminError('一键更新与重启目前可在 macOS、Windows 与 Linux 上使用；请改用命令行或手动重启 DSH。', 501, 'unsupported-platform')
-  }
-  if (platform !== 'darwin') {
-    // A Windows/Linux relaunch without a desktop executable would quit the
-    // running DSH and then fail, so refuse before touching it.
-    const appExecutable = resolveAppExecutable({ platform, env: opts.env ?? process.env, execPath: opts.execPath ?? process.execPath })
-    if (appExecutable === null) {
-      throw new AdminError('无法确定 DSH 桌面应用可执行文件，已保持当前状态；请手动重启 DSH。', 500, 'restart-spawn-failed')
-    }
-  }
-  const now = typeof opts.now === 'function' ? opts.now : Date.now
-  const state = isRecord(opts.state) ? opts.state : defaultRestartState
-  const requestedAt = now()
-  if (restartLockActive(state, requestedAt)) {
-    throw new AdminError('已有更新或重启操作正在进行，请稍候再试。', 409, 'restart-in-progress')
+  const state = isRecord(opts.state) ? opts.state : defaultUpdateState
+  if (state.inFlight === true) {
+    throw new AdminError('插件正在更新，请稍候再试。', 409, 'update-in-progress')
   }
   if (pendingWriteCount(ctx) > 0) {
-    throw new AdminError('配置写入正在进行，请稍候再试。', 409, 'restart-in-progress')
+    throw new AdminError('配置写入正在进行，请稍候再试。', 409, 'update-in-progress')
   }
-  const token = acquireRestartLock(state, mode, requestedAt)
-  const exists = typeof opts.exists === 'function' ? opts.exists : existsSync
-  const moduleUrl = opts.moduleUrl ?? import.meta.url
+  const hmr = typeof ctx?.get === 'function' ? ctx.get('hmr') : ctx?.hmr
+  if (hmr == null || typeof hmr.runExclusive !== 'function' || typeof hmr.reconcileProfile !== 'function') {
+    throw new AdminError('当前 DSH 宿主版本不支持插件热重载，请升级到最新版 DSH 或在终端更新后手动重启。', 501, 'hmr-unavailable')
+  }
+  const profileDir = profileDirFromOptions(opts)
+  if (typeof profileDir !== 'string' || profileDir === '') {
+    throw new AdminError('当前环境无法自动更新插件（找不到 DSH profile 目录）；请在终端运行 easydsh-update。', 503, 'update-unavailable')
+  }
   const env = opts.env ?? process.env
   const execPath = typeof opts.execPath === 'string' ? opts.execPath : process.execPath
-  let spawned = false
-  let busyTimer = null
-  const stopBusyWatch = () => {
-    if (busyTimer === null) return
-    clearInterval(busyTimer)
-    busyTimer = null
+  const exists = typeof opts.exists === 'function' ? opts.exists : existsSync
+  const pnpm = opts.pnpm !== undefined ? opts.pnpm : resolveBundledPnpm({ env, execPath, exists })
+  if (pnpm === null || pnpm === undefined) {
+    throw new AdminError('当前环境无法自动更新插件（找不到随 DSH 安装的 pnpm）；请在终端运行 easydsh-update。', 503, 'update-unavailable')
   }
+
+  state.inFlight = true
+  state.reloadStatus = null
+  let handoffToReload = false
   try {
-    const busy = await probeDshBusy(ctx)
-    if (busy === 'unknown') {
-      throw new AdminError('当前无法确认 DSH 是否空闲，已保持当前状态；请稍后重试或手动重启 DSH。', 409, 'busy-unknown')
-    }
-    if (busy === 'busy') {
-      throw new AdminError('DSH 有正在运行的任务或定时提醒，已保持当前状态；请等任务结束后重试。', 409, 'dsh-busy')
-    }
-    const profileDir = restartProfileDirFromOptions(opts)
-    if (typeof profileDir !== 'string' || profileDir === '') {
-      if (updating) {
-        throw new AdminError('当前环境无法自动更新插件（找不到 DSH profile 目录）；请在终端更新后再重启，或改用「仅重启」。', 503, 'update-unavailable')
-      }
-      throw new AdminError('找不到 DSH profile 目录，无法启动重启助手；请手动重启 DSH。', 500, 'restart-spawn-failed')
-    }
-    let packageNames = []
-    if (updating) {
-      // Only packages whose installed version can be read take part: a half
-      // installed github:chenpey dependency must never ride along in `all`.
-      const owned = listOwnedPackages(profileDir).filter((pkg) => pkg.updatable === true)
-      if (wantAll) {
-        if (owned.length === 0) {
-          throw new AdminError('当前 profile 里没有可更新的插件（未声明 github:chenpey 依赖）', 400, 'invalid-package')
-        }
-        packageNames = owned.map((pkg) => pkg.name)
-      } else {
-        if (!owned.some((pkg) => pkg.name === requestedName)) {
-          throw new AdminError('name 不在当前 profile 的可更新插件列表中', 400, 'invalid-package')
-        }
-        packageNames = [requestedName]
-      }
-    }
-    if (updating && resolveBundledPnpm({ env, execPath, exists }) === null) {
-      throw new AdminError('当前环境无法自动更新插件（找不到随 DSH 安装的 pnpm）；请在终端更新后再重启，或改用「仅重启」。', 503, 'update-unavailable')
-    }
-    const helperScript = resolveHelperScript(profileDir, { moduleUrl, exists })
-    if (helperScript === null) {
-      throw new AdminError('找不到重启助手脚本，DSH 保持运行；请手动重启 DSH。', 500, 'restart-spawn-failed')
-    }
-    const startedAt = now()
-    const initialPhase = updating ? 'updating' : 'restarting'
-    const logPath = join(profileDir, RESTART_LOG_FILENAME)
-    let logFd
+    const runUpdate = typeof opts.runUpdate === 'function' ? opts.runUpdate : runPnpmUpdateAsync
+    const runLocked = () => runUpdate({
+      cwd: profileDir,
+      pnpmPath: pnpm,
+      env,
+      execPath,
+      ...(typeof opts.readVersion === 'function' ? { readVersion: opts.readVersion } : {}),
+      ...(typeof opts.spawn === 'function' ? { spawn: opts.spawn } : {}),
+      ...(typeof opts.timeoutMs === 'number' ? { timeoutMs: opts.timeoutMs } : {}),
+      ...(typeof opts.killGraceMs === 'number' ? { killGraceMs: opts.killGraceMs } : {}),
+      ...(typeof opts.killSettleMs === 'number' ? { killSettleMs: opts.killSettleMs } : {}),
+      ...(typeof opts.kill === 'function' ? { kill: opts.kill } : {}),
+      ...(typeof opts.platform === 'string' ? { platform: opts.platform } : {}),
+    })
+    let result
     try {
-      logFd = openSync(logPath, 'w', 0o600)
-      // `'w'` does not tighten an existing file's mode, so set 0o600 explicitly.
-      try { chmodSync(logPath, 0o600) } catch {}
-    } catch {
-      throw new AdminError('无法写入重启日志，DSH 保持运行；请检查 profile 目录权限。', 500, 'restart-spawn-failed')
-    }
-    try {
-      writeRestartStatus(profileDir, buildRestartStatus({ bootId: BOOT_ID, phase: initialPhase, startedAt }))
-      try {
-        writeSync(logFd, `${new Date(startedAt).toISOString()} easydsh restart helper start: mode=${mode} bootId=${BOOT_ID}\n`)
-      } catch {}
-      // Refresh the busy marker while the lock is held: the helper re-reads it
-      // right before it quits or force-ends DSH, so tasks started during a long
-      // `pnpm update` are never interrupted.
-      let busyPolling = false
-      const refreshBusyMarker = async () => {
-        if (busyPolling) return
-        busyPolling = true
-        try {
-          const state = await probeDshBusy(ctx)
-          const written = writeRestartBusyMarker(profileDir, buildRestartBusyMarker({ bootId: BOOT_ID, state, at: now() }))
-          if (!written) ctx?.logger?.warn?.('easydsh: 无法写入重启忙状态标记，重启助手将按忙状态处理')
-        } catch (error) {
-          try { ctx?.logger?.warn?.('easydsh: 无法写入重启忙状态标记，重启助手将按忙状态处理', error) } catch {}
-        } finally {
-          busyPolling = false
-        }
+      result = opts.skipProfileLock === true
+        ? await runLocked()
+        : await withProfileLock(profileDir, runLocked, { ...(typeof opts.isAlive === 'function' ? { isAlive: opts.isAlive } : {}) })
+    } catch (error) {
+      if (error?.code === 'profile-locked') {
+        throw new AdminError('另一个插件管理操作正在进行，请稍候再试。', 409, 'update-in-progress')
       }
-      await refreshBusyMarker()
-      busyTimer = setInterval(() => { void refreshBusyMarker() }, RESTART_BUSY_POLL_MS)
-      if (typeof busyTimer?.unref === 'function') busyTimer.unref()
-      const helperEnv = sanitizeHelperEnv(env)
-      helperEnv.EASYDSH_RESTART_MODE = mode
-      helperEnv.EASYDSH_RESTART_PACKAGES = packageNames.join(',')
-      helperEnv.EASYDSH_RESTART_BOOT_ID = BOOT_ID
-      helperEnv.EASYDSH_RESTART_PID = restartAppPidFromOptions(opts)
-      const override = typeof env.DSH_DESKTOP_NODE_EXECUTABLE === 'string' ? env.DSH_DESKTOP_NODE_EXECUTABLE.trim() : ''
-      const nodeExec = override !== '' ? override : execPath
-      // The helper relaunches the desktop app, never a bare node/electron runtime.
-      const appCandidate = [override, execPath].find((candidate) => looksLikeDesktopApp(candidate))
-      if (appCandidate !== undefined) helperEnv.EASYDSH_RESTART_APP = appCandidate
-      const spawn = typeof opts.spawn === 'function' ? opts.spawn : spawnProcess
-      let child
-      try {
-        child = spawn(nodeExec, [helperScript], {
-          cwd: profileDir,
-          env: helperEnv,
-          detached: true,
-          stdio: ['ignore', logFd, logFd],
+      throw error
+    }
+    if (!result?.ok) {
+      const rawDetail = typeof result?.detail === 'string' && result.detail.trim() !== ''
+        ? result.detail.trim()
+        : (typeof result?.error === 'string' && result.error.trim() !== '' ? result.error.trim() : '')
+      const detail = rawDetail !== '' ? rawDetail : 'pnpm update 失败'
+      if (result?.code === 'update-timeout') {
+        throw new AdminError(`更新插件超时：${detail}`, 504, 'update-timeout')
+      }
+      throw new AdminError(`更新插件失败：${detail}`, 502, 'update-failed')
+    }
+    const before = typeof result.before === 'string' ? result.before : null
+    const after = typeof result.after === 'string' ? result.after : null
+    if (before !== null && after !== null && before === after) {
+      return {
+        statusCode: 200,
+        payload: { ok: true, status: 'up-to-date', before, after, bootId: BOOT_ID },
+        reload: null,
+      }
+    }
+    handoffToReload = true
+    state.reloadStatus = { phase: 'reloading', sourceBootId: BOOT_ID }
+    const reload = () => {
+      void Promise.resolve()
+        .then(() => hmr.runExclusive(() => hmr.reconcileProfile()))
+        .then((reconciliation) => {
+          const hasRestartReason = typeof reconciliation?.restartReason === 'string' && reconciliation.restartReason !== ''
+          const hasPending = Array.isArray(reconciliation?.pending) && reconciliation.pending.length > 0
+          if (hasRestartReason || hasPending) {
+            state.reloadStatus = {
+              phase: 'restart-required',
+              reason: hasRestartReason ? reconciliation.restartReason : (reconciliation.pending[0]?.reason ?? 'pending-modules'),
+              sourceBootId: BOOT_ID,
+            }
+            ctx?.logger?.warn?.('easydsh: 插件已更新，但需要重启 DSH 才能生效', reconciliation)
+          } else {
+            // Explicit success terminal state: a release that leaves dist/admin.js
+            // untouched keeps BOOT_ID, so the client cannot detect success by
+            // bootId alone and would otherwise report a reload timeout.
+            // Explicit success terminal state: a release that leaves dist/admin.js
+            // untouched keeps BOOT_ID, so the client cannot detect success by
+            // bootId alone and would otherwise report a reload timeout.
+            state.reloadStatus = { phase: 'reloaded', sourceBootId: BOOT_ID }
+          }
         })
-        if (child === null || typeof child !== 'object') throw new Error('spawn returned no child process')
-        if (typeof child.unref === 'function') child.unref()
-      } catch {
-        writeRestartStatus(profileDir, buildRestartStatus({
-          bootId: BOOT_ID,
-          phase: 'failed',
-          code: 'unknown',
-          startedAt,
-          finishedAt: now(),
-        }))
-        try { writeSync(logFd, `${new Date(now()).toISOString()} easydsh restart helper failed to spawn\n`) } catch {}
-        throw new AdminError('无法启动重启助手，DSH 保持运行；请查看 DSH 日志或手动重启 DSH。', 500, 'restart-spawn-failed')
-      }
-      spawned = true
-      state.cooldownUntil = Math.max(Number(state.cooldownUntil ?? 0), now() + RESTART_COOLDOWN_MS)
-      let released = false
-      // A helper that dies before reporting must surface as a fixed `failed`
-      // phase: the client stops polling instead of waiting out 45–135 s.
-      // The helper's own specific code (`automation-denied`, `quit-timeout`, …)
-      // is never overwritten.
-      const markHelperFailed = () => {
-        const current = sanitizeRestartStatus(readRestartStatusFile(profileDir), BOOT_ID)
-        if (current !== null && current.phase === 'failed') return
-        writeRestartStatus(profileDir, buildRestartStatus({
-          bootId: BOOT_ID,
-          phase: 'failed',
-          code: 'unknown',
-          startedAt,
-          finishedAt: now(),
-        }))
-        try {
-          ctx?.logger?.warn?.('easydsh: 重启助手未能完成，DSH 保持运行；请查看 easydsh-restart.log')
-        } catch {}
-      }
-      const onExit = () => {
-        if (released) return
-        released = true
-        stopBusyWatch()
-        releaseRestartLock(state, token, now())
-      }
-      if (typeof child.once === 'function') child.once('exit', (code, signal) => {
-        if ((code !== 0 && code !== null) || signal !== null) markHelperFailed()
-        onExit()
-      })
-      if (typeof child.on === 'function') child.on('error', () => {
-        markHelperFailed()
-        onExit()
-      })
-      return { ok: true, status: initialPhase, mode, packages: packageNames, bootId: BOOT_ID, logFile: RESTART_LOG_FILENAME }
-    } finally {
-      try { closeSync(logFd) } catch {}
+        .catch((error) => {
+          state.reloadStatus = { phase: 'failed', detail: errorMessage(error), sourceBootId: BOOT_ID }
+          ctx?.logger?.warn?.('easydsh: HMR 重载插件失败', error)
+        })
+        .finally(() => {
+          state.inFlight = false
+        })
     }
-  } catch (error) {
-    stopBusyWatch()
-    if (!spawned) abortRestartLock(state, token)
-    throw error
+    return {
+      statusCode: 202,
+      payload: { ok: true, status: 'reloading', before, after, bootId: BOOT_ID },
+      reload,
+    }
+  } finally {
+    if (!handoffToReload) state.inFlight = false
   }
 }
 
@@ -1616,48 +1433,44 @@ async function deleteSessionFromUi(ctx, body) {
 
 
 export async function handleApi(ctx, req, res, peer, options = {}) {
-  const restartOptions = isRecord(options) ? options : {}
+  const apiOptions = isRecord(options) ? options : {}
   try {
     if (!isOwnerPeer(peer)) throw new AdminError('只有 DSH owner 才能读取或修改此配置', 403, 'owner-only')
     const url = new URL(req.url ?? '/', 'http://localhost')
     const sub = url.pathname.startsWith(API_PREFIX) ? url.pathname.slice(API_PREFIX.length) : url.pathname
     if (sub !== '/config') {
-      if (sub === '/maintenance') {
-        if (req.method !== 'GET') {
-          sendJson(res, 405, { ok: false, code: 'method-not-allowed', error: '只支持 GET' }, { allow: 'GET' })
-          return
-        }
-        sendJson(res, 200, describeMaintenance(restartOptions))
-        return
-      }
-      if (sub === '/restart') {
-        // Same remote policy as POST /sessions/delete: the owner may restart
-        // from a phone through Cloudflare Access (isViaCloudflare is not used).
-        if (req.method !== 'POST') {
-          sendJson(res, 405, { ok: false, code: 'method-not-allowed', error: '只支持 POST' }, { allow: 'POST' })
-          return
-        }
-        const body = await readJsonBody(req)
-        sendJson(res, 202, await restartFromUi(ctx, body, restartOptions))
-        return
-      }
       if (sub === '/update') {
-        if (req.method !== 'GET') {
-          sendJson(res, 405, { ok: false, code: 'method-not-allowed', error: '只支持 GET' }, { allow: 'GET' })
+        if (req.method === 'GET') {
+          sendJson(res, 200, { ok: true, ...(await updateChecker.check()) })
           return
         }
-        sendJson(res, 200, { ok: true, ...(await updateChecker.check()) })
-        return
-      }
-      if (sub === '/package-updates') {
-        // Background reminder for the 插件更新 list: the panel already rendered
-        // from `/maintenance`, so every failure here is a silent per-package
-        // answer instead of an error response.
-        if (req.method !== 'GET') {
-          sendJson(res, 405, { ok: false, code: 'method-not-allowed', error: '只支持 GET' }, { allow: 'GET' })
+        if (req.method === 'POST') {
+          const outcome = await updatePluginFromUi(ctx, apiOptions)
+          if (typeof outcome.reload === 'function') {
+            let triggered = false
+            const triggerReload = () => {
+              if (triggered) return
+              triggered = true
+              clearTimeout(fallbackTimer)
+              outcome.reload()
+            }
+            const delayMs = typeof apiOptions.reloadDelayMs === 'number' && apiOptions.reloadDelayMs >= 0
+              ? apiOptions.reloadDelayMs
+              : 150
+            const fallbackTimer = setTimeout(triggerReload, delayMs)
+            if (typeof fallbackTimer?.unref === 'function') fallbackTimer.unref()
+            if (typeof res.once === 'function') {
+              res.once('finish', triggerReload)
+              res.once('close', triggerReload)
+            }
+            sendJson(res, outcome.statusCode, outcome.payload)
+            if (typeof res.once !== 'function') triggerReload()
+            return
+          }
+          sendJson(res, outcome.statusCode, outcome.payload)
           return
         }
-        sendJson(res, 200, { ok: true, ...(await packageUpdatesChecker.check({ packages: ownedPackagesFromOptions(restartOptions) })) })
+        sendJson(res, 405, { ok: false, code: 'method-not-allowed', error: '只支持 GET 和 POST' }, { allow: 'GET, POST' })
         return
       }
       if (sub === '/provision') {
@@ -1707,7 +1520,8 @@ export async function handleApi(ctx, req, res, peer, options = {}) {
       return
     }
     if (req.method === 'GET') {
-      sendJson(res, 200, await describeState(ctx, req.headers, req.socket?.remoteAddress, { restart: restartOptions }))
+      const updateState = isRecord(apiOptions.state) ? apiOptions.state : defaultUpdateState
+      sendJson(res, 200, await describeState(ctx, req.headers, req.socket?.remoteAddress, { updateState }))
       return
     }
     if (req.method === 'POST') {

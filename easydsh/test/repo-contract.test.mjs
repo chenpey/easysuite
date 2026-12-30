@@ -15,7 +15,6 @@ const LIFECYCLE_COMMANDS = [
   'dsh plugin --profile desktop add "github:chenpey/easysuite#main&path:/easydsh"',
   'dsh plugin --profile desktop exec easydsh-update',
   'dsh plugin --profile desktop exec easydsh-uninstall --apply',
-  'dsh plugin --profile desktop exec easydsh-restart',
 ]
 
 function escapeRegExp(text) {
@@ -64,7 +63,6 @@ test('package manifest is the standalone easydsh bundle with no install-time hoo
   assert.deepEqual(pkg.bin, {
     'easydsh-update': './scripts/easydsh-update.mjs',
     'easydsh-uninstall': './scripts/easydsh-uninstall.mjs',
-    'easydsh-restart': './scripts/easydsh-restart.mjs',
   })
   assert.equal(pkg.scripts.build, 'node scripts/build.mjs')
   assert.equal(pkg.scripts['check:dist'], 'node scripts/check-dist.mjs')
@@ -82,7 +80,6 @@ test('bin targets exist, carry a node shebang, are executable and match the lock
   assert.deepEqual(lock.packages[''].bin, {
     'easydsh-update': 'scripts/easydsh-update.mjs',
     'easydsh-uninstall': 'scripts/easydsh-uninstall.mjs',
-    'easydsh-restart': 'scripts/easydsh-restart.mjs',
   })
   for (const [name, target] of Object.entries(pkg.bin)) {
     assert.equal(lock.packages[''].bin[name], target.slice(2), `lockfile bin drift for ${name}`)
@@ -121,10 +118,10 @@ test('exports cover the carrier, main plugin, admin API, client, locales, icons 
     './admin/icon': './icon.svg',
     './package.json': './package.json',
   })
-  for (const required of ['index.js', 'dist', 'cordis.patch.yml', 'locale', 'main/locale', 'admin/locale', 'icon.svg', 'docs', 'README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'scripts/easydsh-update.mjs', 'scripts/easydsh-uninstall.mjs', 'scripts/easydsh-restart.mjs', 'scripts/lifecycle-core.mjs', 'scripts/uninstall-core.mjs']) {
+  for (const required of ['index.js', 'dist', 'cordis.patch.yml', 'locale', 'main/locale', 'admin/locale', 'icon.svg', 'docs', 'README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'scripts/easydsh-update.mjs', 'scripts/easydsh-uninstall.mjs', 'scripts/lifecycle-core.mjs', 'scripts/uninstall-core.mjs']) {
     assert.equal(pkg.files.includes(required), true, `files is missing ${required}`)
   }
-  assert.deepEqual(pkg.files.filter((entry) => entry.startsWith('scripts/')).sort(), ['scripts/easydsh-restart.mjs', 'scripts/easydsh-uninstall.mjs', 'scripts/easydsh-update.mjs', 'scripts/lifecycle-core.mjs', 'scripts/uninstall-core.mjs'])
+  assert.deepEqual(pkg.files.filter((entry) => entry.startsWith('scripts/')).sort(), ['scripts/easydsh-uninstall.mjs', 'scripts/easydsh-update.mjs', 'scripts/lifecycle-core.mjs', 'scripts/uninstall-core.mjs'])
   for (const forbidden of ['src', 'test', 'tests', 'remote', 'node_modules', '.easydsh-build.lock', 'scripts/build.mjs', 'scripts/build-core.mjs', 'scripts/check-dist.mjs', 'scripts/esbuild-loader.mjs']) {
     assert.equal(pkg.files.some((entry) => entry === forbidden || entry.startsWith(`${forbidden}/`)), false, `files must not publish ${forbidden}`)
   }
@@ -168,16 +165,9 @@ test('browser module id, bundle settings slot key, locale namespace and API rout
   assert.match(client, /const API = 'easydsh\/api\/config'/)
   assert.match(client, /const PROVISION_API = 'easydsh\/api\/provision'/)
   assert.match(client, /const CLEANUP_API = 'easydsh\/api\/cleanup'/)
-  assert.match(client, /const MAINTENANCE_API = 'easydsh\/api\/maintenance'/)
-  assert.match(client, /const RESTART_API = 'easydsh\/api\/restart'/)
-  assert.match(client, /const LAST_RESTART_PHASES = \['done', 'failed', 'updating', 'restarting'\]/)
-  assert.match(client, /const LAST_RESTART_CODES = \['update-failed', 'pnpm-missing', 'automation-denied', 'quit-timeout', 'open-failed', 'busy-again', 'unknown'\]/)
   assert.match(client, /const UPDATE_API = 'easydsh\/api\/update'/)
-  assert.match(client, /const PACKAGE_UPDATES_API = 'easydsh\/api\/package-updates'/)
   assert.match(client, /const DELETE_SESSION_API = 'easydsh\/api\/sessions\/delete'/)
-  assert.match(client, /slots\.inject\('settings\.section'/, 'the maintenance page is a global DSH Settings section')
-  assert.match(client, /name: 'settings\.section',\s*\n\s*id: 'easydsh-maintenance',\s*\n\s*order: 90,/)
-  assert.match(client, /label: \(\) => \{[\s\S]*?'sectionMaintenance'/)
+  assert.doesNotMatch(client, /settings\.section|MaintenanceSettings|MAINTENANCE_API|RESTART_API|PACKAGE_UPDATES_API/, 'global Restart & update settings section is gone')
   assert.doesNotMatch(client, /sectionLifecycle|lifecycleHint|cfr-lifecycle-heading|restartMacOnly/, 'the bundle Settings tab lifecycle section is gone')
   assert.match(client, /PREP_URL = 'https:\/\/github\.com\/chenpey\/easysuite\/blob\/main\/easydsh\/README\.md'/)
   assert.doesNotMatch(client, /DSH-Remote|dsh-remote|dshRemote|DSH-Pi|@local\/dsh-pi/)
@@ -260,7 +250,7 @@ test('dist artifacts match src, carry the EasyDSH banner and never contain stale
 })
 
 test('runtime sources remove all old plugin branding and legacy resource names', async () => {
-  for (const file of ['index.js', 'admin.js', 'client.js', 'cloudflare.js', 'cloudflared-env.js', 'cloudflared.js', 'config.js', 'errors.js', 'jwt.js', 'peers.js', 'restart-control.js', 'trust-probe.js', 'access-login-retry.js', 'update-check.js']) {
+  for (const file of ['index.js', 'admin.js', 'client.js', 'cloudflare.js', 'cloudflared-env.js', 'cloudflared.js', 'config.js', 'errors.js', 'jwt.js', 'peers.js', 'trust-probe.js', 'access-login-retry.js', 'update-check.js']) {
     const source = await read(`src/${file}`)
     for (const stale of ['@local/dsh-pi', 'DSH-Pi', 'dsh-pi', 'DSH-Remote', 'dsh-remote', 'dshRemote', 'LEGACY_DISPLAY_NAMES', 'LEGACY_SHARED_TUNNEL_NAMES']) {
       assert.equal(source.includes(stale), false, `${file} still references ${stale}`)
@@ -329,6 +319,8 @@ test('README exposes only four lifecycle commands while keeping positive configu
   assert.match(features, /DSH Credentials/)
   const positiveText = [readme, guide, features, await read('locale/en.json'), await read('locale/zh.json'), await read('main/locale/en.json'), await read('main/locale/zh.json'), await read('admin/locale/en.json'), await read('admin/locale/zh.json')].join('\n')
   assert.doesNotMatch(positiveText, /DSH-Pi|DSH-Remote|dsh-remote|非官方|未实测|未验证|fail-closed|legacy|迁移|安全提示|未找到|不支持|拒绝/, 'EasyDSH user-facing descriptions stay positive and focused')
+  const docsText = [readme, features, await read('docs/DETAIL.zh.md'), await read('docs/DETAIL.en.md')].join('\n')
+  assert.doesNotMatch(docsText, /easydsh-restart|easydsh\/api\/maintenance|easydsh\/api\/restart|easydsh\/api\/package-updates|settings\.section/, 'removed legacy restart CLI, settings section and routes must not remain in docs')
 })
 
 test('version configuration synchronizes EasyDSH npm files and README from package.json', async () => {

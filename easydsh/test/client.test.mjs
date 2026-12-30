@@ -6,10 +6,7 @@ const SOURCE = new URL('../src/client.js', import.meta.url)
 const CONFIG_URL = 'easydsh/api/config'
 const PROVISION_URL = 'easydsh/api/provision'
 const CLEANUP_URL = 'easydsh/api/cleanup'
-const MAINTENANCE_URL = 'easydsh/api/maintenance'
-const RESTART_URL = 'easydsh/api/restart'
 const UPDATE_URL = 'easydsh/api/update'
-const PACKAGE_UPDATES_URL = 'easydsh/api/package-updates'
 function createElement(type, props, ...children) {
   const nextProps = { ...(props ?? {}) }
   if (children.length === 1) nextProps.children = children[0]
@@ -55,7 +52,7 @@ function deferred() {
 }
 function jsonResponse(data, status = 200) { return { ok: status >= 200 && status < 300, status, async json() { return data } } }
 function nonJsonResponse(status = 502) { return { ok: false, status, async json() { throw new SyntaxError('not json') } } }
-function serverState({ enabled = false, publicHostname = 'dsh.example.com', teamDomain = '', audience = '', apiTokenConfigured = false, hostTrusted = false, tokenSource = null, tunnelMode = 'token', canSave = true, bootId = 'boot-1', canRestart = true, platformCanRestart = canRestart, restart = null } = {}) {
+function serverState({ enabled = false, publicHostname = 'dsh.example.com', teamDomain = '', audience = '', apiTokenConfigured = false, hostTrusted = false, tokenSource = null, tunnelMode = 'token', canSave = true, bootId = 'boot-1' } = {}) {
   return {
     ok: true,
     config: {
@@ -79,16 +76,7 @@ function serverState({ enabled = false, publicHostname = 'dsh.example.com', team
     apiTokenSource: apiTokenConfigured ? 'stored' : null,
     localOrigin: 'http://127.0.0.1:3080',
     bootId,
-    canRestart,
-    platformCanRestart,
-    restart,
   }
-}
-function maintenancePackage({ name = 'easydsh', version = '0.11.13', spec = 'github:chenpey/easysuite#main&path:/easydsh', updatable = true } = {}) {
-  return { name, version, spec, updatable }
-}
-function maintenanceState({ platformCanRestart = true, bootId = 'boot-1', restart = null, lastRestart = null, packages = [maintenancePackage()] } = {}) {
-  return { ok: true, platformCanRestart, bootId, restart, lastRestart, packages }
 }
 function tokenInput(page) { return findElement(page.tree, (node) => node.type === 'input' && node.props.id === 'cfr-api-token') }
 function hostnameInput(page) { return findElement(page.tree, (node) => node.type === 'input' && node.props.id === 'cfr-public-hostname') }
@@ -118,7 +106,6 @@ async function clickNode(page, button) {
 }
 async function mountSettings(server, options = {}) {
   let configComponent
-  let maintenanceComponent
   let latestTree
   let dictionaries
   const fetchCalls = []
@@ -176,19 +163,9 @@ async function mountSettings(server, options = {}) {
       if (options.getResponse !== undefined) return options.getResponse(url, init)
       return jsonResponse(options.getServer?.() ?? options.server ?? server)
     }
-    if (method === 'GET' && url === MAINTENANCE_URL) {
-      if (options.maintenanceResponse !== undefined) return options.maintenanceResponse(url, init)
-      const value = typeof options.maintenance === 'function' ? options.maintenance() : options.maintenance
-      return jsonResponse(value ?? maintenanceState())
-    }
     if (method === 'GET' && url === UPDATE_URL) {
       if (options.updateResponse !== undefined) return options.updateResponse(url, init)
       return jsonResponse({ ok: false, error: 'test stop' }, 400)
-    }
-    if (method === 'GET' && url === PACKAGE_UPDATES_URL) {
-      if (options.packageUpdatesResponse !== undefined) return options.packageUpdatesResponse(url, init)
-      const value = typeof options.packageUpdates === 'function' ? options.packageUpdates() : options.packageUpdates
-      return jsonResponse(value ?? { ok: true, checkedAt: 1_000, packages: [] })
     }
     if (options.postResponse !== undefined) return options.postResponse(url, init)
     return jsonResponse({ ok: false, error: 'test stop' }, 400)
@@ -244,33 +221,24 @@ async function mountSettings(server, options = {}) {
           configComponent = render
           return () => {}
         }
-        if (slotOptions.name === 'settings.section') {
-          maintenanceComponent = render
-          return () => {}
-        }
         if (slotOptions.name === 'conversation.input.right') return () => {}
         assert.fail(`unexpected slot registration: ${slotOptions.name}`)
       },
     },
   })
-  assert.deepEqual(injectedSlots, ['plugins.bundle.config', 'settings.section', 'conversation.input.right'], 'the bundle Settings tab, the global settings page and the composer newline slots are injected')
-  assert.equal(registeredSlots.length, 3)
+  assert.deepEqual(injectedSlots, ['plugins.bundle.config', 'conversation.input.right'], 'only the bundle Settings tab and composer newline slots are injected')
+  assert.equal(registeredSlots.length, 2)
   assert.deepEqual(registeredSlots[0], { name: 'plugins.bundle.config', key: 'easydsh', locale: 'easydsh' })
-  assert.equal(registeredSlots[1].name, 'settings.section')
-  assert.equal(registeredSlots[1].id, 'easydsh-maintenance')
+  assert.equal(registeredSlots[1].name, 'conversation.input.right')
+  assert.equal(registeredSlots[1].id, 'easydsh-newline')
   assert.equal(registeredSlots[1].order, 90)
-  assert.equal(registeredSlots[1].locale, 'easydsh')
-  assert.equal(typeof registeredSlots[1].label, 'function')
-  assert.equal(registeredSlots[2].name, 'conversation.input.right')
-  assert.equal(registeredSlots[2].id, 'easydsh-newline')
-  assert.equal(registeredSlots[2].order, 90)
-  assert.equal(typeof registeredSlots[2].inject, 'function')
+  assert.equal(typeof registeredSlots[1].inject, 'function')
+  assert.equal(injectedSlots.includes('settings.section'), false, 'settings.section is never injected')
+  assert.equal(registeredSlots.some((slot) => slot.name === 'settings.section'), false, 'settings.section is never registered')
   assert.equal(injectedSlots.includes('plugins.row.config'), false, 'plugins.row.config is never injected')
   assert.equal(registeredSlots.some((slot) => slot.name === 'plugins.row.config'), false, 'plugins.row.config is never registered')
   assert.equal(typeof configComponent, 'function')
-  assert.equal(typeof maintenanceComponent, 'function')
   const translate = translateKey
-  const isMaintenancePage = options.page === 'maintenance'
   function runEffects() {
     const queue = pendingEffects
     pendingEffects = []
@@ -287,9 +255,7 @@ async function mountSettings(server, options = {}) {
       hookIndex = 0
       dirty = false
       pendingEffects = []
-      latestTree = isMaintenancePage
-        ? maintenanceComponent({ id: 'easydsh-maintenance', close: () => {}, t: translate })
-        : configComponent({ view: currentView, t: translate })
+      latestTree = configComponent({ view: currentView, t: translate })
       runEffects()
       await new Promise((resolve) => setTimeout(resolve, 0))
       await Promise.resolve()
@@ -334,9 +300,6 @@ async function mountSettings(server, options = {}) {
   return { get tree() { return latestTree }, get dictionaries() { return dictionaries }, fetchCalls, confirmCalls, changeText, clickButton, clickProvision, clickDisable, clickCleanup, setView, unmount, settle, pendingTimers, fireTimer, registeredSlots, injectedSlots, advanceClock: (ms) => { clock += ms }, clockNow: () => clock }
 }
 
-async function mountMaintenance(maintenance = maintenanceState(), options = {}) {
-  return mountSettings(options.server ?? serverState(), { ...options, page: 'maintenance', maintenance })
-}
 
 function sameDeps(a, b) {
   return a !== undefined && b !== undefined && a.length === b.length && a.every((value, index) => Object.is(value, b[index]))
@@ -513,10 +476,8 @@ test('read-only pages disable the bottom actions and keep the local-origin hint'
     assert.ok(button, label)
     assert.equal(button.props.disabled, true, label)
   }
-  // Restart/update moved to the global DSH Settings page, so this page has no lifecycle controls left.
-  for (const label of [zh.updateAndRestart, zh.restartOnly, zh.updateAllAndRestart]) {
-    assert.equal(findElement(page.tree, (node) => node.type === 'button' && node.props.children === label), undefined, label)
-  }
+  // No update is available here, so no update-and-reload button is rendered.
+  assert.equal(findElement(page.tree, (node) => node.type === 'button' && node.props.children === zh.updateAndReload), undefined)
   assert.equal(findElement(page.tree, (node) => node.props?.id === 'cfr-lifecycle-heading'), undefined)
   const readOnlyNotice = findElement(page.tree, (node) => node.props?.className === 'cfr-readonly')
   assert.ok(readOnlyNotice)
@@ -1438,27 +1399,33 @@ test('the single bundle Settings registration renders the update banner with the
     updateResponse: async () => jsonResponse({ ok: true, current: '0.10.8', latest: '0.11.0', hasUpdate: true, checkedAt: 1 }),
     postResponse: async () => jsonResponse(serverState({ enabled: false, publicHostname: 'dsh.example.com' })),
   })
-  const banner = findElement(page.tree, (node) => node.type === 'p' && node.props?.className === 'cfr-update')
+  const banner = findElement(page.tree, (node) => node.type === 'div' && node.props?.className === 'cfr-update')
   assert.ok(banner, 'the update banner is rendered inside the bundle Settings tab')
   assert.equal(banner.props.role, 'status')
-  assert.match(banner.props.children, /0\.11\.0/)
-  assert.match(banner.props.children, /0\.10\.8/)
-  assert.match(banner.props.children, /easydsh-update/)
-  const [bannerIntro, bannerCommand] = banner.props.children.split('\n')
+  const bannerText = findElement(banner, (node) => node.type === 'p' && node.props?.className === 'cfr-update-text')
+  assert.ok(bannerText, 'the update banner renders the text paragraph')
+  assert.match(bannerText.props.children, /0\.11\.0/)
+  assert.match(bannerText.props.children, /0\.10\.8/)
+  assert.match(bannerText.props.children, /easydsh-update/)
+  const [bannerIntro, bannerCommand] = bannerText.props.children.split('\n')
   assert.equal(bannerIntro, 'EasyDSH 有新版本 0.11.0（当前 0.10.8），在终端运行下面命令获取更新：')
   assert.equal(bannerCommand, 'dsh plugin --profile desktop exec easydsh-update')
+  const updateButton = findElement(banner, (node) => node.type === 'button' && node.props?.className === 'cfr-button cfr-update-button')
+  assert.ok(updateButton, 'the update banner renders the one-click update and reload button')
+  assert.equal(updateButton.props.children, '更新并重启插件')
+  assert.equal(updateButton.props.disabled, false)
   assert.equal(findElement(page.tree, (node) => node.props?.role === 'alert'), undefined)
   const style = findElement(page.tree, (node) => node.type === 'style')
   assert.ok(style, 'the settings view injects the style that carries the banner rule')
   assert.match(String(style.props.children), /\.cfr-update \{/)
-  assert.match(String(style.props.children), /white-space: pre-line/)
+  assert.match(String(style.props.children), /\.cfr-update-text \{[^}]*white-space: pre-line/)
   // The banner is pinned under DSH's sticky page bar while the Settings tab scrolls,
   // stays below that bar (z-index 5), and falls back to normal flow on compact widths.
   const bannerRule = String(style.props.children).match(/\.cfr-update \{[^}]*\}/)?.[0] ?? ''
   assert.match(bannerRule, /position: sticky/)
   assert.match(bannerRule, /top: var\(--plugin-header-compact-height, 52px\)/)
   assert.match(bannerRule, /z-index: 4/)
-  assert.match(String(style.props.children), /@media \(max-width: 767px\) \{ \.cfr-update \{ position: static; \} \}/)
+  assert.match(String(style.props.children), /@media \(max-width: 767px\) \{ \.cfr-update \{ position: static;/)
   assert.ok(hostnameInput(page)); assert.ok(tokenInput(page))
   assert.equal(page.fetchCalls.filter((call) => call.method === 'GET' && call.url === UPDATE_URL).length, 1)
   const posts = await page.clickDisable()
@@ -1590,997 +1557,365 @@ test('the dictionaries drop the removed controls and never reference them again'
   assert.match(zh.updateAvailable, /（当前 \{current\}），在终端运行下面命令获取更新：\ndsh plugin --profile desktop exec easydsh-update$/)
   assert.match(en.updateAvailable, /Run the command below in a terminal to get the update:\ndsh plugin --profile desktop exec easydsh-update$/)
   for (const key of [
-    'sectionMaintenance', 'sectionPackages', 'restartOnly', 'updateAndRestart', 'updateAllAndRestart',
-    'maintenanceHint', 'maintenancePlatformUnavailable', 'maintenanceLoading', 'maintenanceEmpty', 'maintenanceLoadFailed',
-    'packageUpdateTo', 'packageUpToDate', 'packagesUpdateSummary',
-    'restartConfirm', 'updateConfirm', 'updateAllConfirm',
-    'restartWorking', 'restartUpdating', 'restartRestarting', 'restartReconnecting',
-    'restartSameBootTimeout', 'restartTotalTimeout', 'restartAuthRequired', 'restartFailed', 'restartSubmitFailed',
-    'restartFailedAutomation', 'restartErrorInvalidMode', 'restartErrorInvalidPackage', 'restartErrorPlatform',
-    'restartErrorInProgress', 'restartErrorDshBusy', 'restartErrorBusyUnknown',
-    'restartErrorUpdateUnavailable', 'restartErrorSpawnFailed', 'restartLastFailed', 'restartLastIncomplete',
+    'updateAndReload', 'updatingPlugin', 'reloadingPlugin', 'pluginUpToDate',
+    'pluginReloaded', 'pluginUpdateFailed', 'pluginUpdateInProgress', 'pluginUpdateHmrUnavailable', 'pluginUpdateUnavailable', 'pluginUpdateTimeout', 'pluginRestartRequired', 'pluginReloadFailed', 'pluginReloadTimeout', 'pluginUpdateAuthRequired',
   ]) {
     assert.ok(zh[key]?.length > 0, `zh is missing ${key}`)
     assert.ok(en[key]?.length > 0, `en is missing ${key}`)
   }
-  assert.match(zh.packageUpdateTo, /^可更新到 \{latest\}$/)
-  assert.match(en.packageUpdateTo, /^Update to \{latest\}$/)
-  assert.match(zh.packageUpToDate, /^已是最新 \{latest\}$/)
-  assert.match(en.packageUpToDate, /^Up to date \(\{latest\}\)$/)
-  assert.match(zh.packagesUpdateSummary, /^\{count\} 个自写插件可更新：\{list\}$/)
-  assert.match(en.packagesUpdateSummary, /^\{count\} self-authored plugin\(s\) can be updated: \{list\}$/)
-  assert.equal(zh.sectionMaintenance, '重启与更新')
-  assert.match(en.sectionMaintenance, /Restart/)
-  assert.match(zh.maintenanceHint, /支持 macOS \/ Windows \/ Linux/)
-  assert.match(zh.maintenanceHint, /macOS 请求 DSH 优雅退出/)
-  assert.match(zh.maintenanceHint, /Windows 与 Linux 先请求退出、超时后强制结束 DSH 主进程再重新打开/)
-  assert.match(zh.maintenanceHint, /强杀前会复查是否又有任务在运行/)
-  assert.match(zh.maintenanceHint, /macOS 在请求退出前也会先复查/)
-  assert.match(zh.maintenanceHint, /Cloudflare Access/)
-  assert.match(zh.maintenanceHint, /有运行中任务或定时提醒时保持当前状态并提示/)
-  assert.match(zh.maintenanceHint, /更新失败时不会重启/)
-  assert.match(zh.maintenanceHint, /easydsh-restart\.log/)
-  assert.match(en.maintenanceHint, /macOS, Windows and Linux are supported/)
-  assert.match(en.maintenanceHint, /asked to quit gracefully/)
-  assert.match(en.maintenanceHint, /main process is ended if it does not exit within the grace period/)
-  assert.match(en.maintenanceHint, /re-checks whether tasks are running again right before it ends the main process/)
-  assert.match(en.maintenanceHint, /Cloudflare Access/)
-  assert.match(en.maintenanceHint, /running tasks or scheduled reminders keep the current state/)
-  assert.match(en.maintenanceHint, /easydsh-restart\.log/)
-  assert.match(zh.maintenancePlatformUnavailable, /暂无法一键重启 DSH/)
-  assert.match(zh.maintenancePlatformUnavailable, /手动退出 DSH 并重新打开/)
-  assert.doesNotMatch(zh.maintenancePlatformUnavailable, /仅支持 macOS|不支持/)
-  assert.match(en.maintenancePlatformUnavailable, /One-click restart is not available on this platform/)
-  assert.match(en.maintenancePlatformUnavailable, /quit DSH on the machine/)
-  assert.match(zh.restartErrorPlatform, /暂无法一键重启 DSH/)
-  assert.match(zh.restartErrorPlatform, /手动退出 DSH 并重新打开/)
-  assert.doesNotMatch(zh.restartErrorPlatform, /仅支持 macOS|不支持/)
-  assert.match(en.restartErrorPlatform, /not available on this platform/)
-  assert.match(en.restartErrorPlatform, /quit DSH on the machine/)
-  assert.equal(Object.hasOwn(zh, 'maintenanceMacOnly'), false)
-  assert.equal(Object.hasOwn(en, 'maintenanceMacOnly'), false)
-  assert.match(zh.updateConfirm, /\{name\}/)
-  assert.match(en.updateConfirm, /\{name\}/)
-  assert.match(zh.updateAllConfirm, /\{packages\}/)
-  assert.match(en.updateAllConfirm, /\{packages\}/)
-  assert.match(zh.restartConfirm, /仅重启/)
-  assert.match(en.restartConfirm, /Restart DSH now/)
-  assert.match(zh.restartLastFailed, /^上一次重启未完成（\{reason\}）/)
-  assert.match(zh.restartLastFailed, /可重试/)
-  assert.match(zh.restartLastFailed, /easydsh-restart\.log/)
-  assert.match(en.restartLastFailed, /^The last restart did not finish \(\{reason\}\)/)
-  assert.match(en.restartLastFailed, /easydsh-restart\.log/)
-})
-
-test('the global settings page registers on settings.section and lists restart plus owned plugin updates', async () => {
-  const packages = [
-    maintenancePackage({ name: 'easydsh', version: '0.11.13', spec: 'github:chenpey/easysuite#main&path:/easydsh' }),
-    maintenancePackage({ name: 'my-notes', version: '0.2.0', spec: 'github:chenpey/easysuite#main&path:/my-notes' }),
-  ]
-  const page = await mountMaintenance(maintenanceState({ packages }), { useDictionary: true, locale: 'zh' })
-  const zh = page.dictionaries.zh
-  const section = page.registeredSlots[1]
-  assert.equal(section.name, 'settings.section')
-  assert.equal(section.id, 'easydsh-maintenance')
-  assert.equal(section.order, 90)
-  assert.equal(section.locale, 'easydsh')
-  assert.equal(typeof section.label, 'function')
-  assert.equal(section.label(), zh.sectionMaintenance)
-  assert.equal(zh.sectionMaintenance, '重启与更新')
-  const pageTitle = findElement(page.tree, (node) => node.type === 'h2' && node.props?.className === 'cfr-page-title')
-  assert.equal(pageTitle.props.children, zh.sectionMaintenance)
-  const english = await mountMaintenance(maintenanceState(), { useDictionary: true, locale: 'en' })
-  assert.equal(english.registeredSlots[1].label(), english.dictionaries.en.sectionMaintenance)
-  assert.match(english.dictionaries.en.sectionMaintenance, /Restart/)
-  assert.equal(page.fetchCalls.filter((call) => call.method === 'GET' && call.url === MAINTENANCE_URL).length, 1)
-  assert.equal(page.fetchCalls.filter((call) => call.method === 'POST').length, 0)
-  // Action buttons: restart only, one update button per installed owned plugin, update all.
-  const buttons = buttonsOf(page)
-  assert.deepEqual(buttons.map((button) => button.props.children), [
-    zh.restartOnly, zh.updateAndRestart, zh.updateAndRestart, zh.updateAllAndRestart,
-  ])
-  assert.deepEqual(buttons.map((button) => button.props.disabled), [false, false, false, false])
-  assert.equal(buttons[0].props['aria-describedby'], 'cfr-maintenance-hint')
-  assert.equal(buttons[1].props['aria-label'], `${zh.updateAndRestart} easydsh`)
-  assert.equal(buttons[2].props['aria-label'], `${zh.updateAndRestart} my-notes`)
-  const hint = findElement(page.tree, (node) => node.props?.id === 'cfr-maintenance-hint')
-  assert.equal(hint.props.children, zh.maintenanceHint)
-  assert.match(zh.maintenanceHint, /支持 macOS \/ Windows \/ Linux/)
-  assert.match(zh.maintenanceHint, /Cloudflare Access/)
-  assert.match(zh.maintenanceHint, /有运行中任务或定时提醒时保持当前状态并提示/)
-  assert.match(zh.maintenanceHint, /更新失败时不会重启/)
-  assert.match(zh.maintenanceHint, /easydsh-restart\.log/)
-  assert.ok(findElement(page.tree, (node) => node.props?.className === 'cfr-package-spec' && node.props.children === '0.11.13 · github:chenpey/easysuite#main&path:/easydsh'))
-  assert.ok(findElement(page.tree, (node) => node.props?.className === 'cfr-package-spec' && node.props.children === '0.2.0 · github:chenpey/easysuite#main&path:/my-notes'))
-  // The old bundle Settings tab section is gone from the page and the dictionaries.
-  assert.equal(findElement(page.tree, (node) => node.props?.id === 'cfr-lifecycle-heading'), undefined)
-  assert.equal(findElement(page.tree, (node) => node.props?.id === 'cfr-lifecycle-hint'), undefined)
-  assert.equal(Object.hasOwn(zh, 'sectionLifecycle'), false)
-})
-
-test('the maintenance page disables every action when the host reports platformCanRestart: false', async () => {
-  const page = await mountMaintenance(maintenanceState({ platformCanRestart: false }), {
-    useDictionary: true,
-    locale: 'zh',
-    postResponse: async () => {
-      throw new Error('must not post when platformCanRestart is false')
-    },
-  })
-  const zh = page.dictionaries.zh
-  const buttons = buttonsOf(page)
-  assert.deepEqual(buttons.map((button) => button.props.children), [
-    zh.restartOnly, zh.updateAndRestart, zh.updateAllAndRestart,
-  ])
-  for (const button of buttons) assert.equal(button.props.disabled, true, String(button.props.children))
-  assert.equal(findElement(page.tree, (node) => node.props?.id === 'cfr-maintenance-hint').props.children, zh.maintenancePlatformUnavailable)
-  assert.match(zh.maintenancePlatformUnavailable, /暂无法一键重启 DSH/)
-  assert.match(zh.maintenancePlatformUnavailable, /手动退出 DSH 并重新打开/)
-  for (const button of buttons) button.props.onClick()
-  await page.settle()
-  assert.equal(page.confirmCalls.length, 0)
-  assert.equal(page.fetchCalls.filter((call) => call.method === 'POST').length, 0)
-  assert.deepEqual(page.pendingTimers(), [])
-  const english = await mountMaintenance(maintenanceState({ platformCanRestart: false }), {
-    useDictionary: true,
-    locale: 'en',
-    postResponse: async () => {
-      throw new Error('must not post when platformCanRestart is false')
-    },
-  })
-  const en = english.dictionaries.en
-  const enButtons = buttonsOf(english)
-  assert.deepEqual(enButtons.map((button) => button.props.children), [
-    en.restartOnly, en.updateAndRestart, en.updateAllAndRestart,
-  ])
-  for (const button of enButtons) assert.equal(button.props.disabled, true, String(button.props.children))
-  assert.equal(findElement(english.tree, (node) => node.props?.id === 'cfr-maintenance-hint').props.children, en.maintenancePlatformUnavailable)
-  assert.match(en.maintenancePlatformUnavailable, /One-click restart is not available on this platform/)
-  for (const button of enButtons) button.props.onClick()
-  await english.settle()
-  assert.equal(english.confirmCalls.length, 0)
-  assert.equal(english.fetchCalls.filter((call) => call.method === 'POST').length, 0)
-  assert.deepEqual(english.pendingTimers(), [])
-})
-
-test('maintenance actions stay available to the remote read-only owner through Cloudflare Access', async () => {
-  let bootId = 'boot-1'
-  const page = await mountMaintenance(maintenanceState({ platformCanRestart: true }), {
-    server: serverState({ canSave: false, bootId: 'boot-1' }),
-    useDictionary: true,
-    locale: 'zh',
-    location: { reload: () => {} },
-    postResponse: async () => jsonResponse({ ok: true, status: 'restarting', mode: 'restart', packages: [], bootId: 'boot-1', logFile: 'easydsh-restart.log' }, 202),
-    getResponse: async () => jsonResponse(serverState({ canSave: false, bootId })),
-  })
-  const zh = page.dictionaries.zh
-  const buttons = buttonsOf(page)
-  assert.deepEqual(buttons.map((button) => button.props.disabled), [false, false, false])
-  assert.equal(findElement(page.tree, (node) => node.props?.className === 'cfr-readonly'), undefined)
-  await page.clickButton(zh.restartOnly)
-  const posts = page.fetchCalls.filter((call) => call.method === 'POST')
-  assert.equal(posts.length, 1)
-  assert.equal(posts[0].url, RESTART_URL)
-  assert.deepEqual(posts[0].body, { mode: 'restart' })
-  // The poll uses the same read-only config endpoint and still sees the new bootId.
-  bootId = 'boot-2'
-  await page.fireTimer(page.pendingTimers()[0].id)
-  assert.equal(noticeOf(page).props.children, zh.restartReconnecting)
-})
-
-test('maintenance list loading reports failures, retries, and shows an empty owned-plugin list', async () => {
-  let attempts = 0
-  const flaky = await mountMaintenance(maintenanceState(), {
-    useDictionary: true,
-    locale: 'zh',
-    maintenanceResponse: async () => {
-      attempts += 1
-      if (attempts === 1) return jsonResponse({ ok: false, code: 'internal', error: '维护信息暂时不可用' }, 500)
-      return jsonResponse(maintenanceState({ packages: [] }))
-    },
-  })
-  const zh = flaky.dictionaries.zh
-  assert.equal(flaky.fetchCalls.filter((call) => call.method === 'GET' && call.url === MAINTENANCE_URL).length, 1)
-  let alert = findElement(flaky.tree, (node) => node.props?.role === 'alert')
-  assert.equal(alert.props.children, `${zh.maintenanceLoadFailed}: 维护信息暂时不可用`)
-  assert.deepEqual(buttonsOf(flaky).map((button) => button.props.children), [zh.retry], 'a failed load offers only retry')
-  await flaky.clickButton(zh.retry)
-  assert.equal(flaky.fetchCalls.filter((call) => call.method === 'GET' && call.url === MAINTENANCE_URL).length, 2)
-  assert.equal(findElement(flaky.tree, (node) => node.props?.role === 'alert'), undefined)
-  assert.equal(findElement(flaky.tree, (node) => node.props?.className === 'cfr-hint' && node.props.children === zh.maintenanceEmpty)?.props.children, zh.maintenanceEmpty)
-  const buttons = buttonsOf(flaky)
-  assert.deepEqual(buttons.map((button) => button.props.children), [zh.restartOnly, zh.updateAllAndRestart])
-  assert.equal(buttons[0].props.disabled, false, 'restart only stays available without owned plugins')
-  assert.equal(buttons[1].props.disabled, true, 'nothing to update when the owned-plugin list is empty')
-  buttons[1].props.onClick()
-  await flaky.settle()
-  assert.equal(flaky.confirmCalls.length, 0)
-  assert.equal(flaky.fetchCalls.filter((call) => call.method === 'POST').length, 0)
-
-  const nonJson = await mountMaintenance(maintenanceState(), {
-    useDictionary: true,
-    locale: 'zh',
-    maintenanceResponse: async () => nonJsonResponse(502),
-  })
-  alert = findElement(nonJson.tree, (node) => node.props?.role === 'alert')
-  assert.equal(alert.props.children, `${nonJson.dictionaries.zh.maintenanceLoadFailed}: HTTP 502`)
-  const malformed = await mountMaintenance({ ...maintenanceState(), packages: 'bad' }, { useDictionary: true, locale: 'zh' })
-  alert = findElement(malformed.tree, (node) => node.props?.role === 'alert')
-  assert.equal(alert.props.children, `${malformed.dictionaries.zh.maintenanceLoadFailed}: ${malformed.dictionaries.zh.invalidResponse}`)
-  const empty = await mountMaintenance(maintenanceState({ packages: [] }), { useDictionary: true, locale: 'zh' })
-  assert.equal(findElement(empty.tree, (node) => node.props?.className === 'cfr-hint' && node.props.children === empty.dictionaries.zh.maintenanceEmpty)?.props.children, empty.dictionaries.zh.maintenanceEmpty)
-})
-
-test('the maintenance list shows loading while pending and never acts before it resolves', async () => {
-  const pending = deferred()
-  const page = await mountMaintenance(maintenanceState(), {
-    useDictionary: true,
-    locale: 'zh',
-    maintenanceResponse: () => pending.promise,
-  })
-  const zh = page.dictionaries.zh
-  const hint = findElement(page.tree, (node) => node.props?.id === 'cfr-maintenance-hint')
-  assert.equal(hint.props.children, zh.maintenanceLoading)
-  assert.equal(hint.props.role, 'status')
-  const loadingButtons = buttonsOf(page)
-  assert.deepEqual(loadingButtons.map((button) => button.props.children), [zh.restartOnly, zh.updateAllAndRestart])
-  for (const button of loadingButtons) {
-    assert.equal(button.props.disabled, true, String(button.props.children))
-    button.props.onClick()
-  }
-  await page.settle()
-  assert.equal(page.confirmCalls.length, 0)
-  assert.equal(page.fetchCalls.filter((call) => call.method === 'POST').length, 0)
-  pending.resolve(jsonResponse(maintenanceState()))
-  await page.settle()
-  assert.equal(findElement(page.tree, (node) => node.props?.id === 'cfr-maintenance-hint').props.children, zh.maintenanceHint)
-  assert.deepEqual(buttonsOf(page).map((button) => button.props.disabled), [false, false, false])
-})
-
-test('the plugin list shows each package upstream latest version and a section reminder for pending updates', async () => {
-  const packages = [
-    maintenancePackage({ name: 'easydsh', version: '0.12.2', spec: 'github:chenpey/easysuite#main&path:/easydsh' }),
-    maintenancePackage({ name: 'easydev', version: '0.43.0', spec: 'github:chenpey/easydev' }),
-  ]
-  const updatePayload = {
-    ok: true,
-    checkedAt: 1,
-    packages: [
-      { name: 'easydsh', latest: '0.13.0', hasUpdate: true },
-      { name: 'easydev', latest: '0.44.0', hasUpdate: true },
-    ],
-  }
-  const page = await mountMaintenance(maintenanceState({ packages }), {
-    useDictionary: true,
-    locale: 'zh',
-    packageUpdates: updatePayload,
-  })
-  const zh = page.dictionaries.zh
-  const summary = findElement(page.tree, (node) => node.props?.className === 'cfr-update cfr-packages-summary')
-  assert.ok(summary, 'the section reminder is rendered above the plugin list')
-  assert.equal(summary.props.role, 'status')
-  assert.equal(summary.props.children, '2 个自写插件可更新：easydsh 0.13.0、easydev 0.44.0')
-  assert.equal(findElement(page.tree, (node) => node.props?.className === 'cfr-package-update' && node.props.children === zh.packageUpdateTo.replace('{latest}', '0.13.0'))?.props.children, '可更新到 0.13.0')
-  assert.equal(findElement(page.tree, (node) => node.props?.className === 'cfr-package-update' && node.props.children === '可更新到 0.44.0')?.props.children, '可更新到 0.44.0')
-  assert.equal(findElement(page.tree, (node) => node.props?.className === 'cfr-package-current'), undefined, 'no up-to-date line while an update is pending')
-  // The installed version and spec line stay exactly as before, and the action
-  // buttons (behaviour, disabled state, order) are untouched by the reminder.
-  assert.ok(findElement(page.tree, (node) => node.props?.className === 'cfr-package-spec' && node.props.children === '0.43.0 · github:chenpey/easydev'))
-  assert.ok(findElement(page.tree, (node) => node.props?.className === 'cfr-package-spec' && node.props.children === '0.12.2 · github:chenpey/easysuite#main&path:/easydsh'))
-  assert.deepEqual(buttonsOf(page).map((button) => button.props.children), [
-    zh.restartOnly, zh.updateAndRestart, zh.updateAndRestart, zh.updateAllAndRestart,
-  ])
-  assert.deepEqual(buttonsOf(page).map((button) => button.props.disabled), [false, false, false, false])
-  assert.equal(findElement(page.tree, (node) => node.props?.role === 'alert'), undefined)
-  const gets = page.fetchCalls.filter((call) => call.method === 'GET' && call.url === PACKAGE_UPDATES_URL)
-  assert.equal(gets.length, 1)
-  assert.equal(gets[0].credentials, 'same-origin')
-  assert.equal(gets[0].cache, 'no-store')
-  assert.ok(gets[0].signal, 'the background check carries an abort signal')
-
-  const english = await mountMaintenance(maintenanceState({ packages }), {
-    useDictionary: true,
-    locale: 'en',
-    packageUpdates: updatePayload,
-  })
-  const englishSummary = findElement(english.tree, (node) => node.props?.className === 'cfr-update cfr-packages-summary')
-  assert.equal(englishSummary.props.children, '2 self-authored plugin(s) can be updated: easydsh 0.13.0, easydev 0.44.0')
-  assert.ok(findElement(english.tree, (node) => node.props?.className === 'cfr-package-update' && node.props.children === 'Update to 0.44.0'))
-})
-
-test('an up-to-date plugin shows its latest version muted and renders no section reminder', async () => {
-  const packages = [maintenancePackage({ name: 'easydsh', version: '0.12.2' })]
-  const page = await mountMaintenance(maintenanceState({ packages }), {
-    useDictionary: true,
-    locale: 'zh',
-    packageUpdates: { ok: true, checkedAt: 1, packages: [{ name: 'easydsh', latest: '0.12.2', hasUpdate: false }] },
-  })
-  const zh = page.dictionaries.zh
-  const row = findElement(page.tree, (node) => node.props?.className === 'cfr-package-current')
-  assert.ok(row, 'the up-to-date line is rendered on the package row')
-  assert.equal(row.props.children, zh.packageUpToDate.replace('{latest}', '0.12.2'))
-  assert.equal(row.props.children, '已是最新 0.12.2')
-  assert.equal(findElement(page.tree, (node) => node.props?.className === 'cfr-package-update'), undefined)
-  assert.equal(findElement(page.tree, (node) => node.props?.className === 'cfr-update'), undefined)
-  assert.equal(findElement(page.tree, (node) => node.props?.role === 'alert'), undefined)
-})
-
-test('a mixed latest-version payload renders only the known versions and lists only pending updates in the reminder', async () => {
-  const packages = [
-    maintenancePackage({ name: 'easydsh', version: '0.12.2' }),
-    maintenancePackage({ name: 'easydev', version: '0.43.0', spec: 'github:chenpey/easydev' }),
-    maintenancePackage({ name: 'broken', version: null, spec: 'github:chenpey/broken#main', updatable: false }),
-  ]
-  const page = await mountMaintenance(maintenanceState({ packages }), {
-    useDictionary: true,
-    locale: 'zh',
-    packageUpdates: {
-      ok: true,
-      checkedAt: 1,
-      packages: [
-        { name: 'easydsh', latest: '0.12.2', hasUpdate: false },
-        { name: 'easydev', latest: '0.44.0', hasUpdate: true },
-        // An unreadable installed version still reaches a latest version from
-        // GitHub, so the entry carries a comparison error: it must stay silent
-        // instead of claiming 「已是最新 0.5.0」.
-        { name: 'broken', latest: '0.5.0', hasUpdate: false, error: 'installed version is missing or not a valid x.y.z version' },
-      ],
-    },
-  })
-  const summary = findElement(page.tree, (node) => node.props?.className === 'cfr-update cfr-packages-summary')
-  assert.equal(summary.props.children, '1 个自写插件可更新：easydev 0.44.0')
-  const rendered = []
-  const collect = (node) => {
-    if (node === null || node === undefined || typeof node !== 'object') return
-    if (typeof node.type === 'function') return collect(node.type(node.props))
-    if (node.props?.className === 'cfr-package-update' || node.props?.className === 'cfr-package-current') rendered.push(node.props.children)
-    for (const child of Array.isArray(node.props?.children) ? node.props.children : [node.props?.children]) collect(child)
-  }
-  collect(page.tree)
-  assert.deepEqual(rendered, ['已是最新 0.12.2', '可更新到 0.44.0'], 'the failed package renders no latest-version line')
-})
-
-test('a failing or malformed latest-version check renders nothing new and stays silent', async () => {
-  for (const [label, packageUpdatesResponse] of [
-    ['HTTP 500', async () => jsonResponse({ ok: false, error: 'boom' }, 500)],
-    ['non-JSON body', async () => nonJsonResponse(502)],
-    ['offline fetch', async () => { throw new Error('offline') }],
-    ['ok is not true', async () => jsonResponse({ ok: false, packages: [] })],
-    ['packages is not a list', async () => jsonResponse({ ok: true, packages: 'bad' })],
-    ['malformed entry', async () => jsonResponse({ ok: true, packages: [{ name: 'easydsh', latest: 7, hasUpdate: 'yes' }] })],
-    ['update without latest', async () => jsonResponse({ ok: true, packages: [{ name: 'easydsh', latest: null, hasUpdate: true }] })],
-    ['failed check entry', async () => jsonResponse({ ok: true, packages: [{ name: 'easydsh', latest: null, hasUpdate: false, error: 'offline' }] })],
+  assert.equal(zh.updateAndReload, '更新并重启插件')
+  assert.equal(en.updateAndReload, 'Update and reload plugin')
+  for (const removed of [
+    'sectionMaintenance', 'sectionPackages', 'restartOnly', 'updateAndRestart', 'updateAllAndRestart',
+    'maintenanceHint', 'maintenancePlatformUnavailable', 'restartConfirm', 'updateConfirm', 'updateAllConfirm',
   ]) {
-    const page = await mountMaintenance(maintenanceState(), {
-      useDictionary: true,
-      locale: 'zh',
-      packageUpdatesResponse,
-    })
-    const zh = page.dictionaries.zh
-    assert.equal(findElement(page.tree, (node) => node.props?.className === 'cfr-package-update'), undefined, label)
-    assert.equal(findElement(page.tree, (node) => node.props?.className === 'cfr-package-current'), undefined, label)
-    assert.equal(findElement(page.tree, (node) => node.props?.className === 'cfr-update'), undefined, label)
-    assert.equal(findElement(page.tree, (node) => node.props?.role === 'alert'), undefined, label)
-    assert.equal(findElement(page.tree, (node) => String(node.props?.className ?? '').includes('cfr-notice')), undefined, label)
-    assert.ok(findElement(page.tree, (node) => node.props?.className === 'cfr-package-spec' && node.props.children === '0.11.13 · github:chenpey/easysuite#main&path:/easydsh'), label)
-    assert.deepEqual(buttonsOf(page).map((button) => button.props.children), [zh.restartOnly, zh.updateAndRestart, zh.updateAllAndRestart], label)
-    assert.deepEqual(buttonsOf(page).map((button) => button.props.disabled), [false, false, false], label)
-    assert.equal(page.fetchCalls.filter((call) => call.method === 'GET' && call.url === PACKAGE_UPDATES_URL).length, 1, label)
+    assert.equal(Object.hasOwn(zh, removed), false, `zh should not keep ${removed}`)
+    assert.equal(Object.hasOwn(en, removed), false, `en should not keep ${removed}`)
   }
 })
 
-test('the latest-version check runs once per mount after the panel renders and renders nothing while pending', async () => {
-  const pending = deferred()
-  const page = await mountMaintenance(maintenanceState(), {
-    useDictionary: true,
-    locale: 'zh',
-    packageUpdatesResponse: () => pending.promise,
-  })
-  const updatesGets = () => page.fetchCalls.filter((call) => call.method === 'GET' && call.url === PACKAGE_UPDATES_URL)
-  assert.equal(updatesGets().length, 1)
-  // The panel is already rendered and interactive; nothing latest-version-shaped
-  // shows while the background answer is pending (no placeholder, no flicker).
-  assert.deepEqual(buttonsOf(page).map((button) => button.props.disabled), [false, false, false])
-  assert.equal(findElement(page.tree, (node) => node.props?.className === 'cfr-package-update'), undefined)
-  assert.equal(findElement(page.tree, (node) => node.props?.className === 'cfr-package-current'), undefined)
-  assert.equal(findElement(page.tree, (node) => node.props?.className === 'cfr-update'), undefined)
-  const signal = updatesGets()[0].signal
-  pending.resolve(jsonResponse({ ok: true, checkedAt: 1, packages: [{ name: 'easydsh', latest: '0.13.0', hasUpdate: true }] }))
-  await page.settle()
-  assert.equal(findElement(page.tree, (node) => node.props?.className === 'cfr-package-update').props.children, '可更新到 0.13.0')
-  await page.settle()
-  await page.settle()
-  assert.equal(updatesGets().length, 1, 're-renders never re-check the latest versions')
-  assert.equal(signal.aborted, false)
-  page.unmount()
-  assert.equal(signal.aborted, true, 'unmount aborts the background check')
-})
-
-test('the latest-version check waits for the maintenance panel and never runs when the panel fails', async () => {
-  const pending = deferred()
-  const page = await mountMaintenance(maintenanceState(), {
-    useDictionary: true,
-    locale: 'zh',
-    maintenanceResponse: () => pending.promise,
-    packageUpdates: { ok: true, checkedAt: 1, packages: [{ name: 'easydsh', latest: '0.13.0', hasUpdate: true }] },
-  })
-  assert.equal(page.fetchCalls.filter((call) => call.url === PACKAGE_UPDATES_URL).length, 0)
-  pending.resolve(jsonResponse(maintenanceState()))
-  await page.settle()
-  assert.equal(page.fetchCalls.filter((call) => call.url === PACKAGE_UPDATES_URL).length, 1)
-  assert.equal(findElement(page.tree, (node) => node.props?.className === 'cfr-package-update').props.children, '可更新到 0.13.0')
-
-  const failed = await mountMaintenance(maintenanceState(), {
-    useDictionary: true,
-    locale: 'zh',
-    maintenanceResponse: async () => jsonResponse({ ok: false, error: '维护信息暂时不可用' }, 500),
-    packageUpdates: { ok: true, checkedAt: 1, packages: [{ name: 'easydsh', latest: '0.13.0', hasUpdate: true }] },
-  })
-  assert.equal(failed.fetchCalls.filter((call) => call.url === PACKAGE_UPDATES_URL).length, 0, 'no latest-version check without panel data')
-})
-
-test('maintenance actions ask for confirmation with the affected packages and cancelling sends no request', async () => {
-  const packages = [
-    maintenancePackage({ name: 'easydsh', version: '0.11.13', spec: 'github:chenpey/easysuite#main&path:/easydsh' }),
-    maintenancePackage({ name: 'my-notes', version: '0.2.0', spec: 'github:chenpey/easysuite#main&path:/my-notes' }),
-  ]
-  const page = await mountMaintenance(maintenanceState({ packages }), {
-    useDictionary: true,
-    locale: 'zh',
-    confirm: () => false,
-    postResponse: async () => jsonResponse({ ok: false, error: 'must not post' }, 500),
-  })
-  const zh = page.dictionaries.zh
-  await page.clickButton(zh.restartOnly)
-  assert.equal(page.confirmCalls[0], zh.restartConfirm)
-  assert.match(zh.restartConfirm, /仅重启/)
-  await clickNode(page, buttonByLabel(page, `${zh.updateAndRestart} easydsh`))
-  assert.equal(page.confirmCalls[1], zh.updateConfirm.replace('{name}', 'easydsh'))
-  assert.match(zh.updateConfirm, /更新失败时不会重启/)
-  await clickNode(page, buttonByLabel(page, `${zh.updateAndRestart} my-notes`))
-  assert.equal(page.confirmCalls[2], zh.updateConfirm.replace('{name}', 'my-notes'))
-  await page.clickButton(zh.updateAllAndRestart)
-  assert.equal(page.confirmCalls[3], zh.updateAllConfirm.replace('{packages}', 'easydsh, my-notes'))
-  assert.match(page.confirmCalls[3], /easydsh, my-notes/)
-  assert.equal(page.confirmCalls.length, 4)
-  assert.equal(page.fetchCalls.filter((call) => call.method === 'POST').length, 0)
-  assert.deepEqual(page.pendingTimers(), [])
-  assert.equal(noticeOf(page), undefined)
-
-  const noConfirm = await mountMaintenance(maintenanceState({ packages }), {
-    useDictionary: true,
-    locale: 'zh',
-    noConfirm: true,
-    postResponse: async () => jsonResponse({ ok: false, error: 'must not post' }, 500),
-  })
-  for (const button of buttonsOf(noConfirm)) button.props.onClick()
-  await noConfirm.settle()
-  assert.equal(noConfirm.fetchCalls.filter((call) => call.method === 'POST').length, 0)
-  assert.equal(noConfirm.confirmCalls.length, 0)
-  assert.deepEqual(noConfirm.pendingTimers(), [])
-  // A package listed as not updatable keeps its row but its button is disabled.
-  const notUpdatable = await mountMaintenance(maintenanceState({
-    packages: [maintenancePackage({ name: 'easy-broken', version: null, spec: 'github:chenpey/easysuite#main&path:/broken', updatable: false })],
-  }), { useDictionary: true, locale: 'zh' })
-  const zh2 = notUpdatable.dictionaries.zh
-  const broken = buttonsOf(notUpdatable)
-  assert.deepEqual(broken.map((button) => button.props.children), [zh2.restartOnly, zh2.updateAndRestart, zh2.updateAllAndRestart])
-  assert.equal(broken[1].props.disabled, true)
-  assert.equal(broken[2].props.disabled, true)
-  assert.ok(findElement(notUpdatable.tree, (node) => node.props?.className === 'cfr-package-spec' && node.props.children === 'github:chenpey/easysuite#main&path:/broken'))
-})
-
-test('a dropped restart POST never claims DSH kept running or echoes the raw error', async () => {
-  const page = await mountMaintenance(maintenanceState({ bootId: 'boot-1' }), {
-    useDictionary: true,
-    locale: 'zh',
-    postResponse: async () => {
-      throw new TypeError('Failed to fetch')
-    },
-  })
-  const zh = page.dictionaries.zh
-  await page.clickButton(zh.updateAllAndRestart)
-  const notice = noticeOf(page)
-  assert.equal(notice.props.children, zh.restartSubmitFailed)
-  assert.equal(notice.props.role, 'alert')
-  assert.doesNotMatch(String(notice.props.children), /Failed to fetch|保持运行|restart\.log/)
-  assert.deepEqual(page.pendingTimers(), [])
-  assert.deepEqual(buttonsOf(page).map((button) => button.props.disabled), [false, false, false], 'buttons recover after a dropped request')
-})
-
-test('a 202 restart-only polls /config every 2.5s and reloads the page once when the bootId changes', async () => {
-  let bootId = 'boot-1'
+test('clicking 更新并重启插件 posts /easydsh/api/update, polls bootId, and reloads the page once', async () => {
   let reloads = 0
-  const page = await mountMaintenance(maintenanceState({ bootId: 'boot-1' }), {
+  let currentBootId = 'boot-1'
+  let configGets = 0
+  const page = await mountSettings(serverState({ bootId: 'boot-1' }), {
     useDictionary: true,
     locale: 'zh',
-    location: { reload: () => { reloads += 1 } },
-    postResponse: async (url) => {
-      assert.equal(url, RESTART_URL)
-      return jsonResponse({ ok: true, status: 'restarting', mode: 'restart', packages: [], bootId: 'boot-1', logFile: 'easydsh-restart.log' }, 202)
+    location: { reload() { reloads += 1 } },
+    getResponse: async () => {
+      configGets += 1
+      return jsonResponse(serverState({ bootId: currentBootId }))
     },
-    getResponse: async () => jsonResponse(serverState({ bootId })),
+    updateResponse: async () => jsonResponse({ ok: true, current: '0.13.2', latest: '0.13.3', hasUpdate: true, checkedAt: 1 }),
+    postResponse: async (url) => {
+      assert.equal(url, UPDATE_URL)
+      return jsonResponse({ ok: true, status: 'reloading', before: '0.13.2', after: '0.13.3', bootId: 'boot-1' }, 202)
+    },
   })
   const zh = page.dictionaries.zh
-  await page.clickButton(zh.restartOnly)
-  const posts = page.fetchCalls.filter((call) => call.method === 'POST')
+  const posts = await page.clickButton(zh.updateAndReload)
   assert.equal(posts.length, 1)
-  assert.equal(posts[0].url, RESTART_URL)
-  assert.deepEqual(posts[0].body, { mode: 'restart' })
-  assert.equal(noticeOf(page).props.children, zh.restartRestarting)
-  assert.deepEqual(buttonsOf(page).map((button) => button.props.disabled), [true, true, true], 'every action stays disabled while polling')
+  assert.equal(posts[0].url, UPDATE_URL)
+  assert.equal(noticeOf(page)?.props.children, zh.reloadingPlugin)
+  assert.equal(reloads, 0)
+
+  // First poll: same bootId -> schedules next poll
   assert.equal(page.pendingTimers().length, 1)
-  assert.equal(page.pendingTimers()[0].ms, 2500)
-  // Same boot still answering: keep polling.
-  page.advanceClock(2500)
+  assert.equal(page.pendingTimers()[0].ms, 1000)
+  await page.fireTimer(page.pendingTimers()[0].id)
+  assert.equal(reloads, 0)
+
+  // Second poll: bootId changed -> reloads page once
+  currentBootId = 'boot-2'
+  assert.equal(page.pendingTimers().length, 1)
+  await page.fireTimer(page.pendingTimers()[0].id)
+  assert.equal(reloads, 1)
+  assert.equal(noticeOf(page)?.props.children, zh.pluginReloaded)
+  assert.deepEqual(page.pendingTimers(), [])
+  assert.ok(configGets >= 3)
+})
+
+test('clicking 更新并重启插件 clears the update banner when the plugin is already up to date (200)', async () => {
+  let reloads = 0
+  const page = await mountSettings(serverState({ bootId: 'boot-1' }), {
+    useDictionary: true,
+    locale: 'zh',
+    location: { reload() { reloads += 1 } },
+    updateResponse: async () => jsonResponse({ ok: true, current: '0.13.3', latest: '0.13.3', hasUpdate: true, checkedAt: 1 }),
+    postResponse: async () => jsonResponse({ ok: true, status: 'up-to-date', before: '0.13.3', after: '0.13.3', bootId: 'boot-1' }, 200),
+  })
+  const zh = page.dictionaries.zh
+  await page.clickButton(zh.updateAndReload)
+  assert.equal(findElement(page.tree, (node) => node.props?.className === 'cfr-update'), undefined)
+  assert.equal(noticeOf(page)?.props.children, zh.pluginUpToDate)
+  assert.equal(reloads, 0)
+  assert.deepEqual(page.pendingTimers(), [])
+})
+
+test('plugin update errors (502, 401/403) and reload timeout show an alert and release the lock', async () => {
+  const failedEn = await mountSettings(serverState(), {
+    useDictionary: true,
+    locale: 'en',
+    updateResponse: async () => jsonResponse({ ok: true, current: '0.13.2', latest: '0.13.3', hasUpdate: true, checkedAt: 1 }),
+    postResponse: async () => jsonResponse({ ok: false, code: 'update-in-progress', error: '插件正在更新，请稍候再试。' }, 409),
+  })
+  await failedEn.clickButton(failedEn.dictionaries.en.updateAndReload)
+  assert.equal(noticeOf(failedEn)?.props.role, 'alert')
+  assert.equal(noticeOf(failedEn)?.props.children, failedEn.dictionaries.en.pluginUpdateInProgress)
+  assert.doesNotMatch(noticeOf(failedEn)?.props.children, /[\u4e00-\u9fff]/)
+
+  const failed502 = await mountSettings(serverState(), {
+    useDictionary: true,
+    locale: 'en',
+    updateResponse: async () => jsonResponse({ ok: true, current: '0.13.2', latest: '0.13.3', hasUpdate: true, checkedAt: 1 }),
+    postResponse: async () => jsonResponse({ ok: false, code: 'update-failed', error: '更新插件失败：pnpm error' }, 502),
+  })
+  await failed502.clickButton(failed502.dictionaries.en.updateAndReload)
+  assert.equal(noticeOf(failed502)?.props.role, 'alert')
+  assert.equal(noticeOf(failed502)?.props.children, `${failed502.dictionaries.en.pluginUpdateFailed} (HTTP 502)`)
+  assert.doesNotMatch(noticeOf(failed502)?.props.children, /[\u4e00-\u9fff]/)
+
+  const authLost = await mountSettings(serverState(), {
+    useDictionary: true,
+    locale: 'zh',
+    updateResponse: async () => jsonResponse({ ok: true, current: '0.13.2', latest: '0.13.3', hasUpdate: true, checkedAt: 1 }),
+    postResponse: async () => jsonResponse({ ok: false, error: 'Unauthorized' }, 401),
+  })
+  await authLost.clickButton(authLost.dictionaries.zh.updateAndReload)
+  assert.equal(noticeOf(authLost)?.props.role, 'alert')
+  assert.equal(noticeOf(authLost)?.props.children, authLost.dictionaries.zh.pluginUpdateAuthRequired)
+
+  const timedOut = await mountSettings(serverState({ bootId: 'boot-1' }), {
+    useDictionary: true,
+    locale: 'zh',
+    updateResponse: async () => jsonResponse({ ok: true, current: '0.13.2', latest: '0.13.3', hasUpdate: true, checkedAt: 1 }),
+    postResponse: async () => jsonResponse({ ok: true, status: 'reloading', before: '0.13.2', after: '0.13.3', bootId: 'boot-1' }, 202),
+  })
+  await timedOut.clickButton(timedOut.dictionaries.zh.updateAndReload)
+  assert.equal(timedOut.pendingTimers().length, 1)
+  timedOut.advanceClock(30000)
+  await timedOut.fireTimer(timedOut.pendingTimers()[0].id)
+  assert.equal(noticeOf(timedOut)?.props.role, 'alert')
+  assert.equal(noticeOf(timedOut)?.props.children, timedOut.dictionaries.zh.pluginReloadTimeout)
+  assert.deepEqual(timedOut.pendingTimers(), [])
+})
+
+test('reload polling checks restart-required / failed / reloading BEFORE bootId (F1)', async () => {
+  let reloads = 0
+  let currentBootId = 'boot-1'
+  let currentReloadStatus = null
+  const page = await mountSettings(serverState({ bootId: 'boot-1' }), {
+    useDictionary: true,
+    locale: 'zh',
+    location: { reload() { reloads += 1 } },
+    getResponse: async () => jsonResponse({ ...serverState({ bootId: currentBootId }), reloadStatus: currentReloadStatus }),
+    updateResponse: async () => jsonResponse({ ok: true, current: '0.13.2', latest: '0.13.3', hasUpdate: true, checkedAt: 1 }),
+    postResponse: async () => jsonResponse({ ok: true, status: 'reloading', before: '0.13.2', after: '0.13.3', bootId: 'boot-1' }, 202),
+  })
+  const zh = page.dictionaries.zh
+  await page.clickButton(zh.updateAndReload)
+  // Even when admin module already switched to boot-2, phase === 'reloading' keeps polling
+  currentBootId = 'boot-2'
+  currentReloadStatus = { phase: 'reloading' }
   await page.fireTimer(page.pendingTimers()[0].id)
   assert.equal(reloads, 0)
   assert.equal(page.pendingTimers().length, 1)
-  // The host restarted: a new bootId ends polling and reloads exactly once.
-  bootId = 'boot-2'
-  page.advanceClock(2500)
+
+  // Then restart-required arrives with boot-2 -> must NOT reload, must show the
+  // notice matching the reported reason
+  currentReloadStatus = { phase: 'restart-required', reason: 'package-moved' }
   await page.fireTimer(page.pendingTimers()[0].id)
-  assert.equal(reloads, 1)
-  assert.equal(noticeOf(page).props.children, zh.restartReconnecting)
+  assert.equal(reloads, 0)
   assert.deepEqual(page.pendingTimers(), [])
-  assert.equal(page.fetchCalls.filter((call) => call.method === 'GET' && call.url === CONFIG_URL).length, 2)
-  assert.equal(page.fetchCalls.filter((call) => call.method === 'GET' && call.url === MAINTENANCE_URL).length, 1)
+  assert.equal(findElement(page.tree, (node) => node.props?.className === 'cfr-update'), undefined)
+  assert.equal(noticeOf(page)?.props.role, 'alert')
+  assert.equal(noticeOf(page)?.props.children, zh.pluginRestartReasonPackageMoved)
+
+  // Failed status with boot-2 also wins over bootId and shows localized message
+  let failedStatus = null
+  const failedPage = await mountSettings(serverState({ bootId: 'boot-1' }), {
+    useDictionary: true,
+    locale: 'en',
+    location: { reload() { reloads += 1 } },
+    getResponse: async () => jsonResponse({ ...serverState({ bootId: 'boot-2' }), reloadStatus: failedStatus }),
+    updateResponse: async () => jsonResponse({ ok: true, current: '0.13.2', latest: '0.13.3', hasUpdate: true, checkedAt: 1 }),
+    postResponse: async () => jsonResponse({ ok: true, status: 'reloading', before: '0.13.2', after: '0.13.3', bootId: 'boot-1' }, 202),
+  })
+  await failedPage.clickButton(failedPage.dictionaries.en.updateAndReload)
+  failedStatus = { phase: 'failed', detail: '中文错误' }
+  await failedPage.fireTimer(failedPage.pendingTimers()[0].id)
+  assert.equal(reloads, 0)
+  assert.deepEqual(failedPage.pendingTimers(), [])
+  assert.equal(noticeOf(failedPage)?.props.role, 'alert')
+  assert.equal(noticeOf(failedPage)?.props.children, failedPage.dictionaries.en.pluginReloadFailed)
+  assert.doesNotMatch(noticeOf(failedPage)?.props.children, /[\u4e00-\u9fff]/)
 })
 
-test('update-and-restart sends the package name or all:true and polls with the update timeout', async () => {
-  let bootId = 'boot-1'
+test('a reloaded terminal state counts as success even when bootId never changes (R1)', async () => {
   let reloads = 0
-  const posts = []
-  const packages = [
-    maintenancePackage({ name: 'easydsh', version: '0.11.13', spec: 'github:chenpey/easysuite#main&path:/easydsh' }),
-    maintenancePackage({ name: 'my-notes', version: '0.2.0', spec: 'github:chenpey/easysuite#main&path:/my-notes' }),
-  ]
-  const page = await mountMaintenance(maintenanceState({ packages, bootId: 'boot-1' }), {
+  const page = await mountSettings(serverState({ bootId: 'boot-1' }), {
     useDictionary: true,
     locale: 'zh',
-    location: { reload: () => { reloads += 1 } },
-    postResponse: async (url, init) => {
-      assert.equal(url, RESTART_URL)
-      posts.push(JSON.parse(init.body))
-      return jsonResponse({ ok: true, status: 'updating', mode: 'update-and-restart', packages: ['easydsh'], bootId: 'boot-1', logFile: 'easydsh-restart.log' }, 202)
-    },
-    getResponse: async () => jsonResponse(serverState({ bootId })),
+    location: { reload() { reloads += 1 } },
+    // The release did not touch dist/admin.js, so the admin module kept boot-1;
+    // only the explicit reloaded phase tells the page that the update landed.
+    getResponse: async () => jsonResponse({ ...serverState({ bootId: 'boot-1' }), reloadStatus: { phase: 'reloaded', sourceBootId: 'boot-1' } }),
+    updateResponse: async () => jsonResponse({ ok: true, current: '0.13.2', latest: '0.13.3', hasUpdate: true, checkedAt: 1 }),
+    postResponse: async () => jsonResponse({ ok: true, status: 'reloading', before: '0.13.2', after: '0.13.3', bootId: 'boot-1' }, 202),
   })
   const zh = page.dictionaries.zh
-  await clickNode(page, buttonByLabel(page, `${zh.updateAndRestart} easydsh`))
-  assert.deepEqual(posts, [{ mode: 'update-and-restart', name: 'easydsh' }])
-  assert.equal(noticeOf(page).props.children, zh.restartUpdating)
+  await page.clickButton(zh.updateAndReload)
+  assert.equal(reloads, 0)
   assert.equal(page.pendingTimers().length, 1)
-  assert.equal(page.pendingTimers()[0].ms, 2500)
-  bootId = 'boot-2'
-  page.advanceClock(2500)
   await page.fireTimer(page.pendingTimers()[0].id)
+  assert.equal(reloads, 1, 'the page reloads once on the reloaded terminal state')
+  assert.equal(noticeOf(page)?.props.role, 'status')
+  assert.equal(noticeOf(page)?.props.children, zh.pluginReloaded)
+  assert.deepEqual(page.pendingTimers(), [], 'no poll timer survives the terminal state')
+})
+
+test('restart-required notices follow the host reason and fall back to the generic one (R2.2)', async () => {
+  const expected = {
+    'package-moved': 'pluginRestartReasonPackageMoved',
+    'module-comparison': 'pluginRestartReasonModuleComparison',
+    'no-hmr': 'pluginRestartReasonNoHmr',
+    'unmanaged-plugin': 'pluginRestartReasonUnmanagedPlugin',
+    'host-module': 'pluginRestartReasonHostModule',
+    'pending-modules': 'pluginRestartRequired',
+    'some-future-reason': 'pluginRestartRequired',
+  }
+  for (const [reason, key] of Object.entries(expected)) {
+    for (const locale of ['zh', 'en']) {
+      const page = await mountSettings(serverState({ bootId: 'boot-1' }), {
+        useDictionary: true,
+        locale,
+        getResponse: async () => jsonResponse({ ...serverState({ bootId: 'boot-1' }), reloadStatus: { phase: 'restart-required', reason } }),
+        updateResponse: async () => jsonResponse({ ok: true, current: '0.13.2', latest: '0.13.3', hasUpdate: true, checkedAt: 1 }),
+        postResponse: async () => jsonResponse({ ok: true, status: 'reloading', before: '0.13.2', after: '0.13.3', bootId: 'boot-1' }, 202),
+      })
+      const dict = page.dictionaries[locale]
+      await page.clickButton(dict.updateAndReload)
+      await page.fireTimer(page.pendingTimers()[0].id)
+      assert.equal(noticeOf(page)?.props.role, 'alert', `${locale}/${reason}`)
+      assert.equal(noticeOf(page)?.props.children, dict[key], `${locale}/${reason}`)
+      assert.deepEqual(page.pendingTimers(), [], `${locale}/${reason}`)
+    }
+  }
+  const { zh, en } = (await mountSettings(serverState(), { useDictionary: true, locale: 'zh' })).dictionaries
+  for (const key of ['pluginRestartReasonPackageMoved', 'pluginRestartReasonModuleComparison', 'pluginRestartReasonNoHmr', 'pluginRestartReasonUnmanagedPlugin', 'pluginRestartReasonHostModule']) {
+    assert.ok(zh[key]?.length > 0, `zh is missing ${key}`)
+    assert.ok(en[key]?.length > 0, `en is missing ${key}`)
+    assert.match(zh[key], /重启 DSH/, `zh.${key} must tell the user to restart DSH`)
+    assert.match(en[key], /Restart DSH/, `en.${key} must tell the user to restart DSH`)
+    assert.doesNotMatch(en[key], /[\u4e00-\u9fff]/, `en.${key} must stay English-only`)
+  }
+})
+
+test('reload polling tolerates transient 401/403 answers while keeping the overall budget (R2.3)', async () => {
+  const postReloading = async () => jsonResponse({ ok: true, status: 'reloading', before: '0.13.2', after: '0.13.3', bootId: 'boot-1' }, 202)
+  const updateResponse = async () => jsonResponse({ ok: true, current: '0.13.2', latest: '0.13.3', hasUpdate: true, checkedAt: 1 })
+
+  // Poll 1 answers 401, poll 2 answers 200 with the reloaded state -> success, never an auth notice.
+  let reloads = 0
+  let configGets = 0
+  const page = await mountSettings(serverState({ bootId: 'boot-1' }), {
+    useDictionary: true,
+    locale: 'zh',
+    location: { reload() { reloads += 1 } },
+    getResponse: async () => {
+      configGets += 1
+      if (configGets === 2) return jsonResponse({ ok: false, error: 'Unauthorized' }, 401)
+      return jsonResponse({ ...serverState({ bootId: 'boot-1' }), reloadStatus: { phase: 'reloaded', sourceBootId: 'boot-1' } })
+    },
+    updateResponse,
+    postResponse: postReloading,
+  })
+  const zh = page.dictionaries.zh
+  await page.clickButton(zh.updateAndReload)
+  assert.equal(page.pendingTimers().length, 1)
+  await page.fireTimer(page.pendingTimers()[0].id)
+  assert.equal(noticeOf(page)?.props.role, 'status')
+  assert.equal(noticeOf(page)?.props.children, zh.reloadingPlugin, 'a single 401 must not report an expired sign-in')
+  assert.equal(reloads, 0)
+  assert.equal(page.pendingTimers().length, 1, 'a transient 401 keeps polling')
+  await page.fireTimer(page.pendingTimers()[0].id)
+  assert.equal(noticeOf(page)?.props.children, zh.pluginReloaded)
   assert.equal(reloads, 1)
-  assert.equal(noticeOf(page).props.children, zh.restartReconnecting)
   assert.deepEqual(page.pendingTimers(), [])
 
-  // A package whose version is unreadable never appears in the 「全部更新」 confirm text.
-  const mixedPage = await mountMaintenance(maintenanceState({
-    bootId: 'boot-1',
-    packages: [
-      maintenancePackage({ name: 'easydsh' }),
-      maintenancePackage({ name: 'easy-broken', version: null, spec: 'github:chenpey/easysuite#main&path:/broken', updatable: false }),
-    ],
-  }), {
+  // A 200 in between resets the consecutive counter: 401, 401, 200, 401, 401, 200 still succeeds.
+  let reloads2 = 0
+  let gets2 = 0
+  const sequence = ['401', '401', 'reloading', '401', '401', 'reloaded']
+  const page2 = await mountSettings(serverState({ bootId: 'boot-1' }), {
     useDictionary: true,
     locale: 'zh',
-    postResponse: async () => jsonResponse({ ok: true, status: 'updating', mode: 'update-and-restart', packages: ['easydsh'], bootId: 'boot-1', logFile: 'easydsh-restart.log' }, 202),
-    getResponse: async () => jsonResponse(serverState({ bootId: 'boot-1' })),
-  })
-  await mixedPage.clickButton(zh.updateAllAndRestart)
-  assert.equal(mixedPage.confirmCalls[0], zh.updateAllConfirm.replace('{packages}', 'easydsh'))
-  assert.doesNotMatch(mixedPage.confirmCalls[0], /easy-broken/)
-
-  // 「全部更新并重启」 sends { mode, all: true } and confirms the package list.
-  const allPage = await mountMaintenance(maintenanceState({ packages, bootId: 'boot-1' }), {
-    useDictionary: true,
-    locale: 'zh',
-    postResponse: async (url, init) => {
-      posts.push(JSON.parse(init.body))
-      return jsonResponse({ ok: true, status: 'updating', mode: 'update-and-restart', packages: ['easydsh', 'my-notes'], bootId: 'boot-1', logFile: 'easydsh-restart.log' }, 202)
+    location: { reload() { reloads2 += 1 } },
+    getResponse: async () => {
+      gets2 += 1
+      if (gets2 === 1) return jsonResponse(serverState({ bootId: 'boot-1' }))
+      const step = sequence[gets2 - 2]
+      if (step === '401') return jsonResponse({ ok: false, error: 'Unauthorized' }, 401)
+      return jsonResponse({ ...serverState({ bootId: 'boot-1' }), reloadStatus: { phase: step, sourceBootId: 'boot-1' } })
     },
-    getResponse: async () => jsonResponse(serverState({ bootId: 'boot-1' })),
+    updateResponse,
+    postResponse: postReloading,
   })
-  await allPage.clickButton(zh.updateAllAndRestart)
-  assert.equal(allPage.confirmCalls[0], zh.updateAllConfirm.replace('{packages}', 'easydsh, my-notes'))
-  assert.deepEqual(posts[1], { mode: 'update-and-restart', all: true })
-  assert.equal(noticeOf(allPage).props.children, zh.restartUpdating)
-  assert.equal(allPage.pendingTimers().length, 1)
-  // While polling, re-entrant clicks neither confirm nor post again.
-  const postsBefore = allPage.fetchCalls.filter((call) => call.method === 'POST').length
-  const confirmsBefore = allPage.confirmCalls.length
-  for (const button of buttonsOf(allPage)) button.props.onClick()
-  await allPage.settle()
-  assert.equal(allPage.fetchCalls.filter((call) => call.method === 'POST').length, postsBefore)
-  assert.equal(allPage.confirmCalls.length, confirmsBefore)
-  assert.equal(allPage.pendingTimers().length, 1)
-  // Same boot: update polling keeps waiting well past the restart-only budget.
-  for (let index = 0; index < 20; index += 1) {
-    allPage.advanceClock(2500)
-    await allPage.fireTimer(allPage.pendingTimers()[0].id)
+  const zh2 = page2.dictionaries.zh
+  await page2.clickButton(zh2.updateAndReload)
+  for (let poll = 0; poll < sequence.length; poll += 1) {
+    assert.equal(page2.pendingTimers().length, 1, `poll ${poll + 1} must stay scheduled`)
+    await page2.fireTimer(page2.pendingTimers()[0].id)
   }
-  assert.equal(allPage.pendingTimers().length, 1, 'update-and-restart polling is still waiting at 50s')
+  assert.equal(noticeOf(page2)?.props.children, zh2.pluginReloaded)
+  assert.equal(reloads2, 1)
+  assert.deepEqual(page2.pendingTimers(), [])
+
+  // Auth retries never extend the 30s poll budget.
+  let unauthorized = false
+  const page3 = await mountSettings(serverState({ bootId: 'boot-1' }), {
+    useDictionary: true,
+    locale: 'zh',
+    getResponse: async () => (unauthorized
+      ? jsonResponse({ ok: false, error: 'Unauthorized' }, 401)
+      : jsonResponse(serverState({ bootId: 'boot-1' }))),
+    updateResponse,
+    postResponse: postReloading,
+  })
+  const zh3 = page3.dictionaries.zh
+  unauthorized = true
+  await page3.clickButton(zh3.updateAndReload)
+  await page3.fireTimer(page3.pendingTimers()[0].id)
+  assert.equal(noticeOf(page3)?.props.children, zh3.reloadingPlugin)
+  assert.equal(page3.pendingTimers().length, 1)
+  page3.advanceClock(30000)
+  await page3.fireTimer(page3.pendingTimers()[0].id)
+  assert.equal(noticeOf(page3)?.props.role, 'alert')
+  assert.equal(noticeOf(page3)?.props.children, zh3.pluginReloadTimeout)
+  assert.deepEqual(page3.pendingTimers(), [])
 })
 
-test('a failed helper phase stops polling at once and shows the localized reason', async () => {
-  for (const [code, expectedKey] of [
-    ['update-failed', 'restartFailed'],
-    ['pnpm-missing', 'restartFailed'],
-    ['automation-denied', 'restartFailedAutomation'],
-    ['quit-timeout', 'restartFailed'],
-    ['open-failed', 'restartFailed'],
-    ['busy-again', 'restartErrorDshBusy'],
-    ['unknown', 'restartFailed'],
-  ]) {
-    const page = await mountMaintenance(maintenanceState({ bootId: 'boot-1' }), {
-      useDictionary: true,
-      locale: 'zh',
-      postResponse: async () => jsonResponse({ ok: true, status: 'updating', mode: 'update-and-restart', packages: ['easydsh'], bootId: 'boot-1', logFile: 'easydsh-restart.log' }, 202),
-      getResponse: () => jsonResponse({ ...serverState({ bootId: 'boot-1' }), restart: { phase: 'failed', code } }),
-    })
-    const zh = page.dictionaries.zh
-    await page.clickButton(zh.updateAllAndRestart)
-    assert.equal(page.pendingTimers().length, 1, code)
-    page.advanceClock(2500)
+test('reload polling reports an expired sign-in only after three consecutive 401/403 answers (R2.3)', async () => {
+  let reloads = 0
+  let configGets = 0
+  const statuses = [401, 403, 401]
+  const page = await mountSettings(serverState({ bootId: 'boot-1' }), {
+    useDictionary: true,
+    locale: 'zh',
+    location: { reload() { reloads += 1 } },
+    getResponse: async () => {
+      configGets += 1
+      if (configGets === 1) return jsonResponse(serverState({ bootId: 'boot-1' }))
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, statuses[configGets - 2])
+    },
+    updateResponse: async () => jsonResponse({ ok: true, current: '0.13.2', latest: '0.13.3', hasUpdate: true, checkedAt: 1 }),
+    postResponse: async () => jsonResponse({ ok: true, status: 'reloading', before: '0.13.2', after: '0.13.3', bootId: 'boot-1' }, 202),
+  })
+  const zh = page.dictionaries.zh
+  await page.clickButton(zh.updateAndReload)
+  for (const attempt of [1, 2]) {
     await page.fireTimer(page.pendingTimers()[0].id)
-    assert.equal(page.pendingTimers().length, 0, code)
-    const expected = expectedKey === 'restartFailed' ? zh.restartFailed.replace('{code}', code) : zh[expectedKey]
-    assert.equal(noticeOf(page).props.children, expected, code)
-    if (code === 'busy-again') {
-      assert.match(String(noticeOf(page).props.children), /有正在运行的任务或定时提醒/)
-      assert.equal(String(noticeOf(page).props.children).includes('busy-again'), false, 'busy-again reuses the busy wording, never the raw code')
-    }
-    assert.equal(page.fetchCalls.filter((call) => call.method === 'GET' && call.url === CONFIG_URL).length, 1, code)
-    assert.deepEqual(buttonsOf(page).map((button) => button.props.disabled), [false, false, false], code)
+    assert.equal(noticeOf(page)?.props.children, zh.reloadingPlugin, `auth failure ${attempt} still retries`)
+    assert.equal(page.pendingTimers().length, 1, `auth failure ${attempt} still polls`)
   }
-})
-
-test('a persisted failed last restart is announced above the plugin list with the mapped reason', async () => {
-  for (const [code, reasonKey] of [
-    ['update-failed', 'update-failed'],
-    ['pnpm-missing', 'pnpm-missing'],
-    ['quit-timeout', 'quit-timeout'],
-    ['open-failed', 'open-failed'],
-    ['unknown', 'unknown'],
-    ['automation-denied', 'restartFailedAutomation'],
-    ['busy-again', 'restartErrorDshBusy'],
-    // An unrecognized host code stays a failure and collapses to `unknown`.
-    ['mystery-code', 'unknown'],
-  ]) {
-    const page = await mountMaintenance(maintenanceState({
-      lastRestart: { phase: 'failed', code, startedAt: 1_000, finishedAt: 2_000 },
-    }), { useDictionary: true, locale: 'zh' })
-    const zh = page.dictionaries.zh
-    const reason = Object.hasOwn(zh, reasonKey) ? zh[reasonKey] : reasonKey
-    const banner = findElement(page.tree, (node) => node.props?.id === 'cfr-last-restart')
-    assert.ok(banner, `${code} must show the persisted failure`)
-    assert.equal(banner.props.role, 'alert', code)
-    assert.equal(banner.props.className, 'cfr-notice cfr-notice-error', code)
-    assert.equal(banner.props.children, zh.restartLastFailed.replace('{reason}', reason), code)
-    assert.match(String(banner.props.children), /^上一次重启未完成（/, code)
-    assert.match(String(banner.props.children), /可重试，详情见 easydsh-restart\.log。$/, code)
-    if (code === 'busy-again') {
-      assert.match(String(banner.props.children), /有正在运行的任务或定时提醒/, 'busy-again reuses the busy wording')
-      assert.equal(String(banner.props.children).includes('busy-again'), false, 'busy-again never shows the raw code')
-    }
-    if (code === 'automation-denied') assert.match(String(banner.props.children), /系统设置 → 隐私与安全性 → 自动化/)
-    // The banner sits above the owned-plugin list and leaves the page usable.
-    const order = []
-    const collect = (node) => {
-      if (node === null || node === undefined || typeof node !== 'object') return
-      if (typeof node.type === 'function') return collect(node.type(node.props))
-      if (node.props?.id === 'cfr-last-restart') order.push('banner')
-      if (node.props?.className === 'cfr-packages') order.push('packages')
-      const children = node.props?.children
-      for (const child of Array.isArray(children) ? children : [children]) collect(child)
-    }
-    collect(page.tree)
-    assert.deepEqual(order, ['banner', 'packages'], code)
-    assert.equal(page.fetchCalls.filter((call) => call.method === 'GET' && call.url === MAINTENANCE_URL).length, 1, code)
-    const buttons = buttonsOf(page)
-    assert.deepEqual(buttons.map((button) => button.props.children), [
-      zh.restartOnly, zh.updateAndRestart, zh.updateAllAndRestart,
-    ], code)
-    assert.deepEqual(buttons.map((button) => button.props.disabled), [false, false, false], code)
-    assert.equal(findElement(page.tree, (node) => node.props?.id === 'cfr-maintenance-hint').props.children, zh.maintenanceHint, code)
-  }
-  const english = await mountMaintenance(maintenanceState({
-    lastRestart: { phase: 'failed', code: 'open-failed', startedAt: 1_000, finishedAt: 2_000 },
-  }), { useDictionary: true, locale: 'en' })
-  const en = english.dictionaries.en
-  const enBanner = findElement(english.tree, (node) => node.props?.id === 'cfr-last-restart')
-  assert.ok(enBanner, 'the English page shows the persisted failure too')
-  assert.equal(enBanner.props.children, en.restartLastFailed.replace('{reason}', 'open-failed'))
-  assert.match(String(enBanner.props.children), /^The last restart did not finish \(open-failed\)/)
-  assert.match(String(enBanner.props.children), /easydsh-restart\.log/)
-  assert.equal(findElement(english.tree, (node) => node.props?.role === 'alert'), enBanner)
-})
-
-test('a finished, absent or malformed last restart shows no banner and keeps the page working', async () => {
-  const quiet = [
-    null,
-    { phase: 'done', code: 'unknown', startedAt: 1, finishedAt: 2 },
-    // Malformed history is treated as "no history" instead of failing the page.
-    'failed',
-    [],
-    {},
-    { phase: 'failed' },
-    { phase: 'failed', startedAt: '1' },
-    { phase: 'exploded', code: 'open-failed', startedAt: 1, finishedAt: 2 },
-    { phase: 2, code: 'open-failed', startedAt: 1, finishedAt: 2 },
-  ]
-  for (const lastRestart of quiet) {
-    const label = JSON.stringify(lastRestart) ?? String(lastRestart)
-    const page = await mountMaintenance({ ...maintenanceState(), lastRestart }, { useDictionary: true, locale: 'zh' })
-    const zh = page.dictionaries.zh
-    assert.equal(findElement(page.tree, (node) => node.props?.id === 'cfr-last-restart'), undefined, label)
-    assert.equal(findElement(page.tree, (node) => node.props?.role === 'alert'), undefined, label)
-    assert.equal(page.fetchCalls.filter((call) => call.method === 'GET' && call.url === MAINTENANCE_URL).length, 1, label)
-    const buttons = buttonsOf(page)
-    assert.deepEqual(buttons.map((button) => button.props.children), [
-      zh.restartOnly, zh.updateAndRestart, zh.updateAllAndRestart,
-    ], label)
-    assert.deepEqual(buttons.map((button) => button.props.disabled), [false, false, false], label)
-    assert.equal(findElement(page.tree, (node) => node.props?.id === 'cfr-maintenance-hint').props.children, zh.maintenanceHint, label)
-    assert.ok(findElement(page.tree, (node) => node.props?.className === 'cfr-packages'), label)
-  }
-  // A host that predates the field omits `lastRestart` entirely.
-  const withoutField = maintenanceState()
-  delete withoutField.lastRestart
-  const bare = await mountMaintenance(withoutField, { useDictionary: true, locale: 'zh' })
-  assert.equal(findElement(bare.tree, (node) => node.props?.id === 'cfr-last-restart'), undefined)
-
-  // A missing finish time means the previous restart never ended.
-  const interrupted = await mountMaintenance({
-    ...maintenanceState(),
-    lastRestart: { phase: 'updating', startedAt: 1 },
-  }, { useDictionary: true, locale: 'zh' })
-  const zh = interrupted.dictionaries.zh
-  const banner = findElement(interrupted.tree, (node) => node.props?.id === 'cfr-last-restart')
-  assert.match(String(banner.props.children), /^上一次重启未完成（可能被中断）；可重试，详情见 easydsh-restart\.log。$/)
-  assert.equal(banner.props.role, 'alert')
-
-  // While a restart is already running here, its own notice is the only one.
-  const inFlight = await mountMaintenance({
-    ...maintenanceState({ restart: { phase: 'updating' } }),
-    lastRestart: { phase: 'restarting', startedAt: 1 },
-  }, { useDictionary: true, locale: 'zh' })
-  assert.equal(findElement(inFlight.tree, (node) => node.props?.id === 'cfr-last-restart'), undefined)
-})
-
-test('polling distinguishes the same-boot timeout from the total timeout', async () => {
-  const same = await mountMaintenance(maintenanceState({ bootId: 'boot-1' }), {
-    useDictionary: true,
-    locale: 'zh',
-    postResponse: async () => jsonResponse({ ok: true, status: 'restarting', mode: 'restart', packages: [], bootId: 'boot-1', logFile: 'easydsh-restart.log' }, 202),
-  })
-  await same.clickButton(same.dictionaries.zh.restartOnly)
-  let polls = 0
-  while (same.pendingTimers().length > 0) {
-    same.advanceClock(2500)
-    await same.fireTimer(same.pendingTimers()[0].id)
-    polls += 1
-    assert.ok(polls <= 120, 'same-boot polling must stop on its own')
-  }
-  assert.equal(polls, 64, '160s / 2.5s polls while the same boot keeps answering')
-  assert.equal(noticeOf(same).props.children, same.dictionaries.zh.restartSameBootTimeout)
-
-  const offline = await mountMaintenance(maintenanceState({ bootId: 'boot-1' }), {
-    useDictionary: true,
-    locale: 'zh',
-    getResponse: () => {
-      throw new Error('connection refused')
-    },
-    postResponse: async () => jsonResponse({ ok: true, status: 'updating', mode: 'update-and-restart', packages: ['easydsh'], bootId: 'boot-1', logFile: 'easydsh-restart.log' }, 202),
-  })
-  await offline.clickButton(offline.dictionaries.zh.updateAllAndRestart)
-  polls = 0
-  while (offline.pendingTimers().length > 0) {
-    offline.advanceClock(2500)
-    await offline.fireTimer(offline.pendingTimers()[0].id)
-    polls += 1
-    assert.ok(polls <= 200, 'total polling must stop on its own')
-  }
-  assert.equal(polls, 168, '420s / 2.5s polls when the host cannot be reached')
-  assert.equal(noticeOf(offline).props.children, offline.dictionaries.zh.restartTotalTimeout)
-})
-
-test('a single poll carries a 5s timeout and a timed-out poll keeps polling', async () => {
-  let polls = 0
-  const page = await mountMaintenance(maintenanceState({ bootId: 'boot-1' }), {
-    useDictionary: true,
-    locale: 'zh',
-    postResponse: async () => jsonResponse({ ok: true, status: 'restarting', mode: 'restart', packages: [], bootId: 'boot-1', logFile: 'easydsh-restart.log' }, 202),
-    getResponse: (url, init) => {
-      polls += 1
-      if (polls === 1) {
-        return new Promise((resolve, reject) => {
-          init.signal.addEventListener('abort', () => reject(Object.assign(new Error('The operation was aborted'), { name: 'AbortError' })))
-        })
-      }
-      return jsonResponse(serverState({ bootId: 'boot-2' }))
-    },
-  })
-  await page.clickButton(page.dictionaries.zh.restartOnly)
-  assert.equal(page.pendingTimers().length, 1)
-  assert.equal(page.pendingTimers()[0].ms, 2500)
-  page.advanceClock(2500)
   await page.fireTimer(page.pendingTimers()[0].id)
-  // The poll request is in flight: its own timeout timer is 5s.
-  assert.equal(polls, 1)
-  assert.equal(page.pendingTimers().length, 1)
-  assert.equal(page.pendingTimers()[0].ms, 5000)
-  page.advanceClock(5000)
-  await page.fireTimer(page.pendingTimers()[0].id)
-  // The aborted poll is a hiccup: polling reschedules and the next poll sees the new boot.
-  assert.equal(page.pendingTimers().length, 1)
-  assert.equal(page.pendingTimers()[0].ms, 2500)
-  assert.equal(noticeOf(page).props.children, page.dictionaries.zh.restartRestarting)
-  page.advanceClock(2500)
-  await page.fireTimer(page.pendingTimers()[0].id)
-  assert.equal(polls, 2)
-  assert.equal(noticeOf(page).props.children, page.dictionaries.zh.restartReconnecting)
-  assert.deepEqual(page.pendingTimers(), [])
+  assert.equal(noticeOf(page)?.props.role, 'alert')
+  assert.equal(noticeOf(page)?.props.children, zh.pluginUpdateAuthRequired)
+  assert.deepEqual(page.pendingTimers(), [], 'the third consecutive auth failure stops polling')
+  assert.equal(reloads, 0)
 })
 
-test('restart rejections map fixed server codes to localized notices and never poll', async () => {
-  const cases = [
-    ['invalid-mode', 400, 'restartErrorInvalidMode'],
-    ['invalid-package', 400, 'restartErrorInvalidPackage'],
-    ['unsupported-platform', 501, 'restartErrorPlatform'],
-    ['restart-in-progress', 409, 'restartErrorInProgress'],
-    ['dsh-busy', 409, 'restartErrorDshBusy'],
-    ['busy-unknown', 409, 'restartErrorBusyUnknown'],
-    ['update-unavailable', 503, 'restartErrorUpdateUnavailable'],
-    ['restart-spawn-failed', 500, 'restartErrorSpawnFailed'],
-  ]
-  for (const [code, status, key] of cases) {
-    const page = await mountMaintenance(maintenanceState(), {
-      useDictionary: true,
-      locale: 'zh',
-      postResponse: async () => jsonResponse({ ok: false, code, error: 'server raw detail' }, status),
-    })
-    const zh = page.dictionaries.zh
-    await page.clickButton(zh.updateAllAndRestart)
-    const notice = noticeOf(page)
-    assert.equal(notice.props.children, zh[key], code)
-    assert.equal(notice.props.role, 'alert', code)
-    assert.equal(String(notice.props.children).includes('server raw detail'), false, code)
-    assert.equal(page.pendingTimers().length, 0, code)
-    assert.equal(page.fetchCalls.filter((call) => call.method === 'GET' && call.url === CONFIG_URL).length, 0, code)
-    assert.deepEqual(buttonsOf(page).map((button) => button.props.disabled), [false, false, false], code)
-    const en = (await mountMaintenance(maintenanceState(), {
-      useDictionary: true,
-      locale: 'en',
-      postResponse: async () => jsonResponse({ ok: false, code, error: 'server raw detail' }, status),
-    }))
-    await en.clickButton(en.dictionaries.en.updateAllAndRestart)
-    assert.equal(noticeOf(en).props.children, en.dictionaries.en[key], code)
-  }
-  // Unknown codes fall back to the server message, then to the HTTP status.
-  const unknown = await mountMaintenance(maintenanceState(), {
+test('unmounting while waiting for plugin reload cancels the pending poll timer', async () => {
+  const page = await mountSettings(serverState({ bootId: 'boot-1' }), {
     useDictionary: true,
     locale: 'zh',
-    postResponse: async () => jsonResponse({ ok: false, code: 'unexpected-code', error: '  保留的说明  ' }, 500),
+    updateResponse: async () => jsonResponse({ ok: true, current: '0.13.2', latest: '0.13.3', hasUpdate: true, checkedAt: 1 }),
+    postResponse: async () => jsonResponse({ ok: true, status: 'reloading', before: '0.13.2', after: '0.13.3', bootId: 'boot-1' }, 202),
   })
-  await unknown.clickButton(unknown.dictionaries.zh.updateAllAndRestart)
-  assert.equal(noticeOf(unknown).props.children, '保留的说明')
-  assert.equal(unknown.pendingTimers().length, 0)
-  const nonJson = await mountMaintenance(maintenanceState(), {
-    useDictionary: true,
-    locale: 'zh',
-    postResponse: async () => nonJsonResponse(502),
-  })
-  await nonJson.clickButton(nonJson.dictionaries.zh.updateAllAndRestart)
-  assert.equal(noticeOf(nonJson).props.children, 'HTTP 502')
-  assert.equal(nonJson.pendingTimers().length, 0)
-})
-
-test('a 401 while polling or posting a restart stops and asks to sign in again', async () => {
-  let gets = 0
-  const page = await mountMaintenance(maintenanceState({ bootId: 'boot-1' }), {
-    useDictionary: true,
-    locale: 'zh',
-    getResponse: () => {
-      gets += 1
-      return jsonResponse({ ok: false, code: 'unauthorized', error: '登录已过期' }, 401)
-    },
-    postResponse: async () => jsonResponse({ ok: true, status: 'restarting', mode: 'restart', packages: [], bootId: 'boot-1', logFile: 'easydsh-restart.log' }, 202),
-  })
-  await page.clickButton(page.dictionaries.zh.restartOnly)
-  page.advanceClock(2500)
-  await page.fireTimer(page.pendingTimers()[0].id)
-  assert.equal(gets, 1)
-  assert.equal(page.pendingTimers().length, 0)
-  assert.equal(noticeOf(page).props.children, page.dictionaries.zh.restartAuthRequired)
-  assert.deepEqual(buttonsOf(page).map((button) => button.props.disabled), [false, false, false])
-
-  const postUnauthorized = await mountMaintenance(maintenanceState(), {
-    useDictionary: true,
-    locale: 'zh',
-    postResponse: async () => jsonResponse({ ok: false, code: 'unauthorized', error: '登录已过期' }, 401),
-  })
-  await postUnauthorized.clickButton(postUnauthorized.dictionaries.zh.restartOnly)
-  assert.equal(noticeOf(postUnauthorized).props.children, postUnauthorized.dictionaries.zh.restartAuthRequired)
-  assert.equal(postUnauthorized.pendingTimers().length, 0)
-})
-
-test('the restart POST carries a 15s timeout and a timed-out request recovers', async () => {
-  const page = await mountMaintenance(maintenanceState({ bootId: 'boot-1' }), {
-    useDictionary: true,
-    locale: 'zh',
-    postResponse: (url, init) => new Promise((resolve, reject) => {
-      init.signal.addEventListener('abort', () => reject(Object.assign(new Error('The operation was aborted'), { name: 'AbortError' })))
-    }),
-  })
-  const zh = page.dictionaries.zh
-  const restart = findElement(page.tree, (node) => node.type === 'button' && node.props.children === zh.restartOnly)
-  restart.props.onClick()
-  await page.settle()
+  await page.clickButton(page.dictionaries.zh.updateAndReload)
   assert.equal(page.pendingTimers().length, 1)
-  assert.equal(page.pendingTimers()[0].ms, 15000)
-  const post = page.fetchCalls.filter((call) => call.method === 'POST')[0]
-  assert.ok(post.signal, 'the restart POST carries an abort signal')
-  await page.fireTimer(page.pendingTimers()[0].id)
-  assert.equal(post.signal.aborted, true, 'the request signal is aborted on timeout')
-  assert.deepEqual(page.pendingTimers(), [])
-  assert.equal(noticeOf(page).props.children, zh.requestTimeout)
-  assert.equal(noticeOf(page).props.role, 'alert')
-  assert.deepEqual(buttonsOf(page).map((button) => button.props.disabled), [false, false, false])
-})
-
-test('unmounting cancels restart polling, pending requests and their timers', async () => {
-  const page = await mountMaintenance(maintenanceState({ bootId: 'boot-1' }), {
-    useDictionary: true,
-    locale: 'zh',
-    postResponse: async () => jsonResponse({ ok: true, status: 'restarting', mode: 'restart', packages: [], bootId: 'boot-1', logFile: 'easydsh-restart.log' }, 202),
-  })
-  const zh = page.dictionaries.zh
-  await page.clickButton(zh.restartOnly)
-  assert.equal(page.pendingTimers().length, 1)
-  assert.equal(page.pendingTimers()[0].ms, 2500)
-  const postsBefore = page.fetchCalls.filter((call) => call.method === 'POST').length
   page.unmount()
   assert.deepEqual(page.pendingTimers(), [])
-  assert.equal(page.fetchCalls.filter((call) => call.method === 'POST').length, postsBefore)
-
-  // A pending POST response arriving after unmount must not start polling or reload.
-  const pending = deferred()
-  const late = await mountMaintenance(maintenanceState({ bootId: 'boot-1' }), {
-    useDictionary: true,
-    locale: 'zh',
-    location: { reload: () => { throw new Error('must not reload after unmount') } },
-    postResponse: () => pending.promise,
-  })
-  const lateRestart = findElement(late.tree, (node) => node.type === 'button' && node.props.children === late.dictionaries.zh.restartOnly)
-  lateRestart.props.onClick()
-  await late.settle()
-  assert.equal(late.pendingTimers().length, 1)
-  assert.equal(late.pendingTimers()[0].ms, 15000)
-  late.unmount()
-  assert.deepEqual(late.pendingTimers(), [])
-  pending.resolve(jsonResponse({ ok: true, status: 'updating', mode: 'update-and-restart', packages: ['easydsh'], bootId: 'boot-1', logFile: 'easydsh-restart.log' }, 202))
-  await new Promise((resolve) => setTimeout(resolve, 0))
-  assert.deepEqual(late.pendingTimers(), [])
-
-  // Leaving while the maintenance list is still loading clears its timeout too.
-  const loadPending = deferred()
-  const loading = await mountMaintenance(maintenanceState(), {
-    useDictionary: true,
-    locale: 'zh',
-    maintenanceResponse: () => loadPending.promise,
-  })
-  assert.equal(loading.pendingTimers().length, 1)
-  assert.equal(loading.pendingTimers()[0].ms, 15000)
-  loading.unmount()
-  assert.deepEqual(loading.pendingTimers(), [])
-  loadPending.resolve(jsonResponse(maintenanceState()))
-  await new Promise((resolve) => setTimeout(resolve, 0))
-  assert.deepEqual(loading.pendingTimers(), [])
 })
 
 test('composer newline button inserts one newline through the composer shell and stays Web-only', async () => {
@@ -2782,7 +2117,7 @@ test('the session delete menu registers a session contribution and resolves visi
   const menu = await mountSessionMenu()
   assert.equal(menu.childPlugin.name, 'easydsh-session-delete-menu')
   assert.deepEqual([...menu.childPlugin.inject], ['contextMenus'])
-  assert.deepEqual(menu.registeredSlots.map((slot) => slot.name), ['plugins.bundle.config', 'settings.section', 'conversation.input.right'])
+  assert.deepEqual(menu.registeredSlots.map((slot) => slot.name), ['plugins.bundle.config', 'conversation.input.right'])
   assert.equal(menu.contribution.id, 'easydsh.session.delete')
   assert.equal(menu.contribution.target, 'session')
   assert.equal(menu.contribution.order, 700)

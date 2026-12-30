@@ -1,11 +1,14 @@
 import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { EventEmitter } from 'node:events'
+import { existsSync, readFileSync } from 'node:fs'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { pathToFileURL } from 'node:url'
 import {
   BOOT_ID,
+  apply,
   cleanupFromUi,
   getTokenState,
   handleApi,
@@ -16,25 +19,12 @@ import {
   provisionFromUi,
   saveConfig,
   sanitizeUiConfig,
+  defaultUpdateState,
+  updatePluginFromUi,
 } from '../src/admin.js'
 import {
-  defaultRestartState,
-  listOwnedPackages,
   profileDirFromModuleFile,
-  readRestartSummary,
-  resolveHelperScript,
   resolveProfileDir,
-  sanitizeRestartStatus,
-  sanitizeRestartSummary,
-} from '../src/restart-control.js'
-import {
-  buildRestartStatus,
-  buildRestartSummary,
-  readRestartBusyMarker,
-  RESTART_BUSY_FILENAME,
-  RESTART_LAST_FILENAME,
-  writeRestartStatus,
-  writeRestartSummary,
 } from '../scripts/lifecycle-core.mjs'
 function apiResponse() {
   return {
@@ -306,1352 +296,685 @@ test('the session delete API maps workspace and host failures to fixed status co
   }
 })
 
-// --- plugin update & restart API ---------------------------------------------
 
-const RESTART_FIXTURE_ROOT = await mkdtemp(join(tmpdir(), 'easydsh-restart-api-'))
-after(() => rm(RESTART_FIXTURE_ROOT, { recursive: true, force: true }))
+// --- plugin update & HMR hot-reload API --------------------------------------
 
-const RUNTIME_NODE = join(RESTART_FIXTURE_ROOT, 'App', 'Contents', 'Resources', 'runtime', 'bin', 'node')
-const DESKTOP_APP = join(RESTART_FIXTURE_ROOT, 'App', 'Contents', 'MacOS', 'DeepSeek Harness')
-const RUNTIME_PNPM = join(RESTART_FIXTURE_ROOT, 'App', 'Contents', 'Resources', 'runtime', 'primary-runtime', 'dependencies', 'pnpm', 'bin', 'pnpm.mjs')
+const UPDATE_FIXTURE_ROOT = await mkdtemp(join(tmpdir(), 'easydsh-update-api-'))
+after(() => rm(UPDATE_FIXTURE_ROOT, { recursive: true, force: true }))
+
+const RUNTIME_PNPM = join(UPDATE_FIXTURE_ROOT, 'App', 'Contents', 'Resources', 'runtime', 'primary-runtime', 'dependencies', 'pnpm', 'bin', 'pnpm.mjs')
 await mkdir(dirname(RUNTIME_PNPM), { recursive: true })
 await writeFile(RUNTIME_PNPM, '// bundled pnpm entry fixture\n')
 
-let restartProfileSeq = 0
-async function makeProfile({ helper = true, dependencies, version = '0.11.13' } = {}) {
-  restartProfileSeq += 1
-  const dir = join(RESTART_FIXTURE_ROOT, `profile-${restartProfileSeq}`)
-  await mkdir(join(dir, 'node_modules', 'easydsh', 'scripts'), { recursive: true })
+let profileSeq = 0
+async function makeProfile({ version = '0.13.2' } = {}) {
+  profileSeq += 1
+  const dir = join(UPDATE_FIXTURE_ROOT, `profile-${profileSeq}`)
+  await mkdir(join(dir, 'node_modules', 'easydsh'), { recursive: true })
   await writeFile(join(dir, 'package.json'), JSON.stringify({
     name: 'dsh-profile-desktop',
     private: true,
     dsh: { profile: { bundles: ['easydsh'] } },
-    dependencies: dependencies ?? { easydsh: 'github:chenpey/easysuite#main&path:/easydsh' },
+    dependencies: { easydsh: 'github:chenpey/easysuite#main&path:/easydsh' },
   }))
-  if (helper) {
-    await writeFile(join(dir, 'node_modules', 'easydsh', 'scripts', 'easydsh-restart.mjs'), '#!/usr/bin/env node\n')
-  }
   if (version !== null) {
     await writeFile(join(dir, 'node_modules', 'easydsh', 'package.json'), JSON.stringify({ name: 'easydsh', version }))
   }
   return dir
 }
 
-function fakeSpawn() {
-  const calls = []
-  const children = []
-  const spawn = (file, args, options) => {
-    calls.push({ file, args, options })
-    const child = {
-      unrefed: false,
-      exitHandler: null,
-      errorHandler: null,
-      unref() { this.unrefed = true },
-      once(event, handler) {
-        if (event === 'exit') this.exitHandler = handler
-        return this
+function makeHmrCtx({ hmr, logger, entries, credentials } = {}) {
+  const warnings = []
+  const resolvedHmr = hmr === undefined
+    ? {
+      calls: [],
+      async runExclusive(fn) {
+        this.calls.push('runExclusive:start')
+        const result = await fn()
+        this.calls.push('runExclusive:end')
+        return result
       },
-      on(event, handler) {
-        if (event === 'error') this.errorHandler = handler
-        return this
+      async reconcileProfile() {
+        this.calls.push('reconcileProfile')
       },
     }
-    children.push(child)
-    return child
-  }
-  return { spawn, calls, children }
-}
-
-function restartRequest({ body, mode, method = 'POST', headers = { 'content-type': 'application/json' }, rawBody } = {}) {
-  const payload = body !== undefined ? body : mode === undefined ? undefined : { mode }
-  const text = rawBody !== undefined ? rawBody : payload === undefined ? undefined : JSON.stringify(payload)
-  const chunks = text === undefined ? [] : [Buffer.from(text)]
-  return {
-    url: '/easydsh/api/restart',
-    method,
-    headers,
-    async *[Symbol.asyncIterator]() { for (const chunk of chunks) yield chunk },
-  }
-}
-
-function maintenanceRequest({ method = 'GET', headers = { host: '127.0.0.1:3080' } } = {}) {
-  return { url: '/easydsh/api/maintenance', method, headers }
-}
-
-function configGetRequest(headers = { host: '127.0.0.1:3080' }) {
-  return { url: '/easydsh/api/config', method: 'GET', headers }
-}
-
-function freshRestartState() {
-  return { inFlight: false, lockExpiresAt: 0, cooldownUntil: 0, token: 0 }
-}
-
-function restartProbeContext({
-  agents = [],
-  jobs = () => [],
-  waterfall = async () => [],
-  hasAgents = true,
-  hasJobs = true,
-  hasWaterfall = true,
-} = {}) {
-  const warnings = []
+    : hmr
   const ctx = {
-    get(name) {
-      if (name === 'agents') return hasAgents ? { list: () => (typeof agents === 'function' ? agents() : agents) } : undefined
-      if (name === 'jobs') return hasJobs ? { list: (scope) => (typeof jobs === 'function' ? jobs(scope) : jobs) } : undefined
-      return undefined
+    get: (name) => (name === 'hmr' ? resolvedHmr : undefined),
+    logger: logger ?? { warn: (...args) => warnings.push(args) },
+    configEditor: {
+      entries: () => entries ?? [{ options: { id: 'easydsh' }, config: { enabled: false } }],
+      editRow: async () => {},
     },
-    ...(hasWaterfall ? { waterfall: (...args) => waterfall(...args) } : {}),
-    logger: { warn(...args) { warnings.push(args) } },
-  }
-  return { ctx, warnings }
-}
-
-function configStateContext() {
-  const config = {
-    enabled: false,
-    publicHostname: 'dsh.example.com',
-    teamDomain: '',
-    audience: '',
-    allowedIdentities: [],
-    clockSkewSeconds: 30,
-  }
-  const mainEntry = {
-    options: { id: 'easydsh', name: 'easydsh', config: { ...config } },
-    fiber: { state: 2, config: { ...config }, effectiveConfig: { ...config } },
-  }
-  return {
-    configEditor: { entries: () => [mainEntry] },
-    credentials: { async describe() { return { configured: false } } },
+    credentials: credentials ?? {
+      describe: async () => ({ configured: false }),
+      resolve: async () => undefined,
+      set: async () => {},
+      unset: async () => {},
+    },
     webServer: { getOrigin: () => 'http://127.0.0.1:3080' },
   }
+  return { ctx, hmr: resolvedHmr, warnings }
 }
 
-const LOCAL_HEADERS = { 'content-type': 'application/json', host: '127.0.0.1:3080' }
-const REMOTE_HEADERS = {
-  'content-type': 'application/json',
-  host: 'dsh.example.com',
-  'cf-ray': 'abc123',
-  'cf-access-jwt-assertion': 'jwt-token',
+function emitterResponse() {
+  const res = new EventEmitter()
+  res.headersSent = false
+  res.destroyed = false
+  res.writeHead = (status, headers) => { res.status = status; res.headers = headers }
+  res.end = (text) => { res.body = text; res.headersSent = true }
+  return res
 }
 
-test('POST /restart accepts local and remote Cloudflare owners and starts the detached helper', async () => {
-  for (const mode of ['restart', 'update-and-restart']) {
-    for (const headers of [LOCAL_HEADERS, REMOTE_HEADERS]) {
-      const profileDir = await makeProfile()
-      const { spawn, calls, children } = fakeSpawn()
-      const state = freshRestartState()
-      const res = apiResponse()
-      const body = mode === 'restart' ? { mode } : { mode, name: 'easydsh' }
-      const expectedPackages = mode === 'restart' ? [] : ['easydsh']
-      await handleApi(restartProbeContext().ctx, restartRequest({ body, headers }), res, OWNER_PEER, {
-        platform: 'darwin',
-        state,
-        now: () => 5000,
-        profileDir,
-        spawn,
-        env: { PATH: '/usr/bin', CLOUDFLARE_API_TOKEN: '{{SECRET_9xq2m4aa}}', TUNNEL_TOKEN: '{{SECRET_z3k8v1bb}}' },
-        execPath: RUNTIME_NODE,
-      })
-      assert.equal(res.status, 202, `${mode} ${JSON.stringify(headers)}`)
-      const payload = JSON.parse(res.body)
-      assert.deepEqual(payload, {
-        ok: true,
-        status: mode === 'update-and-restart' ? 'updating' : 'restarting',
-        mode,
-        packages: expectedPackages,
-        bootId: BOOT_ID,
-        logFile: 'easydsh-restart.log',
-      })
-      assert.equal(calls.length, 1)
-      const call = calls[0]
-      assert.equal(call.file, RUNTIME_NODE)
-      assert.deepEqual(call.args, [join(profileDir, 'node_modules', 'easydsh', 'scripts', 'easydsh-restart.mjs')])
-      assert.equal(call.options.cwd, profileDir)
-      assert.equal(call.options.detached, true)
-      assert.equal(call.options.stdio[0], 'ignore')
-      assert.equal(typeof call.options.stdio[1], 'number')
-      assert.equal(call.options.stdio[2], call.options.stdio[1])
-      assert.equal(call.options.env.ELECTRON_RUN_AS_NODE, '1')
-      assert.equal(call.options.env.EASYDSH_RESTART_MODE, mode)
-      assert.equal(call.options.env.EASYDSH_RESTART_PACKAGES, expectedPackages.join(','))
-      assert.equal(call.options.env.EASYDSH_RESTART_BOOT_ID, BOOT_ID)
-      assert.equal(call.options.env.EASYDSH_RESTART_PID, String(process.ppid))
-      assert.equal(call.options.env.PATH, '/usr/bin')
-      assert.equal(Object.keys(call.options.env).some((key) => /^(?:TUNNEL_|CLOUDFLARE_)/i.test(key)), false)
-      assert.equal(children[0].unrefed, true)
-      assert.equal(typeof children[0].exitHandler, 'function')
-      assert.equal(state.inFlight, true)
-      assert.equal(state.cooldownUntil, 5000 + 15_000)
-      const statusPath = join(profileDir, 'easydsh-restart-status.json')
-      assert.deepEqual(JSON.parse(await readFile(statusPath, 'utf8')), {
-        bootId: BOOT_ID,
-        phase: mode === 'update-and-restart' ? 'updating' : 'restarting',
-        startedAt: 5000,
-      })
-      assert.equal((await stat(statusPath)).mode & 0o777, 0o600)
-      const logPath = join(profileDir, 'easydsh-restart.log')
-      const logText = await readFile(logPath, 'utf8')
-      assert.match(logText, new RegExp(`mode=${mode}`))
-      assert.match(logText, new RegExp(`bootId=${BOOT_ID}`))
-      assert.equal(logText.includes(profileDir), false, 'the log never records absolute paths')
-      assert.equal((await stat(logPath)).mode & 0o777, 0o600)
-      assert.equal(res.body.includes(profileDir), false)
-    }
-  }
-})
-
-test('POST /restart accepts macOS, Windows and Linux and passes this app PID to the helper', async () => {
-  const baseEnv = { PATH: '/usr/bin', EASYDSH_RESTART_PID: 'inherited-should-be-replaced', DSH_DESKTOP_NODE_EXECUTABLE: DESKTOP_APP }
-  for (const scenario of [
-    { label: 'darwin default pid', platform: 'darwin', appPid: undefined, expected: String(process.ppid) },
-    { label: 'win32 injected number pid', platform: 'win32', appPid: 4321, expected: '4321' },
-    { label: 'linux injected string pid', platform: 'linux', appPid: '8765', expected: '8765' },
+test('removed legacy maintenance/restart/package-updates routes return 404', async () => {
+  const { ctx } = makeHmrCtx()
+  for (const [method, url] of [
+    ['GET', '/easydsh/api/maintenance'],
+    ['POST', '/easydsh/api/restart'],
+    ['GET', '/easydsh/api/package-updates'],
   ]) {
-    const profileDir = await makeProfile()
-    const { spawn, calls } = fakeSpawn()
-    const state = freshRestartState()
     const res = apiResponse()
-    await handleApi(restartProbeContext().ctx, restartRequest({ mode: 'restart' }), res, OWNER_PEER, {
-      platform: scenario.platform,
-      state,
-      now: () => 5000,
-      profileDir,
-      spawn,
-      env: baseEnv,
-      execPath: RUNTIME_NODE,
-      ...(scenario.appPid === undefined ? {} : { appPid: scenario.appPid }),
-    })
-    assert.equal(res.status, 202, scenario.label)
-    assert.equal(JSON.parse(res.body).status, 'restarting', scenario.label)
-    assert.equal(calls.length, 1, scenario.label)
-    assert.equal(calls[0].options.detached, true, scenario.label)
-    assert.equal(calls[0].options.env.EASYDSH_RESTART_PID, scenario.expected, scenario.label)
-    assert.equal(calls[0].options.env.ELECTRON_RUN_AS_NODE, '1', scenario.label)
+    await handleApi(ctx, { method, url, headers: {} }, res, { principal: { kind: 'owner' } })
+    assert.equal(res.status, 404, `${method} ${url}`)
+    assert.equal(JSON.parse(res.body).code, 'not-found')
   }
 })
 
-test('POST /restart injects EASYDSH_RESTART_APP only for a desktop app executable', async () => {
-  const scenarios = [
-    { label: 'desktop override', env: { PATH: '/usr/bin', DSH_DESKTOP_NODE_EXECUTABLE: DESKTOP_APP }, execPath: RUNTIME_NODE, spawnFile: DESKTOP_APP, app: DESKTOP_APP, status: 202 },
-    { label: 'node override falls back to execPath', env: { PATH: '/usr/bin', DSH_DESKTOP_NODE_EXECUTABLE: RUNTIME_NODE }, execPath: DESKTOP_APP, spawnFile: RUNTIME_NODE, app: DESKTOP_APP, status: 202 },
-    { label: 'desktop execPath', env: { PATH: '/usr/bin' }, execPath: DESKTOP_APP, spawnFile: DESKTOP_APP, app: DESKTOP_APP, status: 202 },
-    { label: 'node runtime only', env: { PATH: '/usr/bin', DSH_DESKTOP_NODE_EXECUTABLE: RUNTIME_NODE }, execPath: RUNTIME_NODE, app: undefined, status: 500 },
-    { label: 'no executable', env: { PATH: '/usr/bin' }, execPath: RUNTIME_NODE, app: undefined, status: 500 },
-  ]
-  for (const scenario of scenarios) {
-    const profileDir = await makeProfile()
-    const { spawn, calls } = fakeSpawn()
-    const res = apiResponse()
-    await handleApi(restartProbeContext().ctx, restartRequest({ mode: 'restart' }), res, OWNER_PEER, {
-      platform: 'linux',
-      state: freshRestartState(),
-      now: () => 5000,
-      profileDir,
-      spawn,
-      env: scenario.env,
-      execPath: scenario.execPath,
-    })
-    assert.equal(res.status, scenario.status, scenario.label)
-    if (scenario.status !== 202) {
-      // Without a desktop executable the host refuses before quitting anything.
-      assert.equal(JSON.parse(res.body).code, 'restart-spawn-failed', scenario.label)
-      assert.equal(calls.length, 0, scenario.label)
-      continue
-    }
-    assert.equal(calls.length, 1, scenario.label)
-    assert.equal(calls[0].file, scenario.spawnFile, scenario.label)
-    const helperEnv = calls[0].options.env
-    if (scenario.app === undefined) {
-      assert.equal(Object.hasOwn(helperEnv, 'EASYDSH_RESTART_APP'), false, scenario.label)
-    } else {
-      assert.equal(helperEnv.EASYDSH_RESTART_APP, scenario.app, scenario.label)
-    }
-  }
-})
-
-test('POST /restart writes the busy marker before spawn and refreshes it while the lock is held', async (t) => {
-  t.mock.timers.enable({ apis: ['setInterval'] })
-  const profileDir = await makeProfile()
-  const { spawn, children } = fakeSpawn()
-  const state = freshRestartState()
-  let clock = 5000
-  let agents = []
-  const { ctx, warnings } = restartProbeContext()
-  ctx.get = (name) => {
-    if (name === 'agents') return { list: () => agents }
-    if (name === 'jobs') return { list: () => [] }
-    return undefined
-  }
+test('GET /easydsh/api/config returns bootId without legacy restart fields', async () => {
+  const { ctx } = makeHmrCtx()
   const res = apiResponse()
-  await handleApi(ctx, restartRequest({ mode: 'restart' }), res, OWNER_PEER, {
-    platform: 'darwin',
+  await handleApi(ctx, { method: 'GET', url: '/easydsh/api/config', headers: {} }, res, { principal: { kind: 'owner' } })
+  assert.equal(res.status, 200)
+  const payload = JSON.parse(res.body)
+  assert.equal(payload.ok, true)
+  assert.equal(payload.bootId, BOOT_ID)
+  assert.equal('canRestart' in payload, false)
+  assert.equal('platformCanRestart' in payload, false)
+  assert.equal('restart' in payload, false)
+})
+
+test('POST /easydsh/api/update updates plugin, flushes 202, and runs hmr.runExclusive(() => hmr.reconcileProfile()) on finish', async () => {
+  const profileDir = await makeProfile({ version: '0.13.2' })
+  const { ctx, hmr } = makeHmrCtx()
+  const res = emitterResponse()
+  const state = { inFlight: false }
+  const runCalls = []
+
+  await handleApi(ctx, { method: 'POST', url: '/easydsh/api/update', headers: {} }, res, { principal: { kind: 'owner' } }, {
     state,
-    now: () => clock,
     profileDir,
-    spawn,
-    env: { PATH: '/usr/bin' },
-    execPath: RUNTIME_NODE,
+    pnpm: RUNTIME_PNPM,
+    reloadDelayMs: 5000,
+    runUpdate: async (opts) => {
+      runCalls.push(opts)
+      return { ok: true, before: '0.13.2', after: '0.13.3' }
+    },
   })
+
   assert.equal(res.status, 202)
-  const markerPath = join(profileDir, RESTART_BUSY_FILENAME)
-  const initial = JSON.parse(await readFile(markerPath, 'utf8'))
-  assert.deepEqual(initial, { bootId: BOOT_ID, state: 'idle', at: 5000 }, 'written before the helper is spawned')
-  assert.equal((await stat(markerPath)).mode & 0o777, 0o600)
-  assert.equal((await readFile(markerPath, 'utf8')).includes(profileDir), false, 'the marker carries no paths')
-
-  // While the lock is held the marker follows the busy probe every 5 seconds.
-  agents = [{ id: 's1', status: 'running', inbox: { nextTurn: [], nextStep: [] } }]
-  clock = 8000
-  t.mock.timers.tick(5000)
-  await new Promise((resolve) => setImmediate(resolve))
-  assert.deepEqual(JSON.parse(await readFile(markerPath, 'utf8')), { bootId: BOOT_ID, state: 'busy', at: 8000 })
-
-  // A probe that cannot tell is recorded as unknown, never as idle.
-  agents = [{ id: 's1', status: 'idle' }]
-  clock = 13_000
-  t.mock.timers.tick(5000)
-  await new Promise((resolve) => setImmediate(resolve))
-  assert.deepEqual(JSON.parse(await readFile(markerPath, 'utf8')), { bootId: BOOT_ID, state: 'unknown', at: 13_000 })
-
-  // The helper exiting clears the interval: the marker stops changing.
-  agents = []
-  clock = 18_000
-  children[0].exitHandler(0, null)
-  t.mock.timers.tick(5000)
-  await new Promise((resolve) => setImmediate(resolve))
-  assert.deepEqual(JSON.parse(await readFile(markerPath, 'utf8')), { bootId: BOOT_ID, state: 'unknown', at: 13_000 })
-  assert.equal(warnings.length, 0)
-})
-
-test('POST /restart clears the busy watch on a helper error and on a failed spawn', async (t) => {
-  t.mock.timers.enable({ apis: ['setInterval'] })
-  // Helper error after spawn: the interval is cleared, the marker stops moving.
-  const errorProfile = await makeProfile()
-  const { spawn, children } = fakeSpawn()
-  let clock = 5000
-  const errored = apiResponse()
-  await handleApi(restartProbeContext().ctx, restartRequest({ mode: 'restart' }), errored, OWNER_PEER, {
-    platform: 'darwin',
-    state: freshRestartState(),
-    now: () => clock,
-    profileDir: errorProfile,
-    spawn,
-    env: {},
-    execPath: RUNTIME_NODE,
-  })
-  assert.equal(errored.status, 202)
-  children[0].errorHandler(new Error('spawn ENOENT'))
-  const markerPath = join(errorProfile, RESTART_BUSY_FILENAME)
-  const before = JSON.parse(await readFile(markerPath, 'utf8'))
-  clock = 9000
-  t.mock.timers.tick(5000)
-  await new Promise((resolve) => setImmediate(resolve))
-  assert.deepEqual(JSON.parse(await readFile(markerPath, 'utf8')), before)
-
-  // Spawn throws synchronously: no timer survives the rejected request.
-  const failedProfile = await makeProfile()
-  const failedState = freshRestartState()
-  const failed = apiResponse()
-  let failedClock = 5000
-  await handleApi(restartProbeContext().ctx, restartRequest({ mode: 'restart' }), failed, OWNER_PEER, {
-    platform: 'darwin',
-    state: failedState,
-    now: () => failedClock,
-    profileDir: failedProfile,
-    spawn: () => { throw new Error('spawn EACCES') },
-    env: {},
-    execPath: RUNTIME_NODE,
-  })
-  assert.equal(failed.status, 500)
-  assert.equal(failedState.inFlight, false)
-  const failedMarker = JSON.parse(await readFile(join(failedProfile, RESTART_BUSY_FILENAME), 'utf8'))
-  failedClock = 9000
-  t.mock.timers.tick(5000)
-  await new Promise((resolve) => setImmediate(resolve))
-  assert.deepEqual(JSON.parse(await readFile(join(failedProfile, RESTART_BUSY_FILENAME), 'utf8')), failedMarker, 'no interval is left behind')
-})
-
-test('a busy marker that cannot be written only warns and never blocks the restart', async () => {
-  const profileDir = await makeProfile()
-  // A directory in place of the marker file makes the atomic rename fail.
-  await mkdir(join(profileDir, RESTART_BUSY_FILENAME))
-  await writeFile(join(profileDir, RESTART_BUSY_FILENAME, 'occupied'), 'x')
-  const { spawn, calls, children } = fakeSpawn()
-  const state = freshRestartState()
-  const { ctx, warnings } = restartProbeContext()
-  const res = apiResponse()
-  await handleApi(ctx, restartRequest({ mode: 'restart' }), res, OWNER_PEER, {
-    platform: 'darwin',
-    state,
-    now: () => 5000,
-    profileDir,
-    spawn,
-    env: {},
-    execPath: RUNTIME_NODE,
-  })
-  assert.equal(res.status, 202)
-  assert.equal(calls.length, 1)
-  assert.equal(state.inFlight, true)
-  assert.equal(warnings.some((args) => String(args[0]).includes('无法写入重启忙状态标记')), true)
-  assert.equal(readRestartBusyMarker(profileDir), null, 'an unreadable marker makes the helper keep the current state')
-  assert.equal(JSON.parse(await readFile(join(profileDir, 'easydsh-restart-status.json'), 'utf8')).phase, 'restarting')
-  children[0].exitHandler()
-  assert.equal(state.inFlight, false)
-})
-
-test('Windows and Linux refuse before touching a running DSH without a desktop executable', async () => {
-  for (const platform of ['win32', 'linux']) {
-    const { spawn, calls } = fakeSpawn()
-    const state = freshRestartState()
-    const res = apiResponse()
-    await handleApi(restartProbeContext().ctx, restartRequest({ mode: 'restart' }), res, OWNER_PEER, {
-      platform,
-      state,
-      now: () => 1000,
-      profileDir: await makeProfile(),
-      spawn,
-      env: { PATH: '/usr/bin' },
-      execPath: RUNTIME_NODE,
-    })
-    assert.equal(res.status, 500, platform)
-    assert.equal(JSON.parse(res.body).code, 'restart-spawn-failed', platform)
-    assert.equal(calls.length, 0, `${platform} must not spawn the helper`)
-    assert.equal(state.inFlight, false, platform)
-    assert.equal(res.body.includes('node'), false, platform)
-  }
-})
-
-test('POST /restart keeps 501 unsupported-platform for other platforms with positive wording', async () => {
-  for (const platform of ['freebsd', 'sunos']) {
-    const profileDir = await makeProfile()
-    const { spawn, calls } = fakeSpawn()
-    const state = freshRestartState()
-    const res = apiResponse()
-    await handleApi(restartProbeContext().ctx, restartRequest({ mode: 'restart' }), res, OWNER_PEER, {
-      platform,
-      state,
-      now: () => 5000,
-      profileDir,
-      spawn,
-      env: {},
-      execPath: RUNTIME_NODE,
-    })
-    assert.equal(res.status, 501, platform)
-    const payload = JSON.parse(res.body)
-    assert.equal(payload.code, 'unsupported-platform', platform)
-    assert.match(payload.error, /macOS、Windows 与 Linux/, platform)
-    assert.doesNotMatch(payload.error, /不支持/, platform)
-    assert.equal(calls.length, 0, platform)
-    assert.equal(state.inFlight, false, platform)
-    assert.deepEqual(await readdir(profileDir), ['node_modules', 'package.json'], platform)
-  }
-})
-
-test('a helper that fails after the 202 reports failed and releases the lock', async () => {
-  const profileDir = await makeProfile()
-  const { spawn, children } = fakeSpawn()
-  const state = freshRestartState()
-  const res = apiResponse()
-  await handleApi(restartProbeContext().ctx, restartRequest({ mode: 'restart' }), res, OWNER_PEER, {
-    platform: 'darwin',
-    state,
-    now: () => 5000,
-    profileDir,
-    spawn,
-    env: { PATH: '/usr/bin' },
-    execPath: RUNTIME_NODE,
-  })
-  assert.equal(res.status, 202)
-  const statusPath = join(profileDir, 'easydsh-restart-status.json')
-  // A spawn `error` (ENOENT on the node binary) arrives asynchronously and must
-  // fail closed so the client stops polling instead of waiting 45 s.
-  children[0].errorHandler(new Error('spawn DeepSeek Harness ENOENT'))
-  assert.deepEqual(JSON.parse(await readFile(statusPath, 'utf8')), {
+  assert.deepEqual(JSON.parse(res.body), {
+    ok: true,
+    status: 'reloading',
+    before: '0.13.2',
+    after: '0.13.3',
     bootId: BOOT_ID,
-    phase: 'failed',
-    code: 'unknown',
-    startedAt: 5000,
-    finishedAt: 5000,
   })
+  assert.equal(runCalls.length, 1)
+  assert.equal(runCalls[0].cwd, profileDir)
+  assert.equal(runCalls[0].pnpmPath, RUNTIME_PNPM)
+  // HMR must wait until the response finishes flushing so the client gets bootId first.
+  assert.deepEqual(hmr.calls, [])
+  assert.equal(state.inFlight, true)
+
+  res.emit('finish')
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  assert.deepEqual(hmr.calls, ['runExclusive:start', 'reconcileProfile', 'runExclusive:end'])
   assert.equal(state.inFlight, false)
-  assert.equal(state.lockExpiresAt, 0)
-  assert.equal(state.cooldownUntil, 5000 + 15_000)
 })
 
-test('a non-zero helper exit never overwrites the helper\'s own failure code', async () => {
-  const profileDir = await makeProfile()
-  const { spawn, children } = fakeSpawn()
-  const state = freshRestartState()
-  const res = apiResponse()
-  await handleApi(restartProbeContext().ctx, restartRequest({ mode: 'restart' }), res, OWNER_PEER, {
-    platform: 'darwin',
+test('POST /easydsh/api/update returns 200 up-to-date and skips HMR when version is unchanged', async () => {
+  const profileDir = await makeProfile({ version: '0.13.2' })
+  const { ctx, hmr } = makeHmrCtx()
+  const res = emitterResponse()
+  const state = { inFlight: false }
+
+  await handleApi(ctx, { method: 'POST', url: '/easydsh/api/update', headers: {} }, res, { principal: { kind: 'owner' } }, {
     state,
-    now: () => 5000,
     profileDir,
-    spawn,
-    env: { PATH: '/usr/bin' },
-    execPath: RUNTIME_NODE,
+    pnpm: RUNTIME_PNPM,
+    runUpdate: async () => ({ ok: true, before: '0.13.2', after: '0.13.2' }),
   })
-  assert.equal(res.status, 202)
-  const statusPath = join(profileDir, 'easydsh-restart-status.json')
-  const helperReport = { bootId: BOOT_ID, phase: 'failed', code: 'automation-denied', startedAt: 5000, finishedAt: 9000 }
-  await writeFile(statusPath, JSON.stringify(helperReport))
-  children[0].exitHandler(1, null)
-  assert.deepEqual(JSON.parse(await readFile(statusPath, 'utf8')), helperReport)
+
+  assert.equal(res.status, 200)
+  assert.deepEqual(JSON.parse(res.body), {
+    ok: true,
+    status: 'up-to-date',
+    before: '0.13.2',
+    after: '0.13.2',
+    bootId: BOOT_ID,
+  })
+  res.emit('finish')
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  assert.deepEqual(hmr.calls, [])
   assert.equal(state.inFlight, false)
 })
 
-test('POST /restart validates owner, method, content type, mode and platform before any side effect', async () => {
+test('POST /easydsh/api/update validates owner, method, HMR service, profileDir, pnpm, and update errors', async () => {
   const profileDir = await makeProfile()
-  const scenarios = [
-    { label: 'share-viewer peer', peer: { principal: { kind: 'share-viewer' } }, request: restartRequest({ mode: 'restart' }), status: 403, code: 'owner-only' },
-    { label: 'missing peer', peer: undefined, request: restartRequest({ mode: 'restart' }), status: 403, code: 'owner-only' },
-    { label: 'GET method', request: restartRequest({ method: 'GET' }), status: 405, code: 'method-not-allowed', allow: 'POST' },
-    { label: 'non-JSON content type', request: restartRequest({ mode: 'restart', headers: { 'content-type': 'text/plain' } }), status: 415, code: 'unsupported-media-type' },
-    { label: 'empty body', request: restartRequest({}), status: 400, code: 'invalid-json' },
-    { label: 'malformed JSON body', request: restartRequest({ rawBody: '{' }), status: 400, code: 'invalid-json' },
-    { label: 'missing mode', request: restartRequest({ rawBody: '{}' }), status: 400, code: 'invalid-mode' },
-    { label: 'unknown mode', request: restartRequest({ mode: 'reboot' }), status: 400, code: 'invalid-mode' },
-    { label: 'non-string mode', request: restartRequest({ rawBody: JSON.stringify({ mode: 42 }) }), status: 400, code: 'invalid-mode' },
-    { label: 'freebsd platform', request: restartRequest({ mode: 'restart' }), platform: 'freebsd', status: 501, code: 'unsupported-platform', error: /macOS、Windows 与 Linux/ },
-    { label: 'sunos platform', request: restartRequest({ body: { mode: 'update-and-restart', all: true } }), platform: 'sunos', status: 501, code: 'unsupported-platform', error: /macOS、Windows 与 Linux/ },
-  ]
-  for (const scenario of scenarios) {
-    const { spawn, calls } = fakeSpawn()
-    const res = apiResponse()
-    const peer = Object.hasOwn(scenario, 'peer') ? scenario.peer : OWNER_PEER
-    await handleApi(restartProbeContext().ctx, scenario.request, res, peer, {
-      platform: scenario.platform ?? 'darwin',
-      state: freshRestartState(),
-      now: () => 1000,
-      profileDir,
-      spawn,
-      env: {},
-      execPath: RUNTIME_NODE,
-    })
-    assert.equal(res.status, scenario.status, scenario.label)
-    const payload = JSON.parse(res.body)
-    assert.equal(payload.ok, false, scenario.label)
-    assert.equal(payload.code, scenario.code, scenario.label)
-    if (scenario.error !== undefined) {
-      assert.match(payload.error, scenario.error, scenario.label)
-      assert.doesNotMatch(payload.error, /不支持/, scenario.label)
-    }
-    if (scenario.allow !== undefined) assert.equal(res.headers.allow, scenario.allow, scenario.label)
-    assert.equal(calls.length, 0, `${scenario.label} must not spawn the helper`)
-    assert.equal(res.body.includes(profileDir), false, scenario.label)
-  }
-  const files = await readdir(profileDir)
-  assert.deepEqual(files.sort(), ['node_modules', 'package.json'], 'rejected requests write no log or status file')
-})
+  const { ctx } = makeHmrCtx()
 
-test('POST /restart fails closed with 409 dsh-busy or busy-unknown when a Mac quit dialog could block', async () => {
-  const busyCases = [
-    { label: 'running agent', setup: { agents: [{ id: 's1', status: 'running', inbox: { nextTurn: [], nextStep: [] } }] } },
-    { label: 'queued nextTurn', setup: { agents: [{ id: 's1', status: 'idle', inbox: { nextTurn: ['hello'], nextStep: [] } }] } },
-    { label: 'queued nextStep', setup: { agents: [{ id: 's1', status: 'idle', inbox: { nextTurn: [], nextStep: ['tool'] } }] } },
-    { label: 'global running job', setup: { jobs: (scope) => (scope === undefined ? [{ status: 'running' }] : []) } },
-    {
-      label: 'agent stopping job',
-      setup: {
-        agents: [{ id: 's1', status: 'idle', inbox: { nextTurn: [], nextStep: [] } }],
-        jobs: (scope) => (scope === 's1' ? [{ status: 'stopping' }] : []),
-      },
-    },
-    {
-      label: 'schedule reminder',
-      setup: {
-        agents: [{ id: 's1', status: 'idle', inbox: { nextTurn: [], nextStep: [] } }],
-        waterfall: async () => [{ kind: 'schedule' }],
-      },
-    },
-  ]
-  for (const scenario of busyCases) {
-    const profileDir = await makeProfile()
-    const { spawn, calls } = fakeSpawn()
-    const state = freshRestartState()
-    const res = apiResponse()
-    await handleApi(restartProbeContext(scenario.setup).ctx, restartRequest({ mode: 'restart' }), res, OWNER_PEER, {
-      platform: 'darwin',
-      state,
-      now: () => 1000,
-      profileDir,
-      spawn,
-      env: {},
-      execPath: RUNTIME_NODE,
-    })
-    assert.equal(res.status, 409, scenario.label)
-    assert.equal(JSON.parse(res.body).code, 'dsh-busy', scenario.label)
-    assert.equal(calls.length, 0, scenario.label)
-    assert.equal(state.inFlight, false, scenario.label)
-    assert.deepEqual(await readdir(profileDir), ['node_modules', 'package.json'], scenario.label)
-  }
-  const unknownCases = [
-    { label: 'missing agents service', setup: { hasAgents: false } },
-    { label: 'missing jobs service', setup: { hasJobs: false } },
-    { label: 'missing waterfall', setup: { hasWaterfall: false } },
-    { label: 'agents service throws', setup: { agents: () => { throw new Error('task services unavailable') } } },
-    { label: 'malformed agent', setup: { agents: [{ id: 's1', status: 'idle' }] } },
-    { label: 'jobs returns non-array', setup: { jobs: () => ({}) } },
-    {
-      label: 'waterfall returns non-array',
-      setup: {
-        agents: [{ id: 's1', status: 'idle', inbox: { nextTurn: [], nextStep: [] } }],
-        waterfall: async () => ({}),
-      },
-    },
-    {
-      label: 'waterfall throws',
-      setup: {
-        agents: [{ id: 's1', status: 'idle', inbox: { nextTurn: [], nextStep: [] } }],
-        waterfall: async () => { throw new Error('provider failed') },
-      },
-    },
-  ]
-  for (const scenario of unknownCases) {
-    const profileDir = await makeProfile()
-    const { spawn, calls } = fakeSpawn()
-    const state = freshRestartState()
-    const res = apiResponse()
-    const { ctx } = restartProbeContext(scenario.setup)
-    await handleApi(ctx, restartRequest({ mode: 'restart' }), res, OWNER_PEER, {
-      platform: 'darwin',
-      state,
-      now: () => 1000,
-      profileDir,
-      spawn,
-      env: {},
-      execPath: RUNTIME_NODE,
-    })
-    assert.equal(res.status, 409, scenario.label)
-    assert.equal(JSON.parse(res.body).code, 'busy-unknown', scenario.label)
-    assert.equal(calls.length, 0, scenario.label)
-    assert.equal(state.inFlight, false, scenario.label)
-    assert.equal(res.body.includes(profileDir), false, scenario.label)
-  }
-})
+  // Non-owner -> 403
+  const forbidden = apiResponse()
+  await handleApi(ctx, { method: 'POST', url: '/easydsh/api/update', headers: {} }, forbidden, { principal: { kind: 'share-viewer' } })
+  assert.equal(forbidden.status, 403)
+  assert.equal(JSON.parse(forbidden.body).code, 'owner-only')
 
-test('POST /restart is single-flight with a bounded TTL and cools down after the helper exits', async () => {
-  const profileDir = await makeProfile()
-  const state = freshRestartState()
-  let clock = 10_000
-  const { spawn, calls, children } = fakeSpawn()
-  const options = {
-    platform: 'darwin',
-    state,
-    now: () => clock,
+  // Wrong method -> 405 Allow: GET, POST
+  const wrongMethod = apiResponse()
+  await handleApi(ctx, { method: 'DELETE', url: '/easydsh/api/update', headers: {} }, wrongMethod, { principal: { kind: 'owner' } })
+  assert.equal(wrongMethod.status, 405)
+  assert.equal(wrongMethod.headers.allow, 'GET, POST')
+
+  // Missing HMR service -> 501
+  const { ctx: noHmrCtx } = makeHmrCtx({ hmr: null })
+  const noHmr = apiResponse()
+  await handleApi(noHmrCtx, { method: 'POST', url: '/easydsh/api/update', headers: {} }, noHmr, { principal: { kind: 'owner' } }, {
+    state: { inFlight: false },
     profileDir,
-    spawn,
-    env: {},
-    execPath: RUNTIME_NODE,
-  }
-  const first = apiResponse()
-  await handleApi(restartProbeContext().ctx, restartRequest({ mode: 'restart' }), first, OWNER_PEER, options)
-  assert.equal(first.status, 202)
-  assert.equal(state.lockExpiresAt, 10_000 + 60_000)
-  assert.equal(state.cooldownUntil, 10_000 + 15_000)
-  const concurrent = apiResponse()
-  await handleApi(restartProbeContext().ctx, restartRequest({ body: { mode: 'update-and-restart', all: true } }), concurrent, OWNER_PEER, options)
-  assert.equal(concurrent.status, 409)
-  assert.equal(JSON.parse(concurrent.body).code, 'restart-in-progress')
-  assert.equal(calls.length, 1)
-  // The helper exiting releases the lock but keeps a short cooldown.
-  clock = 12_000
-  children[0].exitHandler()
-  assert.equal(state.inFlight, false)
-  assert.equal(state.cooldownUntil, 12_000 + 15_000)
-  const cooling = apiResponse()
-  await handleApi(restartProbeContext().ctx, restartRequest({ mode: 'restart' }), cooling, OWNER_PEER, options)
-  assert.equal(cooling.status, 409)
-  assert.equal(calls.length, 1)
-  clock = 27_001
-  const retried = apiResponse()
-  await handleApi(restartProbeContext().ctx, restartRequest({ mode: 'restart' }), retried, OWNER_PEER, options)
-  assert.equal(retried.status, 202)
-  assert.equal(calls.length, 2)
-  // Update mode carries a 180s TTL so a lost helper cannot lock settings forever.
-  const updateState = freshRestartState()
-  const updateOptions = { ...options, state: updateState }
-  clock = 100_000
-  const update = apiResponse()
-  await handleApi(restartProbeContext().ctx, restartRequest({ body: { mode: 'update-and-restart', all: true } }), update, OWNER_PEER, updateOptions)
-  assert.equal(update.status, 202)
-  assert.equal(updateState.lockExpiresAt, 100_000 + 180_000)
-  clock = 200_000
-  const during = apiResponse()
-  await handleApi(restartProbeContext().ctx, restartRequest({ mode: 'restart' }), during, OWNER_PEER, updateOptions)
-  assert.equal(during.status, 409)
-  clock = 280_001
-  const expired = apiResponse()
-  await handleApi(restartProbeContext().ctx, restartRequest({ mode: 'restart' }), expired, OWNER_PEER, updateOptions)
-  assert.equal(expired.status, 202)
-})
+    pnpm: RUNTIME_PNPM,
+  })
+  assert.equal(noHmr.status, 501)
+  assert.equal(JSON.parse(noHmr.body).code, 'hmr-unavailable')
 
-test('settings writes and the restart/update operation are mutually exclusive', async () => {
-  const snapshot = { ...defaultRestartState }
-  try {
-    const profileDir = await makeProfile()
-    const { spawn, children } = fakeSpawn()
-    const accepted = apiResponse()
-    await handleApi(restartProbeContext().ctx, restartRequest({ mode: 'restart' }), accepted, OWNER_PEER, {
-      platform: 'darwin',
-      state: defaultRestartState,
-      now: Date.now,
-      profileDir,
-      spawn,
-      env: {},
-      execPath: RUNTIME_NODE,
-    })
-    assert.equal(accepted.status, 202)
-    const ctx = {}
-    for (const [label, runWrite] of [
-      ['saveConfig', () => saveConfig(ctx, { host: '127.0.0.1:3080' }, { config: {} })],
-      ['provisionFromUi', () => provisionFromUi(ctx, { host: '127.0.0.1:3080' }, { config: {} })],
-      ['cleanupFromUi', () => cleanupFromUi(ctx, { host: '127.0.0.1:3080' }, { deleteCloudflareResources: false })],
-    ]) {
-      await assert.rejects(runWrite(), (error) => {
-        assert.equal(error.statusCode, 409, label)
-        assert.equal(error.code, 'restart-in-progress', label)
-        return true
-      })
-    }
-    // The other direction: a settings write in flight rejects a new restart request.
-    children[0].exitHandler()
-    Object.assign(defaultRestartState, freshRestartState())
-    const sharedCtx = restartProbeContext().ctx
-    sharedCtx.configEditor = { entries: () => [] }
-    const pending = saveConfig(sharedCtx, { host: '127.0.0.1:3080' }, { config: {} })
-    const blocked = apiResponse()
-    await handleApi(sharedCtx, restartRequest({ mode: 'restart' }), blocked, OWNER_PEER, {
-      platform: 'darwin',
-      state: defaultRestartState,
-      now: () => 9000,
-      profileDir,
-      spawn,
-      env: {},
-      execPath: RUNTIME_NODE,
-    })
-    assert.equal(blocked.status, 409)
-    assert.equal(JSON.parse(blocked.body).code, 'restart-in-progress')
-    await assert.rejects(pending, /找不到 easydsh 配置行/)
-    await new Promise((resolve) => setImmediate(resolve))
-    const allowed = apiResponse()
-    await handleApi(sharedCtx, restartRequest({ mode: 'restart' }), allowed, OWNER_PEER, {
-      platform: 'darwin',
-      state: defaultRestartState,
-      now: () => 9000,
-      profileDir,
-      spawn,
-      env: {},
-      execPath: RUNTIME_NODE,
-    })
-    assert.equal(allowed.status, 202)
-  } finally {
-    Object.assign(defaultRestartState, snapshot)
-  }
-})
-
-test('POST /restart reports 503 update-unavailable and 500 restart-spawn-failed without touching DSH', async () => {
-  const base = { platform: 'darwin', env: {}, execPath: RUNTIME_NODE }
+  // Missing profileDir -> 503
   const noProfile = apiResponse()
-  await handleApi(restartProbeContext().ctx, restartRequest({ body: { mode: 'update-and-restart', all: true } }), noProfile, OWNER_PEER, {
-    ...base,
-    state: freshRestartState(),
-    now: () => 1000,
+  await handleApi(ctx, { method: 'POST', url: '/easydsh/api/update', headers: {} }, noProfile, { principal: { kind: 'owner' } }, {
+    state: { inFlight: false },
     profileDir: null,
+    pnpm: RUNTIME_PNPM,
   })
   assert.equal(noProfile.status, 503)
   assert.equal(JSON.parse(noProfile.body).code, 'update-unavailable')
 
-  const profileDir = await makeProfile()
+  // Missing pnpm -> 503
   const noPnpm = apiResponse()
-  await handleApi(restartProbeContext().ctx, restartRequest({ body: { mode: 'update-and-restart', all: true } }), noPnpm, OWNER_PEER, {
-    ...base,
-    state: freshRestartState(),
-    now: () => 1000,
+  await handleApi(ctx, { method: 'POST', url: '/easydsh/api/update', headers: {} }, noPnpm, { principal: { kind: 'owner' } }, {
+    state: { inFlight: false },
     profileDir,
-    execPath: join(RESTART_FIXTURE_ROOT, 'no-runtime', 'bin', 'node'),
-    exists: () => false,
+    pnpm: null,
   })
   assert.equal(noPnpm.status, 503)
   assert.equal(JSON.parse(noPnpm.body).code, 'update-unavailable')
 
-  const noProfileRestart = apiResponse()
-  await handleApi(restartProbeContext().ctx, restartRequest({ mode: 'restart' }), noProfileRestart, OWNER_PEER, {
-    ...base,
-    state: freshRestartState(),
-    now: () => 1000,
-    profileDir: null,
+  // pnpm update failure -> 502 and lock released
+  const failState = { inFlight: false }
+  const failed = apiResponse()
+  await handleApi(ctx, { method: 'POST', url: '/easydsh/api/update', headers: {} }, failed, { principal: { kind: 'owner' } }, {
+    state: failState,
+    profileDir,
+    pnpm: RUNTIME_PNPM,
+    runUpdate: async () => ({ ok: false, error: 'network timeout' }),
   })
-  assert.equal(noProfileRestart.status, 500)
-  assert.equal(JSON.parse(noProfileRestart.body).code, 'restart-spawn-failed')
-
-  const helperless = await makeProfile({ helper: false })
-  const noHelper = apiResponse()
-  await handleApi(restartProbeContext().ctx, restartRequest({ mode: 'restart' }), noHelper, OWNER_PEER, {
-    ...base,
-    state: freshRestartState(),
-    now: () => 1000,
-    profileDir: helperless,
-    moduleUrl: pathToFileURL(join(helperless, 'pkg', 'dist', 'admin.js')).href,
-  })
-  assert.equal(noHelper.status, 500)
-  assert.equal(JSON.parse(noHelper.body).code, 'restart-spawn-failed')
-
-  const throwProfile = await makeProfile()
-  const failedState = freshRestartState()
-  const spawnFailed = apiResponse()
-  await handleApi(restartProbeContext().ctx, restartRequest({ mode: 'restart' }), spawnFailed, OWNER_PEER, {
-    ...base,
-    state: failedState,
-    now: () => 1000,
-    profileDir: throwProfile,
-    spawn: () => { throw new Error('spawn EACCES /Users/alice/secret') },
-  })
-  assert.equal(spawnFailed.status, 500)
-  assert.equal(JSON.parse(spawnFailed.body).code, 'restart-spawn-failed')
-  assert.equal(spawnFailed.body.includes('/Users/'), false)
-  assert.equal(spawnFailed.body.includes(throwProfile), false)
-  assert.equal(failedState.inFlight, false)
-  assert.equal(JSON.parse(await readFile(join(throwProfile, 'easydsh-restart-status.json'), 'utf8')).code, 'unknown')
-  // The failed spawn released the lock: a fresh request with a working spawn succeeds.
-  const { spawn: okSpawn, calls: okCalls } = fakeSpawn()
-  const allowed = apiResponse()
-  await handleApi(restartProbeContext().ctx, restartRequest({ mode: 'restart' }), allowed, OWNER_PEER, {
-    ...base,
-    state: failedState,
-    now: () => 2000,
-    profileDir: throwProfile,
-    spawn: okSpawn,
-  })
-  assert.equal(allowed.status, 202)
-  assert.equal(okCalls.length, 1)
+  assert.equal(failed.status, 502)
+  assert.equal(JSON.parse(failed.body).code, 'update-failed')
+  assert.match(JSON.parse(failed.body).error, /network timeout/)
+  assert.equal(failState.inFlight, false)
 })
 
-test('listOwnedPackages scans profile github:chenpey dependencies, reads installed versions and sorts by name', () => {
-  const root = '/profile'
-  const manifestFile = join(root, 'package.json')
-  const files = new Map([
-    [manifestFile, JSON.stringify({
-      dependencies: {
-        zeta: 'github:chenpey/zeta#main',
-        '@chenpey/scoped': 'github:chenpey/scoped#main&path:/pkg',
-        easydsh: 'github:chenpey/easysuite#main&path:/easydsh',
-        'not-owned': '^1.0.0',
-        'other-repo': 'github:other/easysuite#main',
-        '--global': 'github:chenpey/evil#main',
-        'bad name': 'github:chenpey/evil#main',
-        unreadable: 'github:chenpey/unreadable#main',
-        malformed: 'github:chenpey/malformed#main',
-        noversion: 'github:chenpey/noversion#main',
-      },
-    })],
-    [join(root, 'node_modules', 'easydsh', 'package.json'), JSON.stringify({ name: 'easydsh', version: '0.11.13' })],
-    [join(root, 'node_modules', 'zeta', 'package.json'), JSON.stringify({ name: 'zeta', version: '1.2.3' })],
-    [join(root, 'node_modules', '@chenpey', 'scoped', 'package.json'), JSON.stringify({ name: '@chenpey/scoped', version: '2.0.0' })],
-    [join(root, 'node_modules', 'malformed', 'package.json'), '{'],
-    [join(root, 'node_modules', 'noversion', 'package.json'), JSON.stringify({ name: 'noversion' })],
-  ])
-  const readFile = (file) => {
-    if (file.startsWith(join(root, 'node_modules', 'unreadable'))) throw new Error('EACCES')
-    if (!files.has(file)) throw new Error('ENOENT')
-    return files.get(file)
-  }
-  const exists = (file) => files.has(file) || file.startsWith(join(root, 'node_modules', 'unreadable'))
-  const expected = [
-    { name: '@chenpey/scoped', version: '2.0.0', spec: 'github:chenpey/scoped#main&path:/pkg', updatable: true },
-    { name: 'easydsh', version: '0.11.13', spec: 'github:chenpey/easysuite#main&path:/easydsh', updatable: true },
-    { name: 'malformed', version: null, spec: 'github:chenpey/malformed#main', updatable: false },
-    { name: 'noversion', version: null, spec: 'github:chenpey/noversion#main', updatable: false },
-    { name: 'unreadable', version: null, spec: 'github:chenpey/unreadable#main', updatable: false },
-    { name: 'zeta', version: '1.2.3', spec: 'github:chenpey/zeta#main', updatable: true },
-  ]
-  assert.deepEqual(listOwnedPackages(root, { exists, readFile }), expected)
-  // A readFile-only injection (no exists predicate) behaves identically.
-  assert.deepEqual(listOwnedPackages(root, { readFile }), expected)
-  for (const profileDir of ['', null, undefined]) {
-    assert.deepEqual(listOwnedPackages(profileDir, { exists, readFile }), [])
-  }
-  assert.deepEqual(listOwnedPackages('/missing-profile', { exists: () => false }), [])
-  assert.deepEqual(listOwnedPackages('/broken', { readFile: () => { throw new Error('ENOENT') } }), [])
-  const noDeps = (text) => (file) => (file.endsWith('package.json') ? text : (() => { throw new Error('ENOENT') })())
-  assert.deepEqual(listOwnedPackages('/no-deps', { readFile: noDeps(JSON.stringify({ name: 'profile' })) }), [])
-  assert.deepEqual(listOwnedPackages('/bad-deps', { readFile: noDeps(JSON.stringify({ dependencies: ['github:chenpey/x'] })) }), [])
-  assert.deepEqual(listOwnedPackages('/empty-deps', { readFile: noDeps(JSON.stringify({ dependencies: {} })) }), [])
-})
-
-test('GET /maintenance reports platform, boot-scoped status and owned packages with injectable io', async () => {
-  const virtualDir = '/virtual/dsh-profile'
-  const files = new Map([
-    [join(virtualDir, 'package.json'), JSON.stringify({
-      dependencies: {
-        easydsh: 'github:chenpey/easysuite#main&path:/easydsh',
-        'third-party': '^1.0.0',
-      },
-    })],
-    [join(virtualDir, 'easydsh-restart-status.json'), JSON.stringify({ bootId: BOOT_ID, phase: 'updating', code: 'quit-timeout' })],
-  ])
-  const options = {
-    profileDir: virtualDir,
-    platform: 'darwin',
-    exists: (file) => files.has(file),
-    readFile: (file) => {
-      if (!files.has(file)) throw new Error('ENOENT')
-      return files.get(file)
+test('updatePluginFromUi logs a warning and releases inFlight if HMR reload rejects', async () => {
+  const profileDir = await makeProfile()
+  const boom = new Error('hmr crashed')
+  const { ctx, warnings } = makeHmrCtx({
+    hmr: {
+      runExclusive: async (fn) => fn(),
+      reconcileProfile: async () => { throw boom },
     },
-  }
-  const res = apiResponse()
-  await handleApi(undefined, maintenanceRequest(), res, OWNER_PEER, options)
-  assert.equal(res.status, 200)
+  })
+  const state = { inFlight: false }
+  const outcome = await updatePluginFromUi(ctx, {
+    state,
+    profileDir,
+    pnpm: RUNTIME_PNPM,
+    runUpdate: async () => ({ ok: true, before: '0.13.2', after: '0.13.3' }),
+  })
+  assert.equal(outcome.statusCode, 202)
+  assert.equal(state.inFlight, true)
+  outcome.reload()
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  assert.equal(state.inFlight, false)
+  assert.equal(warnings.length, 1)
+  assert.equal(warnings[0][0], 'easydsh: HMR 重载插件失败')
+  assert.equal(warnings[0][1], boom)
+})
+
+test('concurrent plugin updates and config writes are mutually exclusive (409 update-in-progress)', async () => {
+  const profileDir = await makeProfile()
+  const { ctx } = makeHmrCtx()
+
+  // Second update while first is in flight -> 409
+  let releaseUpdate
+  const gate = new Promise((resolve) => { releaseUpdate = resolve })
+  const state = { inFlight: false }
+  const first = updatePluginFromUi(ctx, {
+    state,
+    profileDir,
+    pnpm: RUNTIME_PNPM,
+    runUpdate: async () => {
+      await gate
+      return { ok: true, before: '0.13.2', after: '0.13.2' }
+    },
+  })
+  await assert.rejects(
+    () => updatePluginFromUi(ctx, {
+      state,
+      profileDir,
+      pnpm: RUNTIME_PNPM,
+      runUpdate: async () => ({ ok: true, before: '0.13.2', after: '0.13.2' }),
+    }),
+    (err) => err?.statusCode === 409 && err?.code === 'update-in-progress',
+  )
+  releaseUpdate()
+  await first
+  assert.equal(state.inFlight, false)
+
+  // saveConfig / provisionFromUi / cleanupFromUi reject while defaultUpdateState is in flight
+  let releaseDefaultUpdate
+  const defaultGate = new Promise((resolve) => { releaseDefaultUpdate = resolve })
+  const inFlightDefault = updatePluginFromUi(ctx, {
+    profileDir,
+    pnpm: RUNTIME_PNPM,
+    runUpdate: async () => {
+      await defaultGate
+      return { ok: true, before: '0.13.2', after: '0.13.2' }
+    },
+  })
+  await assert.rejects(
+    () => saveConfig(ctx, {}, { config: { enabled: false } }),
+    (err) => err?.statusCode === 409 && err?.code === 'update-in-progress',
+  )
+  await assert.rejects(
+    () => provisionFromUi(ctx, {}, { config: { enabled: true }, apiToken: 'tok' }),
+    (err) => err?.statusCode === 409 && err?.code === 'update-in-progress',
+  )
+  await assert.rejects(
+    () => cleanupFromUi(ctx, {}, { deleteCloudflareResources: false }),
+    (err) => err?.statusCode === 409 && err?.code === 'update-in-progress',
+  )
+  releaseDefaultUpdate()
+  await inFlightDefault
+})
+
+test('profileDirFromModuleFile and resolveProfileDir locate the DSH profile root', async () => {
+  const profileDir = await makeProfile()
+  const modFile = join(profileDir, 'node_modules', '.pnpm', 'easydsh@0.13.2', 'node_modules', 'easydsh', 'dist', 'admin.js')
+  assert.equal(profileDirFromModuleFile(modFile), profileDir)
+  assert.equal(profileDirFromModuleFile('/tmp/standalone/src/admin.js'), null)
+
+  const resolved = resolveProfileDir({
+    moduleUrl: pathToFileURL(modFile).href,
+    env: {},
+    home: '/nonexistent-home',
+  })
+  assert.equal(resolved, profileDir)
+
+  const fakeDshHome = join(UPDATE_FIXTURE_ROOT, 'dsh-home')
+  const desktopProfile = join(fakeDshHome, 'profiles', 'desktop')
+  await mkdir(join(desktopProfile, 'node_modules'), { recursive: true })
+  await writeFile(join(desktopProfile, 'package.json'), JSON.stringify({ dsh: { profile: {} } }))
+  const fromEnv = resolveProfileDir({
+    moduleUrl: pathToFileURL('/tmp/standalone/src/admin.js').href,
+    env: { DSH_HOME: fakeDshHome },
+    home: '/nonexistent-home',
+  })
+  assert.equal(fromEnv, desktopProfile)
+})
+
+test('POST /easydsh/api/update works end-to-end with default runPnpmUpdateAsync and fake spawn (F1 + F3 env sanitization)', async () => {
+  const profileDir = await makeProfile({ version: '0.13.2' })
+  const { ctx, hmr } = makeHmrCtx()
+  const res = emitterResponse()
+  const state = { inFlight: false, reloadStatus: null }
+  const spawned = []
+
+  await handleApi(ctx, { method: 'POST', url: '/easydsh/api/update', headers: {} }, res, { principal: { kind: 'owner' } }, {
+    state,
+    profileDir,
+    pnpm: RUNTIME_PNPM,
+    execPath: '/fake/node',
+    env: {
+      PATH: '/usr/bin',
+      TUNNEL_TOKEN: 'secret-tunnel',
+      CLOUDFLARE_API_TOKEN: 'secret-cf',
+      OPENAI_API_KEY: 'sk-secret',
+      GITHUB_TOKEN: 'ghp-secret',
+      MY_APP_SECRET: 'shh',
+      DB_PASSWORD: 'pw',
+    },
+    reloadDelayMs: 5000,
+    spawn: (cmd, args, opts) => {
+      spawned.push({ cmd, args, opts })
+      const child = new EventEmitter()
+      child.stdout = new EventEmitter()
+      child.stderr = new EventEmitter()
+      child.kill = () => {}
+      setTimeout(async () => {
+        await writeFile(join(profileDir, 'node_modules', 'easydsh', 'package.json'), JSON.stringify({ name: 'easydsh', version: '0.13.3' }))
+        child.emit('close', 0)
+      }, 5)
+      return child
+    },
+  })
+
+  assert.equal(res.status, 202)
   assert.deepEqual(JSON.parse(res.body), {
     ok: true,
-    platformCanRestart: true,
+    status: 'reloading',
+    before: '0.13.2',
+    after: '0.13.3',
     bootId: BOOT_ID,
-    restart: { phase: 'updating', code: 'quit-timeout' },
-    lastRestart: null,
-    packages: [
-      { name: 'easydsh', version: null, spec: 'github:chenpey/easysuite#main&path:/easydsh', updatable: false },
-    ],
   })
-  assert.equal(res.body.includes(virtualDir), false)
-
-  for (const platform of ['win32', 'linux']) {
-    const supported = apiResponse()
-    await handleApi(undefined, maintenanceRequest(), supported, OWNER_PEER, { ...options, platform })
-    assert.equal(JSON.parse(supported.body).platformCanRestart, true, platform)
+  assert.equal(spawned.length, 1)
+  assert.equal(spawned[0].cmd, '/fake/node')
+  assert.deepEqual(spawned[0].args, [RUNTIME_PNPM, 'update', 'easydsh'])
+  assert.equal(spawned[0].opts.cwd, profileDir)
+  assert.equal(spawned[0].opts.env.ELECTRON_RUN_AS_NODE, '1')
+  assert.equal(spawned[0].opts.env.PATH, '/fake:/usr/bin')
+  assert.equal(spawned[0].opts.detached, process.platform !== 'win32')
+  for (const secretKey of ['TUNNEL_TOKEN', 'CLOUDFLARE_API_TOKEN', 'OPENAI_API_KEY', 'GITHUB_TOKEN', 'MY_APP_SECRET', 'DB_PASSWORD']) {
+    assert.equal(secretKey in spawned[0].opts.env, false, `${secretKey} must be stripped`)
   }
-  const unsupported = apiResponse()
-  await handleApi(undefined, maintenanceRequest(), unsupported, OWNER_PEER, { ...options, platform: 'freebsd' })
-  assert.equal(JSON.parse(unsupported.body).platformCanRestart, false)
-
-  // A status written by another boot is never shown; the boot-independent
-  // last-restart summary still is, so the new process can explain a failure.
-  const otherBoot = new Map(files)
-  otherBoot.set(join(virtualDir, 'easydsh-restart-status.json'), JSON.stringify({ bootId: 'other-boot', phase: 'failed', code: 'update-failed' }))
-  otherBoot.set(join(virtualDir, RESTART_LAST_FILENAME), JSON.stringify({
-    phase: 'failed',
-    code: 'quit-timeout',
-    startedAt: 100,
-    finishedAt: 200,
-    bootId: 'other-boot',
-    log: '/Users/alice/easydsh-restart.log',
-  }))
-  const readOtherBoot = (file) => {
-    if (!otherBoot.has(file)) throw new Error('ENOENT')
-    return otherBoot.get(file)
-  }
-  const stale = apiResponse()
-  await handleApi(undefined, maintenanceRequest(), stale, OWNER_PEER, { ...options, readFile: readOtherBoot })
-  const staleBody = JSON.parse(stale.body)
-  assert.equal(staleBody.restart, null)
-  assert.deepEqual(staleBody.lastRestart, { phase: 'failed', code: 'quit-timeout', startedAt: 100, finishedAt: 200 })
-  assert.equal(stale.body.includes('/Users/alice'), false, 'the summary never leaks a path')
-  assert.equal(stale.body.includes('other-boot'), false, 'the summary never leaks a boot id')
-
-  // A damaged summary is ignored instead of breaking the panel.
-  for (const corrupt of ['{', '[]', 'null', JSON.stringify({ phase: 'bogus', startedAt: 1, finishedAt: 2 })]) {
-    const damaged = new Map(otherBoot)
-    damaged.set(join(virtualDir, RESTART_LAST_FILENAME), corrupt)
-    const res2 = apiResponse()
-    await handleApi(undefined, maintenanceRequest(), res2, OWNER_PEER, {
-      ...options,
-      readFile: (file) => {
-        if (!damaged.has(file)) throw new Error('ENOENT')
-        return damaged.get(file)
-      },
-    })
-    assert.equal(res2.status, 200, corrupt)
-    assert.equal(JSON.parse(res2.body).lastRestart, null, corrupt)
-  }
-
-  // No profile directory: the panel still answers with an empty package list.
-  const empty = apiResponse()
-  await handleApi(undefined, maintenanceRequest(), empty, OWNER_PEER, {
-    profileDir: null,
-    platform: 'darwin',
-    exists: () => false,
-    readFile: () => { throw new Error('ENOENT') },
-  })
-  assert.deepEqual(JSON.parse(empty.body), {
-    ok: true,
-    platformCanRestart: true,
-    bootId: BOOT_ID,
-    restart: null,
-    lastRestart: null,
-    packages: [],
-  })
+  res.emit('finish')
+  await new Promise((resolve) => setTimeout(resolve, 15))
+  assert.deepEqual(hmr.calls, ['runExclusive:start', 'reconcileProfile', 'runExclusive:end'])
+  assert.equal(state.inFlight, false)
 })
 
-test('GET /maintenance is owner-only, GET-only and lists installed owned packages from disk', async () => {
-  const profileDir = await makeProfile({
-    dependencies: {
-      zeta: 'github:chenpey/zeta#main',
-      easydsh: 'github:chenpey/easysuite#main&path:/easydsh',
-      missing: 'github:chenpey/missing#main',
-      'third-party': '^1.0.0',
-      'other-owner': 'github:someone/easysuite#main',
-    },
-  })
-  await mkdir(join(profileDir, 'node_modules', 'zeta'), { recursive: true })
-  await writeFile(join(profileDir, 'node_modules', 'zeta', 'package.json'), JSON.stringify({ name: 'zeta', version: '1.2.3' }))
-  const options = { profileDir, platform: 'darwin' }
-  const expectedPackages = [
-    { name: 'easydsh', version: '0.11.13', spec: 'github:chenpey/easysuite#main&path:/easydsh', updatable: true },
-    { name: 'missing', version: null, spec: 'github:chenpey/missing#main', updatable: false },
-    { name: 'zeta', version: '1.2.3', spec: 'github:chenpey/zeta#main', updatable: true },
-  ]
-  // Read-only panel data: local and Cloudflare-remote owners both see the same payload.
-  for (const headers of [{ host: '127.0.0.1:3080' }, REMOTE_HEADERS]) {
-    const res = apiResponse()
-    await handleApi(undefined, maintenanceRequest({ headers }), res, OWNER_PEER, options)
-    assert.equal(res.status, 200, JSON.stringify(headers))
-    assert.deepEqual(JSON.parse(res.body), {
-      ok: true,
-      platformCanRestart: true,
-      bootId: BOOT_ID,
-      restart: null,
-      lastRestart: null,
-      packages: expectedPackages,
-    })
-    assert.equal(res.body.includes(profileDir), false)
-  }
-  assert.equal(writeRestartStatus(profileDir, buildRestartStatus({
-    bootId: BOOT_ID,
-    phase: 'failed',
-    code: 'update-failed',
-    startedAt: 10,
-    finishedAt: 20,
-  })), true)
-  assert.equal(writeRestartSummary(profileDir, buildRestartSummary({
-    phase: 'failed',
-    code: 'update-failed',
-    startedAt: 10,
-    finishedAt: 20,
-  })), true)
-  const withStatus = apiResponse()
-  await handleApi(undefined, maintenanceRequest(), withStatus, OWNER_PEER, options)
-  assert.deepEqual(JSON.parse(withStatus.body).restart, { phase: 'failed', code: 'update-failed' })
-  assert.deepEqual(JSON.parse(withStatus.body).lastRestart, { phase: 'failed', code: 'update-failed', startedAt: 10, finishedAt: 20 })
-  await writeFile(join(profileDir, 'easydsh-restart-status.json'), JSON.stringify({ bootId: 'other-boot', phase: 'failed', code: 'update-failed' }))
-  const otherBoot = apiResponse()
-  await handleApi(undefined, maintenanceRequest(), otherBoot, OWNER_PEER, options)
-  // Only the boot-scoped status is dropped; the summary is boot-independent.
-  assert.equal(JSON.parse(otherBoot.body).restart, null)
-  assert.deepEqual(JSON.parse(otherBoot.body).lastRestart, { phase: 'failed', code: 'update-failed', startedAt: 10, finishedAt: 20 })
-  assert.equal(otherBoot.body.includes(profileDir), false, 'the panel never returns a path')
+test('runPnpmUpdateAsync failure preserves stderr detail in 502 and timeout holds inFlight until child closes (F1 + F3)', async () => {
+  const profileDir = await makeProfile({ version: '0.13.2' })
+  const { ctx } = makeHmrCtx()
 
-  const denied = apiResponse()
-  await handleApi(undefined, maintenanceRequest(), denied, { principal: { kind: 'share-viewer' } }, options)
-  assert.equal(denied.status, 403)
-  assert.equal(JSON.parse(denied.body).code, 'owner-only')
-  const missingPeer = apiResponse()
-  await handleApi(undefined, maintenanceRequest(), missingPeer, undefined, options)
-  assert.equal(missingPeer.status, 403)
-  for (const method of ['POST', 'PUT', 'DELETE']) {
-    const res = apiResponse()
-    await handleApi(undefined, maintenanceRequest({ method }), res, OWNER_PEER, options)
-    assert.equal(res.status, 405, method)
-    assert.equal(JSON.parse(res.body).code, 'method-not-allowed')
-    assert.equal(res.headers.allow, 'GET')
-    assert.equal(res.body.includes('packages'), false)
-  }
-})
-
-test('POST /restart update-and-restart accepts one plugin name or all plugins', async () => {
-  for (const scenario of [
-    { label: 'single named package', body: { mode: 'update-and-restart', name: 'easydsh' }, packages: ['easydsh'] },
-    { label: 'all packages', body: { mode: 'update-and-restart', all: true }, packages: ['alpha', 'easydsh'] },
-  ]) {
-    const profileDir = await makeProfile({
-      dependencies: {
-        easydsh: 'github:chenpey/easysuite#main&path:/easydsh',
-        alpha: 'github:chenpey/alpha#main',
-        'third-party': '^1.0.0',
-      },
-    })
-    await mkdir(join(profileDir, 'node_modules', 'alpha'), { recursive: true })
-    await writeFile(join(profileDir, 'node_modules', 'alpha', 'package.json'), JSON.stringify({ name: 'alpha', version: '0.1.0' }))
-    const { spawn, calls } = fakeSpawn()
-    const state = freshRestartState()
-    const res = apiResponse()
-    await handleApi(restartProbeContext().ctx, restartRequest({ body: scenario.body }), res, OWNER_PEER, {
-      platform: 'darwin',
-      state,
-      now: () => 5000,
-      profileDir,
-      spawn,
-      env: { PATH: '/usr/bin' },
-      execPath: RUNTIME_NODE,
-    })
-    assert.equal(res.status, 202, scenario.label)
-    assert.deepEqual(JSON.parse(res.body), {
-      ok: true,
-      status: 'updating',
-      mode: 'update-and-restart',
-      packages: scenario.packages,
-      bootId: BOOT_ID,
-      logFile: 'easydsh-restart.log',
-    }, scenario.label)
-    assert.equal(calls.length, 1, scenario.label)
-    assert.equal(calls[0].options.env.EASYDSH_RESTART_MODE, 'update-and-restart', scenario.label)
-    assert.equal(calls[0].options.env.EASYDSH_RESTART_PACKAGES, scenario.packages.join(','), scenario.label)
-    assert.equal(calls[0].options.env.EASYDSH_RESTART_BOOT_ID, BOOT_ID, scenario.label)
-    assert.equal(state.inFlight, true, scenario.label)
-    const status = JSON.parse(await readFile(join(profileDir, 'easydsh-restart-status.json'), 'utf8'))
-    assert.deepEqual(status, { bootId: BOOT_ID, phase: 'updating', startedAt: 5000 }, scenario.label)
-  }
-})
-
-test('update-and-restart only selects packages whose version is readable', async () => {
-  const profileDir = await makeProfile({
-    dependencies: {
-      easydsh: 'github:chenpey/easysuite#main&path:/easydsh',
-      ghost: 'github:chenpey/ghost#main',
-    },
-  })
-  const { spawn, calls } = fakeSpawn()
-  const res = apiResponse()
-  await handleApi(restartProbeContext().ctx, restartRequest({ body: { mode: 'update-and-restart', all: true } }), res, OWNER_PEER, {
-    platform: 'darwin',
-    state: freshRestartState(),
-    now: () => 5000,
+  // Non-zero exit preserves stderr detail
+  const failRes = apiResponse()
+  const failState = { inFlight: false, reloadStatus: null }
+  await handleApi(ctx, { method: 'POST', url: '/easydsh/api/update', headers: {} }, failRes, { principal: { kind: 'owner' } }, {
+    state: failState,
     profileDir,
-    spawn,
-    env: {},
-    execPath: RUNTIME_NODE,
+    pnpm: RUNTIME_PNPM,
+    spawn: () => {
+      const child = new EventEmitter()
+      child.stdout = new EventEmitter()
+      child.stderr = new EventEmitter()
+      child.kill = () => {}
+      setTimeout(() => {
+        child.stderr.emit('data', 'ERR_PNPM_FETCH_404 registry unreachable')
+        child.emit('close', 1)
+      }, 5)
+      return child
+    },
+  })
+  assert.equal(failRes.status, 502)
+  assert.match(JSON.parse(failRes.body).error, /ERR_PNPM_FETCH_404 registry unreachable/)
+  assert.equal(failState.inFlight, false)
+
+  // Timeout sends process-group SIGTERM, escalates past killGraceMs to SIGKILL, and still waits for close before releasing inFlight
+  const timeoutState = { inFlight: false, reloadStatus: null }
+  const groupSignals = []
+  let childRef
+  const timeoutPromise = updatePluginFromUi(ctx, {
+    state: timeoutState,
+    profileDir,
+    pnpm: RUNTIME_PNPM,
+    timeoutMs: 15,
+    killGraceMs: 20,
+    killSettleMs: 500,
+    platform: 'darwin',
+    kill: (pid, sig) => {
+      if (sig === 0) { throw Object.assign(new Error('ESRCH'), { code: 'ESRCH' }) }
+      groupSignals.push([pid, sig])
+    },
+    spawn: () => {
+      const child = new EventEmitter()
+      child.pid = 42424
+      child.stdout = new EventEmitter()
+      child.stderr = new EventEmitter()
+      child.kill = (sig) => { groupSignals.push(['child', sig]) }
+      childRef = child
+      return child
+    },
+  })
+  await new Promise((resolve) => setTimeout(resolve, 55))
+  assert.deepEqual(groupSignals, [[-42424, 'SIGTERM'], [-42424, 'SIGKILL']])
+  assert.equal(timeoutState.inFlight, true, 'inFlight must remain true even after SIGKILL until child closes')
+  childRef.emit('close', null)
+  await assert.rejects(
+    () => timeoutPromise,
+    (err) => err?.statusCode === 504 && err?.code === 'update-timeout' && /更新超时/.test(err.message),
+  )
+  assert.equal(timeoutState.inFlight, false)
+})
+
+test('defaultUpdateState lives on globalThis Symbol and exposes both restart-required and failed on GET /config (F1)', async () => {
+  assert.equal(defaultUpdateState, globalThis[Symbol.for('easydsh.updateState')])
+  const profileDir = await makeProfile({ version: '0.13.2' })
+
+  // Case 1: restart-required via production GET /config (no state override)
+  const { ctx: restartCtx, warnings: restartWarnings } = makeHmrCtx({
+    hmr: {
+      runExclusive: async (fn) => fn(),
+      reconcileProfile: async () => ({ warnings: [], pending: [], restartReason: 'package-moved' }),
+    },
+  })
+  const outcome1 = await updatePluginFromUi(restartCtx, {
+    profileDir,
+    pnpm: RUNTIME_PNPM,
+    runUpdate: async () => ({ ok: true, before: '0.13.2', after: '0.13.3' }),
+  })
+  assert.equal(outcome1.statusCode, 202)
+  assert.equal(defaultUpdateState.reloadStatus?.phase, 'reloading')
+  outcome1.reload()
+  await new Promise((resolve) => setTimeout(resolve, 15))
+  assert.equal(defaultUpdateState.inFlight, false)
+  assert.equal(restartWarnings.length, 1)
+
+  const configRes1 = apiResponse()
+  await handleApi(restartCtx, { method: 'GET', url: '/easydsh/api/config', headers: {} }, configRes1, { principal: { kind: 'owner' } })
+  assert.equal(configRes1.status, 200)
+  assert.deepEqual(JSON.parse(configRes1.body).reloadStatus, { phase: 'restart-required', reason: 'package-moved', sourceBootId: BOOT_ID })
+
+  // Case 2: failed HMR reload via production GET /config
+  const { ctx: failCtx, warnings: failWarnings } = makeHmrCtx({
+    hmr: {
+      runExclusive: async (fn) => fn(),
+      reconcileProfile: async () => { throw new Error('hmr exploded') },
+    },
+  })
+  const outcome2 = await updatePluginFromUi(failCtx, {
+    profileDir,
+    pnpm: RUNTIME_PNPM,
+    runUpdate: async () => ({ ok: true, before: '0.13.2', after: '0.13.3' }),
+  })
+  outcome2.reload()
+  await new Promise((resolve) => setTimeout(resolve, 15))
+  assert.equal(defaultUpdateState.inFlight, false)
+  assert.equal(failWarnings.length, 1)
+
+  const configRes2 = apiResponse()
+  await handleApi(failCtx, { method: 'GET', url: '/easydsh/api/config', headers: {} }, configRes2, { principal: { kind: 'owner' } })
+  assert.equal(configRes2.status, 200)
+  assert.deepEqual(JSON.parse(configRes2.body).reloadStatus, { phase: 'failed', detail: 'hmr exploded', sourceBootId: BOOT_ID })
+  defaultUpdateState.reloadStatus = null
+})
+
+test('a successful HMR reload publishes an explicit reloaded terminal state on GET /easydsh/api/config (R1)', async () => {
+  const profileDir = await makeProfile({ version: '0.13.2' })
+  const { ctx, hmr } = makeHmrCtx()
+  const res = emitterResponse()
+
+  // POST /easydsh/api/update without any state injection: the handler must use
+  // the shared defaultUpdateState, exactly like the running plugin does.
+  await handleApi(ctx, { method: 'POST', url: '/easydsh/api/update', headers: {} }, res, { principal: { kind: 'owner' } }, {
+    profileDir,
+    pnpm: RUNTIME_PNPM,
+    runUpdate: async () => ({ ok: true, before: '0.13.2', after: '0.13.3' }),
   })
   assert.equal(res.status, 202)
-  assert.deepEqual(JSON.parse(res.body).packages, ['easydsh'])
-  assert.equal(calls.length, 1)
-  assert.equal(calls[0].options.env.EASYDSH_RESTART_PACKAGES, 'easydsh')
+  assert.equal(defaultUpdateState.reloadStatus?.phase, 'reloading')
 
-  // The half-installed package stays out of reach, even when asked for by name.
-  const refused = apiResponse()
-  await handleApi(restartProbeContext().ctx, restartRequest({ body: { mode: 'update-and-restart', name: 'ghost' } }), refused, OWNER_PEER, {
-    platform: 'darwin',
-    state: freshRestartState(),
-    now: () => 5000,
-    profileDir,
-    spawn,
-    env: {},
-    execPath: RUNTIME_NODE,
+  res.emit('finish')
+  await new Promise((resolve) => setTimeout(resolve, 15))
+  assert.deepEqual(hmr.calls, ['runExclusive:start', 'reconcileProfile', 'runExclusive:end'])
+  assert.equal(defaultUpdateState.inFlight, false)
+
+  // GET through the production registration: apply() hands the request to
+  // handleApi(ctx, req, res, peer), so the client sees whatever reloadStatus the
+  // reload left behind. reconcileProfile() resolved with neither restartReason
+  // nor pending, so the terminal state must be an explicit success, not null.
+  let handler = null
+  apply({
+    ...ctx,
+    effect(callback) { callback() },
+    webServer: {
+      getOrigin: () => 'http://127.0.0.1:3080',
+      register(route) { handler = route.handler; return () => {} },
+    },
   })
-  assert.equal(refused.status, 400)
-  assert.equal(JSON.parse(refused.body).code, 'invalid-package')
-  assert.equal(calls.length, 1)
+  assert.equal(typeof handler, 'function')
+  const configRes = apiResponse()
+  await handler({ method: 'GET', url: '/easydsh/api/config', headers: {} }, configRes, { principal: { kind: 'owner' } })
+  assert.equal(configRes.status, 200)
+  const payload = JSON.parse(configRes.body)
+  assert.equal(payload.bootId, BOOT_ID)
+  assert.deepEqual(payload.reloadStatus, { phase: 'reloaded', sourceBootId: BOOT_ID })
+  defaultUpdateState.reloadStatus = null
 })
 
-test('POST /restart rejects invalid or unknown package selections without side effects', async () => {
-  const profileDir = await makeProfile()
-  const scenarios = [
-    { label: 'missing name and all', body: { mode: 'update-and-restart' }, code: 'invalid-package' },
-    { label: 'name and all together', body: { mode: 'update-and-restart', name: 'easydsh', all: true }, code: 'invalid-package' },
-    { label: 'name with explicit all false', body: { mode: 'update-and-restart', name: 'easydsh', all: false }, code: 'invalid-package' },
-    { label: 'all false', body: { mode: 'update-and-restart', all: false }, code: 'invalid-package' },
-    { label: 'all string', body: { mode: 'update-and-restart', all: 'yes' }, code: 'invalid-package' },
-    { label: 'empty name', body: { mode: 'update-and-restart', name: '' }, code: 'invalid-package' },
-    { label: 'padded name', body: { mode: 'update-and-restart', name: ' easydsh ' }, code: 'invalid-package' },
-    { label: 'non-string name', body: { mode: 'update-and-restart', name: 42 }, code: 'invalid-package' },
-    { label: 'option-like name', body: { mode: 'update-and-restart', name: '--global' }, code: 'invalid-package' },
-    { label: 'unknown name', body: { mode: 'update-and-restart', name: 'not-installed' }, code: 'invalid-package' },
-  ]
-  for (const scenario of scenarios) {
-    const { spawn, calls } = fakeSpawn()
-    const state = freshRestartState()
-    const res = apiResponse()
-    await handleApi(restartProbeContext().ctx, restartRequest({ body: scenario.body }), res, OWNER_PEER, {
-      platform: 'darwin',
-      state,
-      now: () => 1000,
+test('updatePluginFromUi respects DSH package.json.lock and .plugin-manager/run.json (F3)', async () => {
+  const profileDir = await makeProfile({ version: '0.13.2' })
+  const { ctx } = makeHmrCtx()
+  const lockPath = join(profileDir, 'package.json.lock')
+
+  // Live holder in package.json.lock -> 409 update-in-progress
+  await writeFile(lockPath, '99999\n')
+  await assert.rejects(
+    () => updatePluginFromUi(ctx, {
+      state: { inFlight: false, reloadStatus: null },
       profileDir,
-      spawn,
-      env: {},
-      execPath: RUNTIME_NODE,
-    })
-    assert.equal(res.status, 400, scenario.label)
-    const payload = JSON.parse(res.body)
-    assert.equal(payload.ok, false, scenario.label)
-    assert.equal(payload.code, scenario.code, scenario.label)
-    assert.equal(calls.length, 0, `${scenario.label} must not spawn the helper`)
-    assert.equal(state.inFlight, false, scenario.label)
-    assert.equal(res.body.includes(profileDir), false, scenario.label)
-  }
-  assert.deepEqual((await readdir(profileDir)).sort(), ['node_modules', 'package.json'], 'rejected requests write no log or status file')
+      pnpm: RUNTIME_PNPM,
+      isAlive: (pid) => pid === 99999,
+      runUpdate: async () => ({ ok: true, before: '0.13.2', after: '0.13.2' }),
+    }),
+    (err) => err?.statusCode === 409 && err?.code === 'update-in-progress',
+  )
 
-  // all: true on a profile without any github:chenpey dependency is an empty list.
-  for (const dependencies of [{}, { 'third-party': '^1.0.0' }, { 'other-owner': 'github:someone/easysuite#main' }]) {
-    const emptyProfile = await makeProfile({ dependencies })
-    const { spawn, calls } = fakeSpawn()
-    const state = freshRestartState()
-    const res = apiResponse()
-    await handleApi(restartProbeContext().ctx, restartRequest({ body: { mode: 'update-and-restart', all: true } }), res, OWNER_PEER, {
-      platform: 'darwin',
-      state,
-      now: () => 1000,
-      profileDir: emptyProfile,
-      spawn,
-      env: {},
-      execPath: RUNTIME_NODE,
-    })
-    assert.equal(res.status, 400, JSON.stringify(dependencies))
-    assert.equal(JSON.parse(res.body).code, 'invalid-package', JSON.stringify(dependencies))
-    assert.equal(calls.length, 0)
-    assert.equal(state.inFlight, false)
-  }
-})
-
-test('GET /config reports bootId, canRestart and only the current boot restart status', async () => {
-  const profileDir = await makeProfile()
-  const getConfig = async (options) => {
-    const res = apiResponse()
-    await handleApi(configStateContext(), configGetRequest(), res, OWNER_PEER, options)
-    assert.equal(res.status, 200)
-    return { res, payload: JSON.parse(res.body) }
-  }
-  const first = await getConfig({ profileDir, platform: 'darwin' })
-  assert.equal(first.payload.bootId, BOOT_ID)
-  assert.equal(first.payload.canRestart, true)
-  assert.equal(first.payload.restart, null)
-  const second = await getConfig({ profileDir, platform: 'darwin' })
-  assert.equal(second.payload.bootId, first.payload.bootId, 'bootId is stable inside one Host boot')
-  for (const platform of ['win32', 'linux']) {
-    assert.equal((await getConfig({ profileDir, platform })).payload.canRestart, true, platform)
-  }
-  assert.equal((await getConfig({ profileDir, platform: 'freebsd' })).payload.canRestart, false)
-
-  // A status written by the helper for this boot is exposed with whitelisted fields only.
-  assert.equal(writeRestartStatus(profileDir, {
-    bootId: BOOT_ID,
-    phase: 'failed',
-    code: 'quit-timeout',
-    stderr: 'secret-token-output',
-    logPath: '/Users/alice/secret/easydsh-restart.log',
-  }), true)
-  const failed = await getConfig({ profileDir, platform: 'darwin' })
-  assert.deepEqual(failed.payload.restart, { phase: 'failed', code: 'quit-timeout' })
-  assert.equal(failed.res.body.includes('/Users/'), false)
-  assert.equal(failed.res.body.includes('secret-token-output'), false)
-
-  // A status from another boot (before a real restart) is ignored.
-  await writeFile(join(profileDir, 'easydsh-restart-status.json'), JSON.stringify({ bootId: 'other-boot', phase: 'failed', code: 'update-failed' }))
-  assert.equal((await getConfig({ profileDir, platform: 'darwin' })).payload.restart, null)
-  // Unknown phase is dropped; unknown code becomes null.
-  await writeFile(join(profileDir, 'easydsh-restart-status.json'), JSON.stringify({ bootId: BOOT_ID, phase: 'exploded', code: 'quit-timeout' }))
-  assert.equal((await getConfig({ profileDir, platform: 'darwin' })).payload.restart, null)
-  await writeFile(join(profileDir, 'easydsh-restart-status.json'), JSON.stringify({ bootId: BOOT_ID, phase: 'updating', code: 'rm -rf /' }))
-  assert.deepEqual((await getConfig({ profileDir, platform: 'darwin' })).payload.restart, { phase: 'updating', code: null })
-  await writeRestartStatus(profileDir, buildRestartStatus({ bootId: BOOT_ID, phase: 'restarting', startedAt: 10 }))
-  assert.deepEqual((await getConfig({ profileDir, platform: 'darwin' })).payload.restart, { phase: 'restarting', code: null })
-})
-
-test('profile resolution penetrates the pnpm store and the helper prefers the installed profile copy', async () => {
-  const profileDir = await makeProfile({ helper: false })
-  const pnpmModule = join(profileDir, 'node_modules', '.pnpm', 'easydsh@0.11.13', 'node_modules', 'easydsh', 'dist', 'admin.js')
-  const pnpmPackage = join(profileDir, 'node_modules', '.pnpm', 'easydsh@0.11.13', 'node_modules', 'easydsh', 'package.json')
-  const existing = [
-    join(profileDir, 'package.json'),
-    join(profileDir, 'node_modules'),
-    pnpmPackage,
-  ]
-  const exists = (candidate) => existing.includes(candidate)
-  const readPackage = (file) => (file === join(profileDir, 'package.json')
-    ? { name: 'dsh-profile-desktop', dsh: { profile: { bundles: ['easydsh'] } } }
-    : { name: 'easydsh', dsh: { bundle: {}, client: {} } })
-  assert.equal(profileDirFromModuleFile(pnpmModule, { exists, readPackage }), profileDir)
-  assert.equal(profileDirFromModuleFile(join(profileDir, 'node_modules', 'easydsh', 'dist', 'admin.js'), { exists, readPackage }), profileDir)
-  assert.equal(profileDirFromModuleFile('/tmp/standalone/dist/admin.js', { exists: () => false, readPackage }), null)
-
-  const dshHome = join(RESTART_FIXTURE_ROOT, 'dsh-home')
-  const fallbackProfile = join(dshHome, 'profiles', 'desktop')
-  await mkdir(fallbackProfile, { recursive: true })
-  await writeFile(join(fallbackProfile, 'package.json'), '{}')
-  assert.equal(resolveProfileDir({
-    moduleUrl: pathToFileURL('/tmp/no-such/dist/admin.js').href,
-    env: { DSH_HOME: dshHome },
-    exists: (candidate) => candidate === join(fallbackProfile, 'package.json'),
-    readPackage: () => ({}),
-  }), fallbackProfile)
-  assert.equal(resolveProfileDir({
-    moduleUrl: pathToFileURL('/tmp/no-such/dist/admin.js').href,
-    env: { DSH_HOME: join(RESTART_FIXTURE_ROOT, 'no-home') },
-    exists: () => false,
-    readPackage: () => ({}),
-  }), null)
-
-  const installedProfile = await makeProfile()
-  assert.equal(resolveHelperScript(installedProfile, { moduleUrl: pathToFileURL('/tmp/no-such/dist/admin.js').href }),
-    join(installedProfile, 'node_modules', 'easydsh', 'scripts', 'easydsh-restart.mjs'))
-  const binProfile = join(RESTART_FIXTURE_ROOT, 'bin-profile')
-  const binShim = join(binProfile, 'node_modules', '.bin', 'easydsh-restart')
-  assert.equal(resolveHelperScript(binProfile, {
-    moduleUrl: pathToFileURL('/tmp/no-such/dist/admin.js').href,
-    exists: (candidate) => candidate === binShim,
-  }), binShim)
-  const repoScript = fileURLToPath(new URL('../scripts/easydsh-restart.mjs', import.meta.url))
-  assert.equal(resolveHelperScript(join(RESTART_FIXTURE_ROOT, 'empty-profile'), { moduleUrl: import.meta.url }), repoScript)
-  assert.equal(resolveHelperScript(join(RESTART_FIXTURE_ROOT, 'empty-profile'), {
-    moduleUrl: pathToFileURL('/tmp/no-such/dist/admin.js').href,
-    exists: (candidate) => candidate === repoScript,
-  }), null)
-
-  assert.deepEqual(sanitizeRestartStatus({ bootId: BOOT_ID, phase: 'failed', code: 'update-failed' }, BOOT_ID), { phase: 'failed', code: 'update-failed' })
-  assert.equal(sanitizeRestartStatus({ bootId: 'other', phase: 'failed', code: 'update-failed' }, BOOT_ID), null)
-  assert.equal(sanitizeRestartStatus({ bootId: BOOT_ID, phase: 'bogus' }, BOOT_ID), null)
-  assert.equal(sanitizeRestartStatus(null, BOOT_ID), null)
-  assert.equal(sanitizeRestartStatus({ bootId: BOOT_ID, phase: 'done' }, ''), null)
-  assert.deepEqual(sanitizeRestartStatus({ bootId: BOOT_ID, phase: 'done' }, BOOT_ID), { phase: 'done', code: null })
-
-  // The boot-independent summary keeps the same whitelist and nothing else.
-  assert.deepEqual(sanitizeRestartSummary({
-    phase: 'failed',
-    code: 'open-failed',
-    startedAt: 10,
-    finishedAt: 20,
-    bootId: BOOT_ID,
-    log: '/Users/alice/easydsh-restart.log',
-  }), { phase: 'failed', code: 'open-failed', startedAt: 10, finishedAt: 20 })
-  // A successful restart carries no code at all.
-  assert.deepEqual(sanitizeRestartSummary({ phase: 'done', startedAt: 10, finishedAt: 20 }), { phase: 'done', startedAt: 10, finishedAt: 20 })
-  assert.equal(Object.hasOwn(sanitizeRestartSummary({ phase: 'done', startedAt: 10, finishedAt: 20 }), 'code'), false)
-  // An unknown code is dropped, not passed through.
-  assert.deepEqual(sanitizeRestartSummary({ phase: 'failed', code: 'rm -rf /', startedAt: 10, finishedAt: 20 }), {
-    phase: 'failed',
-    startedAt: 10,
-    finishedAt: 20,
+  // Stale lock (dead PID) is taken over and cleaned up
+  const taken = await updatePluginFromUi(ctx, {
+    state: { inFlight: false, reloadStatus: null },
+    profileDir,
+    pnpm: RUNTIME_PNPM,
+    isAlive: () => false,
+    runUpdate: async () => ({ ok: true, before: '0.13.2', after: '0.13.2' }),
   })
-  // An interrupted restart has no finish time: the phase alone still reports it.
-  assert.deepEqual(sanitizeRestartSummary({ phase: 'failed', startedAt: 10 }), { phase: 'failed', startedAt: 10 })
-  assert.deepEqual(sanitizeRestartSummary({ phase: 'updating', startedAt: 10 }), { phase: 'updating', startedAt: 10 })
-  for (const raw of [
-    null,
-    'failed',
-    [],
-    { phase: 'bogus', startedAt: 10, finishedAt: 20 },
-    { phase: 'failed', startedAt: '10', finishedAt: 20 },
-    { phase: 'failed', finishedAt: 20 },
-    { phase: 'failed', startedAt: Number.NaN, finishedAt: 20 },
-  ]) {
-    assert.equal(sanitizeRestartSummary(raw), null, JSON.stringify(raw))
-  }
+  assert.equal(taken.statusCode, 200)
 
-  // The reader is injectable: a missing, unreadable or damaged file is null.
-  assert.equal(readRestartSummary('', () => '{}'), null)
-  assert.equal(readRestartSummary(undefined, () => '{}'), null)
-  assert.equal(readRestartSummary('/profile', () => { throw new Error('ENOENT') }), null)
-  assert.equal(readRestartSummary('/profile', () => '{'), null)
-  assert.deepEqual(readRestartSummary('/profile', (file) => {
-    assert.equal(file, join('/profile', RESTART_LAST_FILENAME))
-    return JSON.stringify({ phase: 'failed', code: 'busy-again', startedAt: 10, finishedAt: 20 })
-  }), { phase: 'failed', code: 'busy-again', startedAt: 10, finishedAt: 20 })
+  // Active .plugin-manager/run.json with grouped:true probes -pid on POSIX -> 409 update-in-progress
+  await mkdir(join(profileDir, '.plugin-manager'), { recursive: true })
+  const runFile = join(profileDir, '.plugin-manager', 'run.json')
+  await writeFile(runFile, JSON.stringify({ pid: 88888, grouped: true }) + '\n')
+  const probedPids = []
+  await assert.rejects(
+    () => updatePluginFromUi(ctx, {
+      state: { inFlight: false, reloadStatus: null },
+      profileDir,
+      pnpm: RUNTIME_PNPM,
+      isAlive: (pid) => { probedPids.push(pid); return pid === -88888 },
+      runUpdate: async () => ({ ok: true, before: '0.13.2', after: '0.13.2' }),
+    }),
+    (err) => err?.statusCode === 409 && err?.code === 'update-in-progress',
+  )
+  if (process.platform !== 'win32') assert.deepEqual(probedPids, [-88888])
 
-  // A real file written by the helper reads back with the same whitelist.
-  const summaryProfile = await makeProfile()
-  assert.equal(writeRestartSummary(summaryProfile, buildRestartSummary({
-    phase: 'failed',
-    code: 'quit-timeout',
-    startedAt: 1,
-    finishedAt: 2,
-  })), true)
-  assert.deepEqual(readRestartSummary(summaryProfile), { phase: 'failed', code: 'quit-timeout', startedAt: 1, finishedAt: 2 })
+  // Malformed .plugin-manager/run.json fails closed -> 409 update-in-progress
+  await writeFile(runFile, JSON.stringify({ pid: 88888 }))
+  await assert.rejects(
+    () => updatePluginFromUi(ctx, {
+      state: { inFlight: false, reloadStatus: null },
+      profileDir,
+      pnpm: RUNTIME_PNPM,
+      isAlive: () => false,
+      runUpdate: async () => ({ ok: true, before: '0.13.2', after: '0.13.2' }),
+    }),
+    (err) => err?.statusCode === 409 && err?.code === 'update-in-progress',
+  )
+  await rm(runFile, { force: true })
+})
+
+test('runPnpmUpdateAsync writes .plugin-manager/run.json on spawn, clears after ESRCH on close, and preserves on orphan timeout (F3)', async () => {
+  const profileDir = await makeProfile({ version: '0.13.2' })
+  const { ctx } = makeHmrCtx()
+  const runFile = join(profileDir, '.plugin-manager', 'run.json')
+
+  // 1. Normal run: run.json exists with { pid, grouped } while child runs, and is removed after close + ESRCH
+  let observedRecord = null
+  const okOutcome = await updatePluginFromUi(ctx, {
+    state: { inFlight: false, reloadStatus: null },
+    profileDir,
+    pnpm: RUNTIME_PNPM,
+    platform: 'darwin',
+    kill: (_pid, sig) => {
+      if (sig === 0) throw Object.assign(new Error('ESRCH'), { code: 'ESRCH' })
+    },
+    spawn: () => {
+      const child = new EventEmitter()
+      child.pid = 51515
+      child.stdout = new EventEmitter()
+      child.stderr = new EventEmitter()
+      child.kill = () => {}
+      setTimeout(() => {
+        observedRecord = JSON.parse(readFileSync(runFile, 'utf8'))
+        child.emit('close', 0)
+      }, 10)
+      return child
+    },
+  })
+  assert.equal(okOutcome.statusCode, 200)
+  assert.deepEqual(observedRecord, { pid: 51515, grouped: true })
+  assert.equal(existsSync(runFile), false, 'run.json must be removed after close + ESRCH')
+
+  // 2. Orphan timeout: killSettleMs expires without close -> run.json is PRESERVED and blocks subsequent writer even after stale lock takeover
+  await assert.rejects(
+    () => updatePluginFromUi(ctx, {
+      state: { inFlight: false, reloadStatus: null },
+      profileDir,
+      pnpm: RUNTIME_PNPM,
+      timeoutMs: 10,
+      killGraceMs: 10,
+      killSettleMs: 15,
+      platform: 'darwin',
+      kill: () => {},
+      spawn: () => {
+        const child = new EventEmitter()
+        child.pid = 61616
+        child.stdout = new EventEmitter()
+        child.stderr = new EventEmitter()
+        child.kill = () => {}
+        return child
+      },
+    }),
+    (err) => err?.statusCode === 504 && err?.code === 'update-timeout',
+  )
+  assert.equal(existsSync(runFile), true, 'run.json must stay on disk when child never closed')
+  assert.deepEqual(JSON.parse(readFileSync(runFile, 'utf8')), { pid: 61616, grouped: true })
+
+  // Simulate dead Host leaving stale package.json.lock while orphan pnpm group 61616 is still alive
+  await writeFile(join(profileDir, 'package.json.lock'), '77777\n')
+  await assert.rejects(
+    () => updatePluginFromUi(ctx, {
+      state: { inFlight: false, reloadStatus: null },
+      profileDir,
+      pnpm: RUNTIME_PNPM,
+      isAlive: (pid) => pid === -61616,
+      runUpdate: async () => ({ ok: true, before: '0.13.2', after: '0.13.2' }),
+    }),
+    (err) => err?.statusCode === 409 && err?.code === 'update-in-progress',
+  )
 })

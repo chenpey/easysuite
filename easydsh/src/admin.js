@@ -1034,6 +1034,9 @@ async function provisionFromUiLocked(ctx, headers, body, options = {}) {
     }
     throw error
   }
+  if (provisioned.accessPublicOverridesStatus === 'failed') {
+    ctx.logger?.warn?.('easydsh: 配置 Access PWA 公开路径覆盖失败（已降级，不影响远程访问）', provisioned.accessPublicOverridesError ?? '')
+  }
   ensureNotAborted()
   const nextConfig = {
     ...patch,
@@ -1114,6 +1117,10 @@ async function provisionFromUiLocked(ctx, headers, body, options = {}) {
       accessAppManaged: provisioned.accessAppManaged === true,
       accessPoliciesUnchanged: provisioned.accessPoliciesUnchanged === true,
       accessPoliciesUpdated: provisioned.accessPoliciesUpdated === true,
+      accessPublicOverridesStatus: provisioned.accessPublicOverridesStatus,
+      ...(typeof provisioned.accessPublicOverridesError === 'string' && provisioned.accessPublicOverridesError !== ''
+        ? { accessPublicOverridesError: provisioned.accessPublicOverridesError }
+        : {}),
       tunnelCreated: provisioned.tunnelCreated,
       dnsRecordCreated: provisioned.dnsRecordCreated,
       dnsRecordUpdated: provisioned.dnsRecordUpdated,

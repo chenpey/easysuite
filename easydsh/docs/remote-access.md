@@ -8,6 +8,7 @@ EasyDSH 是一个用来远程连接 DSH 的插件：把本机 DSH Web UI 发布�
 - **Host 内身份验证**：校验 Cloudflare Access JWT / JWKS、issuer、audience、有效期与允许时钟偏差（0–120 秒），支持未知 `kid` 的平滑刷新与 JWKS 公钥缓存。验证通过且命中允许身份后建立 DSH `owner` Peer。
 - **身份允许列表**：`allowedIdentities` 支持完整邮箱、`@域名` 与 `sub:<subject>`；留空时接受该 Access 应用允许的全部登录用户。一键托管策略支持完整邮箱与 `@域名`。
 - **可信回环连接**：适配 DSH webServer 的明文回环 HTTP 监听，由 Cloudflare 边缘终止 TLS；支持 `localhost`、`*.localhost`、`127.0.0.0/8` 与 `::1`。
+- **手机安装 PWA**：一键配置会自动为受管单主机 Access 应用补齐 DSH Web UI 的 PWA manifest 与图标静态资源（`/manifest.webmanifest`、`/icon-192.png`、`/icon-512.png`、`/icon-maskable-512.png`、`/apple-touch-icon.png`、`/favicon.svg`、`/favicon-dark.svg` 共 7 条公开路径覆盖），手机浏览器在未登录前也能拉取这些文件，因此可以直接「添加到主屏幕」或安装为 PWA；写入后自动读回核对，确认全部覆盖生效。
 - **顺畅的登录回跳**：Access 登录完成回到公网主机名时，插件自动完成一次同源刷新再进入 DSH，并用瞬态安全 Cookie 保持流程幂等。
 - **安全的进程与凭据**：`cloudflared` 以 Token 模式启动并带 `--no-autoupdate`；环境变量按白名单清理。Cloudflare API Token、Tunnel Token、VAPID 私钥（`EASYDSH_VAPID_PRIVATE_KEY`）与推送订阅记录（`easydsh-admin/push-subscriptions`）由 DSH Credentials 托管，仅驻留内存与凭据存储。
 - **Web Push 推送通知**：`easydsh-admin` 常驻并注册精确匿名路由 `GET/HEAD /sw.js`（Service Worker 脚本内联提供，无 fetch 拦截、无离线缓存，`push` 必调 `showNotification` 以兼容 iOS，点击通知聚焦同源窗口或打开 `/`），同时在 `/easydsh/api/push/{status,subscribe,unsubscribe,test}` 提供 owner-only 且允许经 Cloudflare 公网访问的推送管理接口。推送在顶层任务满足三类条件之一时触发：**整个任务完成**（所有 turn、维护任务、子代理树、后台 job、goal 自动轮次与定时提醒均已结束并经 3 秒静默确认）、**任务中断或疑似卡住**（错误、输出触顶、pre-step 暂停、非用户主动取消、goal 阻塞，或模型路由持续重试达到卡住阈值）、**需要你做过程决策**（工具审批、用户提问、计划确认、模型主动暂停 goal）。中间 turn、流式进度、子代理与侧边对话内部事件、goal 自动续跑间隙、存在运行中后台 job 或定时提醒时的空闲、自动放行的审批、用户主动取消与离线修复/fork 标记保持静默。通知载荷 100% 自包含并加密（RFC 8291 `Content-Encoding: aes128gcm`，RFC 8292 VAPID ES256），锁屏文案只含固定摘要与清洗后的会话标题/工具名/问题摘要，不含会话 ID、凭据、文件路径、工具参数或原始错误信息；投递按 `TTL`/`Urgency`/`Topic` 聚合，404/410 自动清理失效订阅，429 按 `Retry-After` 重试，5xx 与超时按指数退避重试至多 3 次，成功与临时失败不写盘，诊断时间戳与最近错误码仅驻留内存。
@@ -19,7 +20,7 @@ EasyDSH 是一个用来远程连接 DSH 的插件：把本机 DSH Web UI 发布�
 在 EasyDSH 包详情页的「设置」页签填入公网主机名与 Cloudflare API Token，点击 **自动配置并启用**，插件会自动完成全部云端与本地配置：
 
 1. 校验 Token 并解析目标 Zone、Account 与 Zero Trust 团队域。
-2. 查找或创建单主机 `self_hosted` Access 应用与 Allow 策略。
+2. 查找或创建单主机 `self_hosted` Access 应用与 Allow 策略，并为受管 Access 应用写入 PWA 静态资源的公开路径覆盖。
 3. 查找或创建共享 Tunnel，并将对应主机名的 ingress 指向当前 DSH 回环地址。
 4. 查找或创建指向 Tunnel 的 DNS CNAME。
 5. 将公网主机名加入 `connection.trustedHosts`，保存配置与凭据并启用远程访问。
@@ -28,6 +29,7 @@ EasyDSH 是一个用来远程连接 DSH 的插件：把本机 DSH Web UI 发布�
 
 - **统一命名**：新建资源使用 Access 应用 `EasyDSH <主机名>`、策略 `EasyDSH allow` 与共享 Tunnel `easydsh`。
 - **资源复用**：已存在的同主机名 Access 应用、共享 Tunnel 与匹配 CNAME 可以直接复用；支持平滑接管既有 EasyDSH 部署资源。
+- **PWA 公开路径覆盖**：新建 Access 应用时直接写入 7 条 PWA 静态资源公开路径覆盖；复用 EasyDSH 托管的单策略 Access 应用时按需补齐（你在 Cloudflare 控制台自行添加的既有覆盖项原样保留，已有全部路径时保持原样、不重写应用）；应用策略由你自定义或已改为 reusable 策略时保持原样并在设置页给出提示。覆盖写入后先校验 Allow 策略并在需要时自动恢复，再读回核对全部公开路径；覆盖项未能生效时远程访问照常启用，设置页会给出降级提示。
 - **默认子域名**：公网主机名留空时，Token 可访问唯一 Zone 即自动使用 `dsh.<该 Zone>`。
 - **默认允许身份**：允许身份留空时，自动使用 Cloudflare 账号邮箱创建 Allow 策略，也可以在设置页填写允许身份后重新一键配置。
 - **端口自动同步**：启用后每次 DSH 启动并绑定新的回环端口，插件会在启动 `cloudflared` 前自动把共享 Tunnel 中对应主机名的 ingress `service` 更新为当前 `webServer.getOrigin()`，同时保留其他主机名、路径规则、`originRequest` 与 catch-all 规则。

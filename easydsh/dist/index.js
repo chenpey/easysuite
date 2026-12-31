@@ -1396,6 +1396,16 @@ var SHARED_TUNNEL_NAME = "easydsh";
 var PAGE_SIZE = 100;
 var MAX_PAGES = 20;
 var ACCESS_SESSION_DURATION = "720h";
+var PWA_PUBLIC_OVERRIDE_PATHS = Object.freeze([
+  "/manifest.webmanifest",
+  "/icon-192.png",
+  "/icon-512.png",
+  "/icon-maskable-512.png",
+  "/apple-touch-icon.png",
+  "/favicon.svg",
+  "/favicon-dark.svg"
+]);
+var ACCESS_OVERRIDES_API_VERSION = "2026-12-01.rolling";
 function createBudget(totalMs, externalSignal) {
   const effectiveSignal = externalSignal === void 0 ? AbortSignal.timeout(totalMs) : AbortSignal.any([externalSignal, AbortSignal.timeout(totalMs)]);
   return { externalSignal, effectiveSignal };
@@ -1516,7 +1526,7 @@ function createCloudflareClient({
 }) {
   const bearer = normalizeCloudflareApiToken(token);
   const base = apiBase.replace(/\/+$/, "");
-  async function request(method, path, body) {
+  async function request(method, path, body, { headers: extraHeaders } = {}) {
     const retryable = method === "GET" || method === "HEAD";
     const maxAttempts = retryable ? 3 : 1;
     const retryableStatus = (status) => status === 429 || status === 502 || status === 503 || status === 504;
@@ -1538,6 +1548,7 @@ function createCloudflareClient({
           method,
           redirect: "error",
           headers: {
+            ...extraHeaders,
             authorization: `Bearer ${bearer}`,
             accept: "application/json",
             ...body === void 0 ? {} : { "content-type": "application/json" }
@@ -1707,29 +1718,61 @@ function createCloudflareClient({
     }
     return found;
   }
-  async function createAccessApplication(accountId, hostname, include) {
-    const payload = await request("POST", `/accounts/${encodeURIComponent(accountId)}/access/apps`, {
-      name: `${displayName} ${hostname}`,
-      domain: hostname,
-      type: "self_hosted",
-      session_duration: ACCESS_SESSION_DURATION,
-      app_launcher_visible: false,
-      http_only_cookie_attribute: true,
-      policies: [{
-        name: `${displayName} allow`,
-        decision: "allow",
-        precedence: 1,
-        include
-      }]
-    });
+  async function getAccessApplication(accountId, appId) {
+    const payload = await request(
+      "GET",
+      `/accounts/${encodeURIComponent(accountId)}/access/apps/${encodeURIComponent(appId)}`,
+      void 0,
+      { headers: { "api-version": ACCESS_OVERRIDES_API_VERSION } }
+    );
+    return payload.result;
+  }
+  async function createAccessApplication(accountId, hostname, include, { publicOverrides = true } = {}) {
+    const payload = await request(
+      "POST",
+      `/accounts/${encodeURIComponent(accountId)}/access/apps`,
+      {
+        name: `${displayName} ${hostname}`,
+        domain: hostname,
+        type: "self_hosted",
+        session_duration: ACCESS_SESSION_DURATION,
+        app_launcher_visible: false,
+        http_only_cookie_attribute: true,
+        ...publicOverrides ? { destinations: [{ type: "public", uri: hostname, overrides: buildPwaPublicOverrides() }] } : {},
+        policies: [{
+          name: `${displayName} allow`,
+          decision: "allow",
+          precedence: 1,
+          include
+        }]
+      },
+      publicOverrides ? { headers: { "api-version": ACCESS_OVERRIDES_API_VERSION } } : {}
+    );
     const app = payload.result;
     if (typeof app?.aud !== "string" || app.aud === "") {
       throw new CloudflareApiError("Cloudflare \u521B\u5EFA Access \u5E94\u7528\u540E\u6CA1\u6709\u8FD4\u56DE AUD\u3002", { code: "invalid-response" });
     }
     return app;
   }
+  async function updateAccessApplication(accountId, appId, body) {
+    const payload = await request(
+      "PUT",
+      `/accounts/${encodeURIComponent(accountId)}/access/apps/${encodeURIComponent(appId)}`,
+      body,
+      { headers: { "api-version": ACCESS_OVERRIDES_API_VERSION } }
+    );
+    return payload.result;
+  }
   async function deleteAccessApplication(accountId, appId) {
     return request("DELETE", `/accounts/${encodeURIComponent(accountId)}/access/apps/${encodeURIComponent(appId)}`);
+  }
+  async function createAccessPolicy(accountId, appId, body) {
+    const payload = await request(
+      "POST",
+      `/accounts/${encodeURIComponent(accountId)}/access/apps/${encodeURIComponent(appId)}/policies`,
+      body
+    );
+    return payload.result;
   }
   async function listAccessPolicies(accountId, appId) {
     const policies = [];
@@ -1859,9 +1902,12 @@ function createCloudflareClient({
     getOrganization,
     findAccessApplication,
     listAccessApplications,
+    getAccessApplication,
     createAccessApplication,
+    updateAccessApplication,
     deleteAccessApplication,
     listAccessPolicies,
+    createAccessPolicy,
     updateAccessPolicy,
     findTunnel,
     createTunnel,
@@ -1963,6 +2009,9 @@ function parsePublicDestination(uri) {
   const hostname = rawHostname.replace(/\.+$/, "");
   if (hostname === "") return void 0;
   return { hostname, path };
+}
+function buildPwaPublicOverrides() {
+  return PWA_PUBLIC_OVERRIDE_PATHS.map((path_pattern) => ({ behavior: "public", path_pattern }));
 }
 function tunnelNameFor() {
   return SHARED_TUNNEL_NAME;

@@ -1,6 +1,6 @@
 # EasyDSH 远程访问
 
-当前版本：`0.16.0`
+当前版本：`0.16.1`
 
 **在外也能连上自己的 DSH。** EasyDSH 是一个独立的 DSH 插件：把本机 DSH Web UI 经 Cloudflare Tunnel + Access 发布到一个固定 HTTPS 域名，手机、平板或另一台电脑打开浏览器、登录后即可进入自己的 DSH——无需开放入站端口，也不用记随 DSH 启动变化的本地端口。
 
@@ -30,7 +30,7 @@ dsh plugin --profile desktop exec easydsh-uninstall --apply
 ## 核心特性
 
 - **随处连接 DSH**：一个固定 HTTPS 域名访问本机 DSH，电脑、手机、平板浏览器通用；隧道由本机 `cloudflared` 主动向外建立，无需开放入站端口。
-- **一键配置**：填写公网主机名与 Cloudflare API Token，自动创建或复用 Access 应用、Allow 策略、共享 Tunnel、ingress 规则与 DNS CNAME，并自动保存启用。
+- **一键配置**：填写公网主机名与 Cloudflare API Token，自动创建或复用 Access 应用、Allow 策略、共享 Tunnel、ingress 规则与 DNS CNAME，并自动保存启用；同时为受管 Access 应用放行 DSH Web UI 的 PWA manifest 与图标静态资源（公开路径覆盖），手机浏览器可直接安装 PWA。
 - **端口自动同步**：DSH Desktop 每次启动绑定新的回环端口时，自动把共享 Tunnel 对应主机名的 ingress 指向当前 DSH 地址，重启后也能直接访问。
 - **只有你能进**：在 Host 进程内完成 Cloudflare Access JWT / JWKS 校验、允许身份过滤（完整邮箱、`@域名`、`sub:<subject>`）与 `owner` 会话建立。
 - **凭据安全管理**：Cloudflare API Token 与 Tunnel Token 保存在 DSH Credentials（`CLOUDFLARE_API_TOKEN`、`CLOUDFLARE_TUNNEL_TOKEN`），不写入明文配置、不回显、不记日志。
@@ -56,6 +56,7 @@ dsh plugin --profile desktop exec easydsh-uninstall --apply
 ![EasyDSH 配置入口：在 EasyDSH 包详情页的「设置」页签中填写公网主机名与 Cloudflare API Token](docs/config-entry.svg)
 
 - 允许身份留空时，新建策略默认放行 Cloudflare 账号邮箱，也可以在设置页填入完整邮箱、`@域名` 或 `sub:<subject>`。
+- 一键配置会为受管 Access 应用自动配置 PWA 静态资源的公开路径覆盖（`/manifest.webmanifest`、图标与 favicon 共 7 条），手机浏览器在未登录前也能拉取这些文件，可直接添加到主屏幕或安装为 PWA；写入后自动读回核对，覆盖项未能生效时在设置页提示且不影响远程访问。
 - 公网主机名留空时，Token 可访问唯一 Zone 的情况下自动使用 `dsh.<该 Zone>`。
 - 经 Cloudflare 公网访问设置页时自动只读；在本机 DSH 页面即可完成全部配置。
 

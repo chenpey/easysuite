@@ -1071,6 +1071,48 @@ test('reused Access application notices follow policy facts and never claim poli
   assert.equal(tokenInput(updatedEn.page).props.value, 'pasted-token')
 })
 
+test('provision notices surface the Access PWA public override status for skipped and failed results', async () => {
+  const probe = await mountSettings(serverState(), { useDictionary: true, locale: 'zh' })
+  for (const key of ['provisionedPwaOverridesFailed', 'provisionedPwaOverridesSkipped']) {
+    assert.equal(typeof probe.dictionaries.zh[key], 'string'); assert.ok(probe.dictionaries.zh[key].length > 0)
+    assert.equal(typeof probe.dictionaries.en[key], 'string'); assert.ok(probe.dictionaries.en[key].length > 0)
+  }
+  const run = async (provision, locale) => {
+    const payload = { ...serverState({ enabled: true, publicHostname: 'dsh.example.com', teamDomain: 'https://team.cloudflareaccess.com', audience: 'aud-1', apiTokenConfigured: true, tokenSource: 'stored' }), provision }
+    const page = await mountSettings(serverState({ enabled: false, publicHostname: 'dsh.example.com' }), {
+      useDictionary: true,
+      locale,
+      postResponse: async (url) => { assert.equal(url, PROVISION_URL); return jsonResponse(payload) },
+    })
+    await page.changeText('cfr-api-token', 'pasted-token')
+    await page.clickProvision()
+    return { page, notice: noticeOf(page), dict: page.dictionaries[locale] }
+  }
+  for (const locale of ['zh', 'en']) {
+    const reused = { accessAppReused: true, accessPoliciesUnchanged: true, accessPoliciesUpdated: false, apiTokenSaved: true }
+    const updated = await run({ ...reused, accessPublicOverridesStatus: 'updated' }, locale)
+    assert.equal(updated.notice.props.children, updated.dict.provisionedReused)
+    assert.equal(updated.notice.props.role, 'status')
+    const unchanged = await run({ ...reused, accessPublicOverridesStatus: 'unchanged' }, locale)
+    assert.equal(unchanged.notice.props.children, unchanged.dict.provisionedReused)
+    assert.equal(unchanged.notice.props.role, 'status')
+    const skipped = await run({ ...reused, accessPublicOverridesStatus: 'skipped' }, locale)
+    assert.equal(skipped.notice.props.children, `${skipped.dict.provisionedReused} ${skipped.dict.provisionedPwaOverridesSkipped}`)
+    assert.equal(skipped.notice.props.role, 'status')
+    assert.equal(tokenInput(skipped.page).props.value, '')
+    const failed = await run({ ...reused, accessPublicOverridesStatus: 'failed', accessPublicOverridesError: 'HTTP 400 overrides rejected' }, locale)
+    assert.equal(failed.notice.props.children, `${failed.dict.provisionedReused} ${failed.dict.provisionedPwaOverridesFailed} HTTP 400 overrides rejected`)
+    assert.equal(failed.notice.props.role, 'alert')
+    assert.equal(tokenInput(failed.page).props.value, '')
+    const failedWithoutDetail = await run({ ...reused, accessPublicOverridesStatus: 'failed' }, locale)
+    assert.equal(failedWithoutDetail.notice.props.children, `${failedWithoutDetail.dict.provisionedReused} ${failedWithoutDetail.dict.provisionedPwaOverridesFailed}`)
+    assert.equal(failedWithoutDetail.notice.props.role, 'alert')
+    const tokenUnsaved = await run({ ...reused, apiTokenSaved: false, accessPublicOverridesStatus: 'failed', accessPublicOverridesError: 'HTTP 400 overrides rejected' }, locale)
+    assert.equal(tokenUnsaved.notice.props.children, `${tokenUnsaved.dict.provisionTokenFailed} ${tokenUnsaved.dict.provisionedReused} ${tokenUnsaved.dict.provisionedPwaOverridesFailed} HTTP 400 overrides rejected`)
+    assert.equal(tokenInput(tokenUnsaved.page).props.value, 'pasted-token')
+  }
+})
+
 test('partial destructive cleanup without a stored token keeps the pasted token and retries with it', async () => {
   const initial = serverState({ enabled: true, publicHostname: 'dsh.example.com', teamDomain: 'https://team.cloudflareaccess.com', audience: 'aud-1', apiTokenConfigured: false })
   const cleaned = serverState({ enabled: false, publicHostname: 'dsh.example.com', apiTokenConfigured: false })

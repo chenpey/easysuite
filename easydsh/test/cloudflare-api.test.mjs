@@ -8,10 +8,21 @@ import {
   cleanupCloudflare,
   syncCloudflareIngress,
   withPublishedApplication,
+  ACCESS_OVERRIDES_API_VERSION,
+  PWA_PUBLIC_OVERRIDE_PATHS,
 } from '../src/cloudflare.js'
 
 const HOST = 'dsh.example.com'
 const SERVICE = 'http://127.0.0.1:3080'
+const pwaOverrides = () => PWA_PUBLIC_OVERRIDE_PATHS.map((path_pattern) => ({ behavior: 'public', path_pattern }))
+const neutralPolicyExtras = {
+  uid: 'uid-policy-neutral',
+  approval_required: false,
+  isolation_required: false,
+  purpose_justification_required: false,
+  approval_groups: [],
+  session_duration: '',
+}
 
 function makeFetch(handler) {
   const calls = []
@@ -65,7 +76,14 @@ test('provisionCloudflare creates the Access app, tunnel, ingress and DNS from o
       assert.equal(body.policies.length, 1)
       assert.equal(body.policies[0].decision, 'allow')
       assert.deepEqual(body.policies[0].include, [{ email: { email: 'owner@example.com' } }])
+      assert.deepEqual(body.destinations, [{ type: 'public', uri: HOST, overrides: pwaOverrides() }])
       return { status: 201, payload: { success: true, result: { id: 'app-1', aud: 'aud-1', domain: HOST } } }
+    }
+    if (method === 'GET' && pathname === '/accounts/acct-1/access/apps/app-1/policies') {
+      return { payload: { success: true, result: [{ id: 'policy-1', name: 'EasyDSH allow', decision: 'allow', include: [{ email: { email: 'owner@example.com' } }], exclude: [], require: [] }] } }
+    }
+    if (method === 'GET' && pathname === '/accounts/acct-1/access/apps/app-1') {
+      return { payload: { success: true, result: { id: 'app-1', aud: 'aud-1', domain: HOST, destinations: [{ type: 'public', uri: HOST, overrides: pwaOverrides() }] } } }
     }
     if (method === 'GET' && pathname === '/accounts/acct-1/cfd_tunnel') {
       assert.equal(query.get('name'), 'easydsh')
@@ -123,11 +141,17 @@ test('provisionCloudflare creates the Access app, tunnel, ingress and DNS from o
   assert.equal(result.tunnelCreated, true)
   assert.equal(result.dnsRecordCreated, true)
   assert.equal(result.ownerEmail, 'owner@example.com')
+  assert.equal(result.accessPublicOverridesStatus, 'updated')
+  assert.equal(result.accessPublicOverridesError, undefined)
   assert.equal(calls.every((call) => call.headers.authorization === 'Bearer secret-token'), true)
 })
 
 test('provisionCloudflare reuses existing resources and keeps other ingress rules', async () => {
-  const scenario = makeFetch(({ method, pathname, query, body }) => {
+  let existingApp = {
+    id: 'app-existing', name: `EasyDSH ${HOST}`, aud: 'aud-existing', type: 'self_hosted',
+    destinations: [{ type: 'public', uri: `https://${HOST}/` }],
+  }
+  const scenario = makeFetch(({ method, pathname, query, body, headers }) => {
     if (method === 'GET' && pathname === '/user/tokens/verify') return verify()
     if (method === 'GET' && pathname === '/zones' && query.get('name') === HOST) return { payload: { success: true, result: [] } }
     if (method === 'GET' && pathname === '/zones' && query.get('name') === 'example.com') return activeZone()
@@ -135,13 +159,25 @@ test('provisionCloudflare reuses existing resources and keeps other ingress rule
       return { payload: { success: true, result: { auth_domain: 'team.cloudflareaccess.com' } } }
     }
     if (method === 'GET' && pathname === '/accounts/acct-1/access/apps') {
-      return { payload: { success: true, result: [{ id: 'app-existing', name: `EasyDSH ${HOST}`, aud: 'aud-existing', type: 'self_hosted', destinations: [{ type: 'public', uri: `https://${HOST}/` }] }] } }
+      return { payload: { success: true, result: [existingApp] } }
     }
     if (method === 'GET' && pathname === '/accounts/acct-1/access/apps/app-existing/policies') {
       return { payload: { success: true, result: [{
         id: 'policy-existing', name: 'EasyDSH allow', decision: 'allow',
         include: [{ email: { email: 'alice@example.com' } }], exclude: [], require: [],
       }] } }
+    }
+    if (method === 'GET' && pathname === '/accounts/acct-1/access/apps/app-existing') {
+      return { payload: { success: true, result: existingApp } }
+    }
+    if (method === 'PUT' && pathname === '/accounts/acct-1/access/apps/app-existing') {
+      assert.equal(headers['api-version'], ACCESS_OVERRIDES_API_VERSION)
+      assert.deepEqual(body.destinations, [{ type: 'public', uri: HOST, overrides: pwaOverrides() }])
+      assert.deepEqual(body.policies, [{
+        name: 'EasyDSH allow', decision: 'allow', include: [{ email: { email: 'alice@example.com' } }], precedence: 1,
+      }])
+      existingApp = { ...existingApp, ...body, id: 'app-existing', aud: 'aud-existing' }
+      return { payload: { success: true, result: existingApp } }
     }
     if (method === 'GET' && pathname === '/accounts/acct-1/cfd_tunnel') {
       return { payload: { success: true, result: [{ id: 'tunnel-existing', name: body?.name ?? 'easydsh', config_src: 'cloudflare' }] } }
@@ -194,9 +230,10 @@ test('provisionCloudflare reuses existing resources and keeps other ingress rule
   assert.equal(result.accessAppReused, true)
   assert.equal(result.accessAppManaged, true)
   assert.equal(result.accessPoliciesUnchanged, true)
+  assert.equal(result.accessPublicOverridesStatus, 'updated')
   assert.equal(scenario.calls.some((call) => call.method === 'POST'), false)
   assert.equal(scenario.calls.some((call) => call.pathname === '/user'), false)
-  const put = scenario.calls.find((call) => call.method === 'PUT')
+  const put = scenario.calls.find((call) => call.method === 'PUT' && call.pathname === '/accounts/acct-1/cfd_tunnel/tunnel-existing/configurations')
   assert.ok(put, 'expected the ingress PUT to preserve other rules and options')
   assert.equal(put.body.config.ingress.some((rule) => rule.hostname === HOST && rule.service === SERVICE), true)
   assert.equal(scenario.calls.find((call) => call.method === 'PATCH').body.proxied, true)
@@ -241,6 +278,12 @@ test('a DNS record created before ingress write is re-read after PUT and stops b
     if (method === 'GET' && pathname === '/accounts/acct-1/access/apps') return { payload: { success: true, result: [] } }
     if (method === 'GET' && pathname === '/user') return { payload: { success: true, result: { email: 'owner@example.com' } } }
     if (method === 'POST' && pathname === '/accounts/acct-1/access/apps') return { status: 201, payload: { success: true, result: { id: 'app-1', aud: 'aud-1', domain: HOST } } }
+    if (method === 'GET' && pathname === '/accounts/acct-1/access/apps/app-1/policies') {
+      return { payload: { success: true, result: [{ id: 'policy-1', name: 'EasyDSH allow', decision: 'allow', include: [{ email: { email: 'owner@example.com' } }], exclude: [], require: [] }] } }
+    }
+    if (method === 'GET' && pathname === '/accounts/acct-1/access/apps/app-1') {
+      return { payload: { success: true, result: { id: 'app-1', aud: 'aud-1', domain: HOST, destinations: [{ type: 'public', uri: HOST, overrides: pwaOverrides() }] } } }
+    }
     if (method === 'GET' && pathname === '/accounts/acct-1/cfd_tunnel') return { payload: { success: true, result: [] } }
     if (method === 'POST' && pathname === '/accounts/acct-1/cfd_tunnel') return { status: 201, payload: { success: true, result: { id: 'tunnel-1', name: 'easydsh' } } }
     if (method === 'GET' && pathname === '/accounts/acct-1/cfd_tunnel/tunnel-1/token') return { payload: { success: true, result: 'tunnel-token' } }
@@ -499,6 +542,12 @@ test('provisionCloudflare rejects a locally-managed tunnel with the same name', 
     if (method === 'GET' && pathname === '/accounts/acct-1/access/apps') return { payload: { success: true, result: [] } }
     if (method === 'GET' && pathname === '/user') return { payload: { success: true, result: { email: 'owner@example.com' } } }
     if (method === 'POST' && pathname === '/accounts/acct-1/access/apps') return { status: 201, payload: { success: true, result: { id: 'app-1', aud: 'aud-1', domain: HOST } } }
+    if (method === 'GET' && pathname === '/accounts/acct-1/access/apps/app-1/policies') {
+      return { payload: { success: true, result: [{ id: 'policy-1', name: 'EasyDSH allow', decision: 'allow', include: [{ email: { email: 'owner@example.com' } }], exclude: [], require: [] }] } }
+    }
+    if (method === 'GET' && pathname === '/accounts/acct-1/access/apps/app-1') {
+      return { payload: { success: true, result: { id: 'app-1', aud: 'aud-1', domain: HOST, destinations: [{ type: 'public', uri: HOST, overrides: pwaOverrides() }] } } }
+    }
     if (method === 'GET' && pathname === '/accounts/acct-1/cfd_tunnel') return { payload: { success: true, result: [{ id: 'tunnel-local', name: 'easydsh', config_src: 'local' }] } }
     return undefined
   })
@@ -842,19 +891,83 @@ test('cleanupCloudflare reports a policy read failure as not-managed-or-ambiguou
   assert.equal(calls.some((call) => call.method === 'DELETE'), false)
 })
 
-function makeProvisionAccessFetch({ accessApps = [], policiesByApp = {} } = {}) {
-  return makeFetch(({ method, pathname, query }) => {
+function makeProvisionAccessFetch({
+  accessApps = [],
+  policiesByApp = {},
+  appsById = {},
+  policyExtras,
+  appPutStatus = 200,
+  applyAppPut = true,
+  policyRecoveryStatus = 200,
+  createAppRejectStatus,
+  onRequest,
+} = {}) {
+  const apps = new Map(Object.entries(appsById))
+  const policies = new Map(Object.entries(policiesByApp).map(([appId, list]) => [appId, list.map((policy) => ({ ...policy }))]))
+  let createAppAttempts = 0
+  const findApp = (appId) => apps.get(appId) ?? accessApps.find((app) => app?.id === appId)
+  const scenario = makeFetch((call) => {
+    const { method, pathname, query, body, headers } = call
+    if (typeof onRequest === 'function') onRequest(call, { apps, policies, headers })
     if (method === 'GET' && pathname === '/user/tokens/verify') return verify()
     if (method === 'GET' && pathname === '/user') return { payload: { success: true, result: { email: 'owner@example.com' } } }
     if (method === 'GET' && pathname === '/zones' && query.get('name') === HOST) return { payload: { success: true, result: [] } }
     if (method === 'GET' && pathname === '/zones' && query.get('name') === 'example.com') return activeZone()
     if (method === 'GET' && pathname === '/accounts/acct-1/access/organizations') return { payload: { success: true, result: { auth_domain: 'team.cloudflareaccess.com' } } }
     if (method === 'GET' && pathname === '/accounts/acct-1/access/apps') return { payload: { success: true, result: accessApps } }
-    const policyMatch = /^\/accounts\/acct-1\/access\/apps\/([^/]+)\/policies$/.exec(pathname)
-    if (method === 'GET' && policyMatch !== null) {
-      return { payload: { success: true, result: policiesByApp[decodeURIComponent(policyMatch[1])] ?? [] } }
+    if (method === 'POST' && pathname === '/accounts/acct-1/access/apps') {
+      createAppAttempts += 1
+      if (createAppRejectStatus !== undefined && createAppAttempts === 1) {
+        return { status: createAppRejectStatus, payload: { success: false, errors: [{ code: 1000, message: 'overrides rejected by account plan' }] } }
+      }
+      const created = {
+        id: 'app-created', aud: 'aud-created', name: body.name, domain: body.domain, type: body.type,
+        ...(body.destinations === undefined ? {} : { destinations: body.destinations }),
+      }
+      apps.set('app-created', created)
+      policies.set('app-created', (body.policies ?? []).map((policy, index) => ({ id: `policy-created-${index + 1}`, ...policy })))
+      return { status: 201, payload: { success: true, result: created } }
     }
-    if (method === 'PUT' && policyMatch !== null) return { payload: { success: true, result: {} } }
+    const policyMatch = /^\/accounts\/acct-1\/access\/apps\/([^/]+)\/policies$/.exec(pathname)
+    if (policyMatch !== null) {
+      const appId = decodeURIComponent(policyMatch[1])
+      if (method === 'GET') {
+        const list = policies.get(appId) ?? []
+        return { payload: { success: true, result: list.map((policy) => (policyExtras === undefined ? policy : { ...policy, ...policyExtras })) } }
+      }
+      if (method === 'POST') {
+        if (policyRecoveryStatus !== 200) {
+          return { status: policyRecoveryStatus, payload: { success: false, errors: [{ code: 1000, message: 'policy create failed' }] } }
+        }
+        const created = { id: 'policy-restored', ...body }
+        policies.set(appId, [created])
+        return { status: 201, payload: { success: true, result: created } }
+      }
+    }
+    const policyIdMatch = /^\/accounts\/acct-1\/access\/apps\/([^/]+)\/policies\/([^/]+)$/.exec(pathname)
+    if (method === 'PUT' && policyIdMatch !== null) {
+      const appId = decodeURIComponent(policyIdMatch[1])
+      const policyId = decodeURIComponent(policyIdMatch[2])
+      const list = policies.get(appId) ?? []
+      policies.set(appId, list.map((policy) => (policy?.id === policyId ? { ...policy, ...body } : policy)))
+      return { payload: { success: true, result: list[0] ?? { id: policyId } } }
+    }
+    const appMatch = /^\/accounts\/acct-1\/access\/apps\/([^/]+)$/.exec(pathname)
+    if (appMatch !== null) {
+      const appId = decodeURIComponent(appMatch[1])
+      const current = findApp(appId)
+      if (method === 'GET') {
+        if (current === undefined) return undefined
+        return { payload: { success: true, result: current } }
+      }
+      if (method === 'PUT') {
+        if (appPutStatus !== 200) {
+          return { status: appPutStatus, payload: { success: false, errors: [{ code: 1000, message: 'app update failed' }] } }
+        }
+        if (applyAppPut) apps.set(appId, { ...current, ...body })
+        return { payload: { success: true, result: apps.get(appId) ?? { ...current, ...body } } }
+      }
+    }
     if (method === 'GET' && pathname === '/accounts/acct-1/cfd_tunnel') return { payload: { success: true, result: [] } }
     if (method === 'POST' && pathname === '/accounts/acct-1/cfd_tunnel') return { status: 201, payload: { success: true, result: { id: 'tunnel-1', name: 'easydsh' } } }
     if (method === 'GET' && pathname === '/accounts/acct-1/cfd_tunnel/tunnel-1/token') return { payload: { success: true, result: 'reuse-tunnel-token' } }
@@ -864,6 +977,8 @@ function makeProvisionAccessFetch({ accessApps = [], policiesByApp = {} } = {}) 
     if (method === 'POST' && pathname === '/zones/zone-1/dns_records') return { status: 201, payload: { success: true, result: { id: 'dns-1' } } }
     return undefined
   })
+  scenario.state = { apps, policies }
+  return scenario
 }
 
 test('provisionCloudflare rejects shared or multi-destination Access apps whose policy differs', async () => {
@@ -1101,4 +1216,251 @@ test('cleanupCloudflare reports an abort when the zone lookup fails after the cl
     (error) => error instanceof CloudflareApiError && error.code === 'aborted',
   )
   assert.equal(calls.some((call) => ['POST', 'PUT', 'PATCH', 'DELETE'].includes(call.method)), false)
+})
+
+test('provisionCloudflare creates a PWA-overrides Access app with a scoped api-version and neutral-metadata policy readback', async () => {
+  const scenario = makeProvisionAccessFetch({ policyExtras: neutralPolicyExtras })
+  const result = await provisionCloudflare({ token: 'create-overrides-token', hostname: HOST, service: SERVICE, identities: ['alice@example.com'], fetchImpl: scenario.fetchImpl })
+  assert.equal(result.accessAppCreated, true)
+  assert.equal(result.accessAppManaged, true)
+  assert.equal(result.accessPublicOverridesStatus, 'updated')
+  assert.equal(result.accessPublicOverridesError, undefined)
+  const appPost = scenario.calls.find((call) => call.method === 'POST' && call.pathname === '/accounts/acct-1/access/apps')
+  assert.ok(appPost, 'expected the Access app POST')
+  assert.equal(appPost.headers['api-version'], ACCESS_OVERRIDES_API_VERSION)
+  assert.equal(appPost.body.domain, HOST)
+  assert.deepEqual(appPost.body.destinations, [{ type: 'public', uri: HOST, overrides: pwaOverrides() }])
+  const versioned = scenario.calls.filter((call) => call.headers['api-version'] !== undefined)
+  assert.deepEqual(versioned.map((call) => `${call.method} ${call.pathname}`), [
+    'POST /accounts/acct-1/access/apps',
+    'GET /accounts/acct-1/access/apps/app-created',
+  ])
+  const readbacks = scenario.calls.filter((call) => call.method === 'GET' && call.pathname === '/accounts/acct-1/access/apps/app-created/policies')
+  assert.equal(readbacks.length, 1, 'the neutral-metadata Allow policy verifies without a recovery write')
+  assert.equal(scenario.calls.some((call) => call.pathname.endsWith('/policies') && call.method !== 'GET'), false)
+})
+
+test('provisionCloudflare falls back once to a traditional Access app POST when overrides are rejected with 400 or 422', async () => {
+  for (const rejectStatus of [400, 422]) {
+    const token = 'fallback-token-do-not-print'
+    const scenario = makeProvisionAccessFetch({ createAppRejectStatus: rejectStatus })
+    const result = await provisionCloudflare({ token, hostname: HOST, service: SERVICE, identities: ['alice@example.com'], fetchImpl: scenario.fetchImpl })
+    const appPosts = scenario.calls.filter((call) => call.method === 'POST' && call.pathname === '/accounts/acct-1/access/apps')
+    assert.equal(appPosts.length, 2, String(rejectStatus))
+    assert.equal(appPosts[0].headers['api-version'], ACCESS_OVERRIDES_API_VERSION)
+    assert.deepEqual(appPosts[0].body.destinations, [{ type: 'public', uri: HOST, overrides: pwaOverrides() }])
+    assert.equal(Object.hasOwn(appPosts[1].headers, 'api-version'), false)
+    assert.equal(Object.hasOwn(appPosts[1].body, 'destinations'), false)
+    assert.equal(appPosts[1].body.domain, HOST)
+    assert.equal(result.accessAppCreated, true)
+    assert.equal(result.accessAppManaged, true)
+    assert.equal(result.accessPublicOverridesStatus, 'failed')
+    assert.equal(typeof result.accessPublicOverridesError, 'string')
+    assert.match(result.accessPublicOverridesError, new RegExp(`HTTP ${rejectStatus}`))
+    assert.equal(result.accessPublicOverridesError.includes(token), false)
+    assert.equal(result.tunnelCreated, true)
+    assert.equal(result.dnsRecordCreated, true)
+    assert.equal(scenario.calls.some((call) => call.method === 'GET' && call.pathname === '/accounts/acct-1/access/apps/app-created'), false)
+  }
+})
+
+test('provisionCloudflare merges PWA overrides into managed single-policy Access apps and skips the rest', async () => {
+  const alicePolicy = { id: 'policy-1', name: 'EasyDSH allow', decision: 'allow', include: [{ email: { email: 'alice@example.com' } }], exclude: [], require: [], precedence: 1 }
+
+  // (a) merge: keeps the user's /custom override and existing PWA paths, drops null and read-only fields
+  const existing = {
+    id: 'app-1', uid: 'uid-app-1', aud: 'aud-1', created_at: '2024-01-01T00:00:00Z', updated_at: '2024-01-02T00:00:00Z',
+    name: `EasyDSH ${HOST}`, domain: HOST, type: 'self_hosted', session_duration: '720h',
+    app_launcher_visible: false, http_only_cookie_attribute: true, same_site_cookie_attribute: '',
+    custom_deny_message: null, logo_url: null, skip_interstitial: true, self_hosted_domains: [HOST],
+    destinations: [{ type: 'public', uri: `https://${HOST}/`, overrides: [
+      { behavior: 'public', path_pattern: '/custom' },
+      { behavior: 'public', path_pattern: '/manifest.webmanifest' },
+    ] }],
+  }
+  const merged = makeProvisionAccessFetch({ accessApps: [existing], policiesByApp: { 'app-1': [alicePolicy] } })
+  const mergedResult = await provisionCloudflare({ token: 'merge-token', hostname: HOST, service: SERVICE, identities: ['alice@example.com'], managedAccessAppId: 'app-1', fetchImpl: merged.fetchImpl })
+  assert.equal(mergedResult.accessAppReused, true)
+  assert.equal(mergedResult.accessPublicOverridesStatus, 'updated')
+  assert.equal(mergedResult.accessPublicOverridesError, undefined)
+  const appReads = merged.calls.filter((call) => call.method === 'GET' && call.pathname === '/accounts/acct-1/access/apps/app-1')
+  assert.equal(appReads.length, 2, 'one read for the merge and one after the PUT')
+  assert.equal(appReads[0].headers['api-version'], ACCESS_OVERRIDES_API_VERSION)
+  const appPut = merged.calls.find((call) => call.method === 'PUT' && call.pathname === '/accounts/acct-1/access/apps/app-1')
+  assert.ok(appPut, 'expected the Access app PUT')
+  assert.equal(appPut.headers['api-version'], ACCESS_OVERRIDES_API_VERSION)
+  assert.deepEqual(appPut.body.destinations, [{
+    type: 'public',
+    uri: HOST,
+    overrides: [
+      { behavior: 'public', path_pattern: '/custom' },
+      { behavior: 'public', path_pattern: '/manifest.webmanifest' },
+      ...PWA_PUBLIC_OVERRIDE_PATHS
+        .filter((path) => path !== '/manifest.webmanifest')
+        .map((path_pattern) => ({ behavior: 'public', path_pattern })),
+    ],
+  }])
+  assert.equal(appPut.body.name, `EasyDSH ${HOST}`)
+  assert.equal(appPut.body.domain, HOST)
+  assert.equal(appPut.body.type, 'self_hosted')
+  assert.equal(appPut.body.session_duration, '720h')
+  assert.equal(appPut.body.app_launcher_visible, false)
+  assert.equal(appPut.body.http_only_cookie_attribute, true)
+  assert.equal(appPut.body.same_site_cookie_attribute, '')
+  assert.equal(appPut.body.skip_interstitial, true)
+  for (const field of ['id', 'uid', 'aud', 'created_at', 'updated_at', 'self_hosted_domains', 'custom_deny_message', 'logo_url']) {
+    assert.equal(Object.hasOwn(appPut.body, field), false, field)
+  }
+  assert.deepEqual(appPut.body.policies, [{ name: 'EasyDSH allow', decision: 'allow', include: [{ email: { email: 'alice@example.com' } }], precedence: 1 }])
+
+  // (b) legacy domain-only app GET gets a synthesized single destination with all 7 PWA paths
+  const legacy = makeProvisionAccessFetch({
+    accessApps: [{ id: 'app-legacy', name: `EasyDSH ${HOST}`, aud: 'aud-legacy', type: 'self_hosted', domain: HOST }],
+    policiesByApp: { 'app-legacy': [{ id: 'policy-legacy', name: 'EasyDSH allow', decision: 'allow', include: [{ email: { email: 'alice@example.com' } }], exclude: [], require: [] }] },
+  })
+  const legacyResult = await provisionCloudflare({ token: 'legacy-token', hostname: HOST, service: SERVICE, identities: ['alice@example.com'], fetchImpl: legacy.fetchImpl })
+  assert.equal(legacyResult.accessPublicOverridesStatus, 'updated')
+  const legacyPut = legacy.calls.find((call) => call.method === 'PUT' && call.pathname === '/accounts/acct-1/access/apps/app-legacy')
+  assert.ok(legacyPut, 'expected the legacy app PUT')
+  assert.deepEqual(legacyPut.body.destinations, [{ type: 'public', uri: HOST, overrides: pwaOverrides() }])
+  assert.equal(legacyPut.body.name, `EasyDSH ${HOST}`)
+  assert.equal(legacyPut.body.session_duration, '720h')
+
+  // (c) an app that already carries all 7 PWA paths is left untouched
+  const idempotent = makeProvisionAccessFetch({
+    accessApps: [{
+      id: 'app-1', name: `EasyDSH ${HOST}`, aud: 'aud-1', type: 'self_hosted', domain: HOST,
+      destinations: [{ type: 'public', uri: `https://${HOST}/`, overrides: pwaOverrides() }],
+    }],
+    policiesByApp: { 'app-1': [{ ...alicePolicy }] },
+  })
+  const idempotentResult = await provisionCloudflare({ token: 'idempotent-token', hostname: HOST, service: SERVICE, identities: ['alice@example.com'], fetchImpl: idempotent.fetchImpl })
+  assert.equal(idempotentResult.accessPublicOverridesStatus, 'unchanged')
+  assert.equal(idempotentResult.accessPublicOverridesError, undefined)
+  assert.equal(idempotent.calls.some((call) => call.method === 'PUT' && call.pathname === '/accounts/acct-1/access/apps/app-1'), false)
+  assert.equal(idempotent.calls.some((call) => call.method === 'GET' && call.pathname === '/accounts/acct-1/access/apps/app-1'), true)
+
+  // (d) external apps and recorded apps with a custom or reusable policy are skipped without any single-app read or write
+  const external = makeProvisionAccessFetch({
+    accessApps: [{ id: 'app-ext', name: 'Custom Access', aud: 'aud-ext', type: 'self_hosted', destinations: [{ type: 'public', uri: `https://${HOST}/` }] }],
+    policiesByApp: { 'app-ext': [{ id: 'policy-ext', name: 'Custom allow', decision: 'allow', include: [{ email: { email: 'alice@example.com' } }], exclude: [], require: [] }] },
+  })
+  const externalResult = await provisionCloudflare({ token: 'external-token', hostname: HOST, service: SERVICE, identities: ['alice@example.com'], fetchImpl: external.fetchImpl })
+  assert.equal(externalResult.accessAppReused, true)
+  assert.equal(externalResult.accessAppManaged, false)
+  assert.equal(externalResult.accessPublicOverridesStatus, 'skipped')
+  assert.equal(externalResult.accessPublicOverridesError, undefined)
+  assert.equal(external.calls.some((call) => call.pathname === '/accounts/acct-1/access/apps/app-ext'), false)
+  const recorded = makeProvisionAccessFetch({
+    accessApps: [{ id: 'app-rec', name: `EasyDSH ${HOST}`, aud: 'aud-rec', type: 'self_hosted', domain: HOST }],
+    policiesByApp: { 'app-rec': [{ id: 'policy-rec', name: 'EasyDSH allow', decision: 'allow', include: [{ email: { email: 'alice@example.com' } }], exclude: [], require: [], reusable: true }] },
+  })
+  const recordedResult = await provisionCloudflare({ token: 'recorded-token', hostname: HOST, service: SERVICE, identities: ['alice@example.com'], managedAccessAppId: 'app-rec', fetchImpl: recorded.fetchImpl })
+  assert.equal(recordedResult.accessAppReused, true)
+  assert.equal(recordedResult.accessAppManaged, true)
+  assert.equal(recordedResult.accessPublicOverridesStatus, 'skipped')
+  assert.equal(recorded.calls.some((call) => call.pathname === '/accounts/acct-1/access/apps/app-rec'), false)
+
+  // (e) a managed app whose policy carries neutral metadata is still eligible for the overrides merge
+  const neutral = makeProvisionAccessFetch({
+    accessApps: [{ id: 'app-neutral', name: `EasyDSH ${HOST}`, aud: 'aud-neutral', type: 'self_hosted', destinations: [{ type: 'public', uri: `https://${HOST}/` }] }],
+    policiesByApp: {
+      'app-neutral': [{ id: 'policy-neutral', name: 'EasyDSH allow', decision: 'allow', include: [{ email: { email: 'alice@example.com' } }], exclude: [], require: [], precedence: 1, ...neutralPolicyExtras }],
+    },
+  })
+  const neutralResult = await provisionCloudflare({ token: 'neutral-token', hostname: HOST, service: SERVICE, identities: ['alice@example.com'], fetchImpl: neutral.fetchImpl })
+  assert.equal(neutralResult.accessAppManaged, true)
+  assert.equal(neutralResult.accessPublicOverridesStatus, 'updated')
+  const neutralPut = neutral.calls.find((call) => call.method === 'PUT' && call.pathname === '/accounts/acct-1/access/apps/app-neutral')
+  assert.ok(neutralPut, 'expected the neutral-metadata managed app PUT')
+  assert.deepEqual(neutralPut.body.destinations, [{ type: 'public', uri: HOST, overrides: pwaOverrides() }])
+})
+
+test('provisionCloudflare degrades non-fatally on override readback failures and recovers or blocks on Allow policy loss', async () => {
+  const existingApp = { id: 'app-1', name: `EasyDSH ${HOST}`, aud: 'aud-1', type: 'self_hosted', destinations: [{ type: 'public', uri: `https://${HOST}/` }] }
+  const alicePolicy = { id: 'policy-1', name: 'EasyDSH allow', decision: 'allow', include: [{ email: { email: 'alice@example.com' } }], exclude: [], require: [], precedence: 1 }
+  const scenario = (options) => makeProvisionAccessFetch({ accessApps: [existingApp], policiesByApp: { 'app-1': [alicePolicy] }, ...options })
+
+  // (a) PUT succeeds but the plan silently drops the overrides
+  const ignored = scenario({ applyAppPut: false })
+  const ignoredResult = await provisionCloudflare({ token: 'readback-token', hostname: HOST, service: SERVICE, identities: ['alice@example.com'], fetchImpl: ignored.fetchImpl })
+  assert.equal(ignoredResult.accessPublicOverridesStatus, 'failed')
+  assert.equal(ignoredResult.accessPublicOverridesError, '读回校验未发现全部 PWA 公开路径覆盖')
+  assert.equal(ignoredResult.tunnelCreated, true)
+  assert.equal(ignoredResult.dnsRecordCreated, true)
+
+  // (b) PUT fails with 500 while the Allow policy stays intact
+  const putFailed = scenario({ appPutStatus: 500 })
+  const putFailedResult = await provisionCloudflare({ token: 'put-failed-token', hostname: HOST, service: SERVICE, identities: ['alice@example.com'], fetchImpl: putFailed.fetchImpl })
+  assert.equal(putFailedResult.accessPublicOverridesStatus, 'failed')
+  assert.match(putFailedResult.accessPublicOverridesError, /HTTP 500/)
+  assert.equal(putFailedResult.accessPublicOverridesError.includes('put-failed-token'), false)
+  assert.equal(putFailedResult.tunnelCreated, true)
+  assert.equal(putFailedResult.dnsRecordCreated, true)
+
+  // (c) the Allow policy disappears after the PUT and is recreated through POST .../policies
+  const recovered = scenario({
+    onRequest(call, state) {
+      if (call.method === 'PUT' && call.pathname === '/accounts/acct-1/access/apps/app-1') state.policies.set('app-1', [])
+    },
+  })
+  const recoveredResult = await provisionCloudflare({ token: 'recovered-token', hostname: HOST, service: SERVICE, identities: ['alice@example.com'], fetchImpl: recovered.fetchImpl })
+  assert.equal(recoveredResult.accessPublicOverridesStatus, 'updated')
+  assert.equal(recoveredResult.accessPublicOverridesError, undefined)
+  const recoveryPost = recovered.calls.find((call) => call.method === 'POST' && call.pathname === '/accounts/acct-1/access/apps/app-1/policies')
+  assert.ok(recoveryPost, 'expected the Allow policy to be recreated')
+  assert.deepEqual(recoveryPost.body, { name: 'EasyDSH allow', decision: 'allow', include: [{ email: { email: 'alice@example.com' } }], precedence: 1 })
+  assert.equal(Object.hasOwn(recoveryPost.headers, 'api-version'), false)
+
+  // (d) the Allow policy cannot be recreated: fatal, with no Tunnel or DNS writes afterwards
+  const blocked = scenario({
+    policyRecoveryStatus: 500,
+    onRequest(call, state) {
+      if (call.method === 'PUT' && call.pathname === '/accounts/acct-1/access/apps/app-1') state.policies.set('app-1', [])
+    },
+  })
+  await assert.rejects(
+    provisionCloudflare({ token: 'blocked-token', hostname: HOST, service: SERVICE, identities: ['alice@example.com'], fetchImpl: blocked.fetchImpl }),
+    (error) => error instanceof CloudflareApiError
+      && error.code === 'access-policy-verification-failed'
+      && error.message.includes('Zero Trust')
+      && error.message.includes('blocked-token') === false,
+  )
+  assert.equal(
+    blocked.calls.some((call) => ['POST', 'PUT', 'PATCH'].includes(call.method)
+      && (call.pathname.includes('cfd_tunnel') || call.pathname.includes('dns_records'))),
+    false,
+  )
+})
+
+test('cleanupCloudflare deletes single-host Access apps that carry PWA public overrides and neutral policy metadata', async () => {
+  const overridesApp = {
+    id: 'app-pwa', name: `EasyDSH ${HOST}`, type: 'self_hosted', domain: HOST,
+    destinations: [{ type: 'public', uri: `https://${HOST}/`, overrides: pwaOverrides() }],
+  }
+  const neutralPolicy = {
+    id: 'policy-pwa', name: 'EasyDSH allow', decision: 'allow', include: [{ email: { email: 'owner@example.com' } }],
+    exclude: [], require: [], precedence: 1, ...neutralPolicyExtras,
+  }
+  const recorded = makeCleanupAccessFetch({ apps: [overridesApp] })
+  const recordedResult = await cleanupCloudflare({ token: 'cleanup-pwa-token', hostname: HOST, managedAccessAppId: 'app-pwa', fetchImpl: recorded.fetchImpl })
+  assert.equal(recordedResult.accessAppDeleted, true)
+  assert.equal(recordedResult.accessAppSkipped, undefined)
+  assert.deepEqual(recordedResult.errors, [])
+  assert.equal(recorded.calls.some((call) => call.method === 'DELETE' && call.pathname === '/accounts/acct-1/access/apps/app-pwa'), true)
+
+  const signature = makeCleanupAccessFetch({ apps: [overridesApp], policiesByApp: { 'app-pwa': [neutralPolicy] } })
+  const signatureResult = await cleanupCloudflare({ token: 'cleanup-pwa-token', hostname: HOST, managedAccessAppId: '', fetchImpl: signature.fetchImpl })
+  assert.equal(signatureResult.accessAppDeleted, true)
+  assert.equal(signatureResult.accessAppSkipped, undefined)
+  assert.deepEqual(signatureResult.errors, [])
+  assert.equal(signature.calls.some((call) => call.method === 'DELETE' && call.pathname === '/accounts/acct-1/access/apps/app-pwa'), true)
+
+  for (const variant of [{ approval_required: true }, { isolation_required: true }, { session_duration: '24h' }]) {
+    const rejected = makeCleanupAccessFetch({ apps: [overridesApp], policiesByApp: { 'app-pwa': [{ ...neutralPolicy, ...variant }] } })
+    const rejectedResult = await cleanupCloudflare({ token: 'cleanup-pwa-token', hostname: HOST, managedAccessAppId: '', fetchImpl: rejected.fetchImpl })
+    assert.equal(rejectedResult.accessAppDeleted, false, JSON.stringify(variant))
+    assert.equal(rejectedResult.accessAppSkipped, 'not-managed', JSON.stringify(variant))
+    assert.equal(rejected.calls.some((call) => call.method === 'DELETE'), false, JSON.stringify(variant))
+  }
 })

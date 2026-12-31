@@ -63,6 +63,8 @@ window.__ModuleLoader__.load({
       provisionedReusedUpdated: '已自动配置 Cloudflare，并保存、启用了远程访问。已复用已有的 Access 应用，并按当前允许身份更新了 Allow 策略。',
       provisionedReusedUnknown: '已自动配置 Cloudflare，并保存、启用了远程访问。已复用已有的 Access 应用；如需确认其 Access 策略，请在 Cloudflare 控制台查看。',
       provisionedOwnerEmail: 'Allow 策略已放行 Cloudflare 账号邮箱：',
+      provisionedPwaOverridesFailed: 'PWA 静态资源公开路径未能自动生效（远程访问不受影响，如需安装手机 PWA 请稍后重试或检查 Cloudflare 账户支持）。',
+      provisionedPwaOverridesSkipped: '该 Access 应用未使用 EasyDSH 托管简易策略，未自动写入 PWA 公开路径。',
       provisionTokenFailed: 'Cloudflare 已配置并启用，但 API Token 未能保存到 DSH Credentials。输入框已保留 Token，请再次点「自动配置并启用」重试。',
       provisionFailed: '自动配置失败',
       publicHostname: '公网主机名（Public hostname）',
@@ -189,6 +191,8 @@ window.__ModuleLoader__.load({
       provisionedReusedUpdated: 'Cloudflare is configured and remote access is saved and enabled. An existing Access application was reused and its Allow policy was updated to match the current allowed identities.',
       provisionedReusedUnknown: 'Cloudflare is configured and remote access is saved and enabled. An existing Access application was reused; check its Access policy in Cloudflare if you need to confirm it.',
       provisionedOwnerEmail: 'The Allow policy grants the Cloudflare account email:',
+      provisionedPwaOverridesFailed: 'Public path overrides for PWA assets could not be applied automatically (remote access is unaffected; retry later or check Cloudflare account support to install the mobile PWA).',
+      provisionedPwaOverridesSkipped: 'This Access application does not use EasyDSH’s managed default policy, so PWA public path overrides were not modified.',
       provisionTokenFailed: 'Cloudflare is configured and enabled, but the API Token could not be saved to DSH Credentials. The token is still in the input; press “Configure and enable” to retry.',
       provisionFailed: 'Automatic setup failed',
       publicHostname: 'Public hostname',
@@ -1344,12 +1348,22 @@ ${UPDATE_CSS}
           if (typeof provision.ownerEmail === 'string' && provision.ownerEmail !== '') {
             detailText = `${detailText} ${t('provisionedOwnerEmail')} ${provision.ownerEmail}`
           }
+          const overridesFailed = provision.accessPublicOverridesStatus === 'failed'
+          if (provision.accessPublicOverridesStatus === 'skipped') {
+            detailText = `${detailText} ${t('provisionedPwaOverridesSkipped')}`
+          } else if (overridesFailed) {
+            const overridesError = typeof provision.accessPublicOverridesError === 'string' && provision.accessPublicOverridesError !== ''
+              ? ` ${provision.accessPublicOverridesError}`
+              : ''
+            detailText = `${detailText} ${t('provisionedPwaOverridesFailed')}${overridesError}`
+          }
           const trustedWarning = data.trustedHostsCleanup === 'expression-preserved' ? ` ${t('trustedHostsExpressionPreserved')}` : ''
+          const warned = trustedWarning !== '' || overridesFailed
           if (provision.apiTokenSaved === false) {
             setNotice({ kind: 'error', text: `${t('provisionTokenFailed')} ${detailText}${trustedWarning}` })
           } else {
             setApiTokenInput('')
-            setNotice({ kind: trustedWarning === '' ? 'ok' : 'error', text: `${detailText}${trustedWarning}` })
+            setNotice({ kind: warned ? 'error' : 'ok', text: `${detailText}${trustedWarning}` })
           }
         } catch (error) {
           if (!isCurrentWrite(seq)) return

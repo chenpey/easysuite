@@ -3,7 +3,9 @@ import assert from 'node:assert/strict'
 import { registerHooks } from 'node:module'
 import { cleanupFromUi, handleApi, provisionFromUi, saveConfig } from '../src/admin.js'
 import { CLOUDFLARE_API_TOKEN_REF, TUNNEL_TOKEN_REF } from '../src/config.js'
+import { PWA_PUBLIC_OVERRIDE_PATHS } from '../src/cloudflare.js'
 const HOST = 'dsh.example.com'
+const pwaOverrides = () => PWA_PUBLIC_OVERRIDE_PATHS.map((path_pattern) => ({ behavior: 'public', path_pattern }))
 function uiConfig(overrides = {}) {
   return { enabled: false, publicHostname: `https://${HOST}/`, teamDomain: '', audience: '', allowedIdentities: [], clockSkewSeconds: 30, ...overrides }
 }
@@ -41,6 +43,8 @@ function makeHarness() {
 }
 function makeFetch(onRequest) {
   const zone = { id: 'zone-1', name: 'example.com', status: 'active', account: { id: 'acct-1' } }
+  let accessApp = { id: 'app-1', aud: 'aud-1', domain: HOST, name: `EasyDSH ${HOST}`, type: 'self_hosted', destinations: [{ type: 'public', uri: HOST, overrides: pwaOverrides() }] }
+  let accessPolicies = [{ id: 'policy-1', name: 'EasyDSH allow', decision: 'allow', precedence: 1, include: [{ email: { email: 'owner@example.com' } }], exclude: [], require: [] }]
   return async (url, init = {}) => {
     const parsed = new URL(url)
     const pathname = parsed.pathname.replace(/^\/client\/v4/, '')
@@ -53,7 +57,29 @@ function makeFetch(onRequest) {
     if (method === 'GET' && pathname === '/zones') return send(parsed.searchParams.get('name') === null || parsed.searchParams.get('name') === 'example.com' ? [zone] : [])
     if (method === 'GET' && pathname === '/accounts/acct-1/access/organizations') return send({ auth_domain: 'team.cloudflareaccess.com' })
     if (method === 'GET' && pathname === '/accounts/acct-1/access/apps') return send([])
-    if (method === 'POST' && pathname === '/accounts/acct-1/access/apps') return send({ id: 'app-1', aud: 'aud-1', domain: HOST }, 201)
+    if (method === 'POST' && pathname === '/accounts/acct-1/access/apps') {
+      accessApp = {
+        id: 'app-1', aud: 'aud-1', domain: body.domain, name: body.name, type: body.type,
+        ...(body.destinations === undefined ? {} : { destinations: body.destinations }),
+      }
+      accessPolicies = (body.policies ?? []).map((policy, index) => ({ id: `policy-${index + 1}`, ...policy }))
+      return send(accessApp, 201)
+    }
+    if (method === 'GET' && pathname === '/accounts/acct-1/access/apps/app-1/policies') return send(accessPolicies)
+    if (method === 'POST' && pathname === '/accounts/acct-1/access/apps/app-1/policies') {
+      accessPolicies = [{ id: 'policy-restored', ...body }]
+      return send(accessPolicies[0], 201)
+    }
+    const policyIdMatch = /^\/accounts\/acct-1\/access\/apps\/app-1\/policies\/([^/]+)$/.exec(pathname)
+    if (method === 'PUT' && policyIdMatch !== null) {
+      accessPolicies = accessPolicies.map((policy) => (policy.id === decodeURIComponent(policyIdMatch[1]) ? { ...policy, ...body } : policy))
+      return send(accessPolicies[0] ?? {})
+    }
+    if (method === 'GET' && pathname === '/accounts/acct-1/access/apps/app-1') return send(accessApp)
+    if (method === 'PUT' && pathname === '/accounts/acct-1/access/apps/app-1') {
+      accessApp = { ...accessApp, ...body }
+      return send(accessApp)
+    }
     if (method === 'GET' && pathname === '/accounts/acct-1/cfd_tunnel') return send([])
     if (method === 'POST' && pathname === '/accounts/acct-1/cfd_tunnel') return send({ id: 'tunnel-1', name: body.name }, 201)
     if (method === 'GET' && pathname === '/accounts/acct-1/cfd_tunnel/tunnel-1/token') return send('tunnel-token-1')
@@ -944,16 +970,23 @@ test('provisionFromUi keeps the recorded managed id when reusing that exact Acce
   h.mainEntry.fiber.config.managedAccessAppId = 'app-recorded'
   h.mainEntry.fiber.effectiveConfig.managedAccessAppId = 'app-recorded'
   const baseFetch = makeFetch()
+  let recordedApp = { id: 'app-recorded', aud: 'aud-rec', type: 'self_hosted', domain: HOST }
   const fetchImpl = async (url, init = {}) => {
     const parsed = new URL(url)
     const pathname = parsed.pathname.replace(/^\/client\/v4/, '')
     const method = init.method ?? 'GET'
+    const body = typeof init.body === 'string' ? JSON.parse(init.body) : undefined
     const send = (result) => ({ ok: true, status: 200, async json() { return { success: true, result } } })
     if (method === 'GET' && pathname === '/accounts/acct-1/access/apps') {
-      return send([{ id: 'app-recorded', aud: 'aud-rec', type: 'self_hosted', domain: HOST }])
+      return send([recordedApp])
     }
     if (method === 'GET' && pathname === '/accounts/acct-1/access/apps/app-recorded/policies') {
       return send([{ id: 'p1', name: 'EasyDSH allow', decision: 'allow', include: [{ email: { email: 'owner@example.com' } }], exclude: [], require: [] }])
+    }
+    if (method === 'GET' && pathname === '/accounts/acct-1/access/apps/app-recorded') return send(recordedApp)
+    if (method === 'PUT' && pathname === '/accounts/acct-1/access/apps/app-recorded') {
+      recordedApp = { ...recordedApp, ...body }
+      return send(recordedApp)
     }
     return baseFetch(url, init)
   }
@@ -961,6 +994,8 @@ test('provisionFromUi keeps the recorded managed id when reusing that exact Acce
   assert.equal(result.ok, true)
   assert.equal(result.provision.accessAppReused, true)
   assert.equal(result.provision.accessAppManaged, true)
+  assert.equal(result.provision.accessPublicOverridesStatus, 'updated')
+  assert.deepEqual(recordedApp.destinations, [{ type: 'public', uri: HOST, overrides: pwaOverrides() }])
   assert.equal(h.mainEntry.fiber.effectiveConfig.managedAccessAppId, 'app-recorded')
 })
 
@@ -1365,4 +1400,63 @@ test('provision keeps missing-entry and remote-save guards ahead of any credenti
     (error) => error.statusCode === 404 && error.code === 'missing-entry',
   )
   assert.equal(cloudCalls, 0)
+})
+
+test('provisionFromUi maps the Access PWA public override status into the provision response', async () => {
+  const created = makeHarness()
+  const createdResult = await provisionFromUi(created.ctx, { host: '127.0.0.1:3080' }, { config: uiConfig(), apiToken: 'api-token-test' }, { fetchImpl: makeFetch() })
+  assert.equal(createdResult.ok, true)
+  assert.equal(createdResult.provision.accessAppCreated, true)
+  assert.equal(createdResult.provision.accessPublicOverridesStatus, 'updated')
+  assert.equal(Object.hasOwn(createdResult.provision, 'accessPublicOverridesError'), false)
+
+  const degraded = makeHarness()
+  let degradedLog = ''
+  degraded.ctx.logger = { warn: (...args) => { degradedLog = args.map(String).join(' ') } }
+  const degradedBase = makeFetch()
+  const degradedFetch = async (url, init = {}) => {
+    const pathname = new URL(url).pathname.replace(/^\/client\/v4/, '')
+    if ((init.method ?? 'GET') === 'GET' && pathname === '/accounts/acct-1/access/apps/app-1') {
+      return { ok: true, status: 200, async json() { return { success: true, result: { id: 'app-1', aud: 'aud-1', domain: HOST } } } }
+    }
+    return degradedBase(url, init)
+  }
+  const degradedResult = await provisionFromUi(degraded.ctx, { host: '127.0.0.1:3080' }, { config: uiConfig(), apiToken: 'api-token-test' }, { fetchImpl: degradedFetch })
+  assert.equal(degradedResult.ok, true)
+  assert.equal(degradedResult.config.enabled, true)
+  assert.equal(degradedResult.provision.accessPublicOverridesStatus, 'failed')
+  assert.equal(degradedResult.provision.accessPublicOverridesError, '读回校验未发现全部 PWA 公开路径覆盖')
+  assert.match(degradedLog, /配置 Access PWA 公开路径覆盖失败/)
+  assert.equal(degradedLog.includes('api-token-test'), false)
+  assert.equal(degraded.mainEntry.fiber.effectiveConfig.enabled, true)
+  assert.equal(degraded.credentials.has(TUNNEL_TOKEN_REF), true)
+  assert.equal(degraded.credentials.get(CLOUDFLARE_API_TOKEN_REF), 'api-token-test')
+
+  const blocked = makeHarness()
+  blocked.credentials.set(TUNNEL_TOKEN_REF, 'kept-tunnel-token')
+  blocked.credentials.set(CLOUDFLARE_API_TOKEN_REF, 'kept-api-token')
+  const blockedBase = makeFetch()
+  const blockedFetch = async (url, init = {}) => {
+    const pathname = new URL(url).pathname.replace(/^\/client\/v4/, '')
+    const method = init.method ?? 'GET'
+    if (method === 'GET' && pathname === '/accounts/acct-1/access/apps/app-1/policies') {
+      return { ok: true, status: 200, async json() { return { success: true, result: [] } } }
+    }
+    if (method === 'POST' && pathname === '/accounts/acct-1/access/apps/app-1/policies') {
+      return { ok: false, status: 500, async json() { return { success: false, errors: [{ code: 1000, message: 'policy create failed' }] } } }
+    }
+    return blockedBase(url, init)
+  }
+  await assert.rejects(
+    provisionFromUi(blocked.ctx, { host: '127.0.0.1:3080' }, { config: uiConfig(), apiToken: 'api-token-test' }, { fetchImpl: blockedFetch }),
+    (error) => error.name === 'AdminError'
+      && error.statusCode === 502
+      && error.code === 'access-policy-verification-failed'
+      && error.message.includes('Zero Trust'),
+  )
+  assert.equal(blocked.mainEntry.fiber.effectiveConfig.enabled, false)
+  assert.equal(blocked.mainEntry.fiber.effectiveConfig.publicHostname, '')
+  assert.equal(blocked.credentials.get(TUNNEL_TOKEN_REF), 'kept-tunnel-token')
+  assert.equal(blocked.credentials.get(CLOUDFLARE_API_TOKEN_REF), 'kept-api-token')
+  assert.deepEqual(blocked.connectionEntry.fiber.effectiveConfig.trustedHosts, [])
 })

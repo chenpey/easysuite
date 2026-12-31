@@ -127,6 +127,8 @@ window.__ModuleLoader__.load({
       deleteSessionRequestTimeout: '删除会话请求超时，请刷新页面确认会话是否已删除。',
       sectionPush: '推送通知',
       pushIntro: '开启后，当整个任务完成、任务中断或卡住、或需要你做决定时，会在手机、平板或桌面浏览器收到锁屏安全的通知。',
+      pushAndroidHint: 'Android：用 Chrome 打开本页，点「开启本设备推送通知」并允许通知即可；推荐先安装应用或添加到主屏幕，再从桌面图标打开（Android 13 及以上会弹出系统通知权限请求）。',
+      pushIosGuide: 'iPhone / iPad：需要 iOS / iPadOS 16.4 及以上，并先在 Safari 点「分享」→「添加到主屏幕」，再从主屏幕图标打开本页。',
       pushDesktopHint: '桌面客户端请在浏览器中打开本页面来开启推送通知。',
       pushInsecureHint: '请在 HTTPS 地址下开启推送通知：{url}',
       pushIosInstall: '在 iPhone / iPad 上，请点 Safari 的「分享」→「添加到主屏幕」，然后从主屏幕图标打开本页面再开启通知。',
@@ -255,6 +257,8 @@ window.__ModuleLoader__.load({
       deleteSessionRequestTimeout: 'Delete session request timed out. Refresh the page to confirm whether the session was deleted.',
       sectionPush: 'Push notifications',
       pushIntro: 'Once enabled, a lock-screen-safe notification arrives on your phone, tablet or desktop browser when a whole task finishes, stops or gets stuck, or when a decision needs you.',
+      pushAndroidHint: 'Android: open this page in Chrome, tap “Enable push notifications on this device” and allow notifications. Installing the app or adding it to the Home Screen first and opening it from the icon is recommended (Android 13 and later shows a system permission prompt).',
+      pushIosGuide: 'iPhone / iPad: requires iOS / iPadOS 16.4 or later; in Safari tap Share → Add to Home Screen, then open this page from the Home Screen icon.',
       pushDesktopHint: 'Open this page in a browser to enable push notifications for the desktop app.',
       pushInsecureHint: 'Enable push notifications from an HTTPS address: {url}',
       pushIosInstall: 'On iPhone / iPad, open Safari’s Share menu → Add to Home Screen, then open this page from the Home Screen icon before enabling notifications.',
@@ -1928,6 +1932,8 @@ ${UPDATE_CSS}
           h('p', { className: 'cfr-hint', style: { paddingTop: '12px' } }, t('pushIntro')),
         ]
         const hint = (id, text) => h('p', { className: 'cfr-hint cfr-push-hint', id }, text)
+        children.push(hint('cfr-push-android', t('pushAndroidHint')))
+        children.push(hint('cfr-push-ios-guide', t('pushIosGuide')))
         if (isDesktopShell()) {
           children.push(hint('cfr-push-desktop', t('pushDesktopHint')))
         } else if (!isSecurePushContext()) {

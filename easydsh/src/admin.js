@@ -39,6 +39,16 @@ import {
 } from '../scripts/lifecycle-core.mjs'
 import { listOwnedPackages, probeDshBusy } from './owned-plugins.js'
 import { createPackageUpdatesChecker, createUpdateChecker, readModulePackageVersion } from './update-check.js'
+import { createPushPolicy } from './push-policy.js'
+import { createPushSender, PushSenderError } from './push-sender.js'
+import {
+  MAX_SUBSCRIPTIONS,
+  PushStoreError,
+  createPushStore,
+  parseSubscribePayload,
+  parseUnsubscribePayload,
+} from './push-store.js'
+import { SW_PATH, handleServiceWorkerRequest } from './push-sw.js'
 
 export const name = 'easydsh-admin'
 export const inject = ['webServer', 'configEditor', 'credentials']
@@ -1451,6 +1461,194 @@ async function deleteSessionFromUi(ctx, body) {
 }
 
 
+// ---- Web Push runtime (store + sender + policy) ----------------------------
+
+// Per-admin push runtime lives on a WeakMap so the HTTP handlers created by
+// apply() share one store/sender/policy instance without a module-level
+// singleton spanning admin reloads.
+const pushRuntimes = new WeakMap()
+const SUBSCRIPTION_ID_RE = /^[0-9a-f]{16}$/u
+
+function readRemoteAccessState(ctx) {
+  const { main } = findEntries(ctx)
+  if (main === undefined) return { remoteEnabled: false, publicHostname: '' }
+  const config = projectConfig(entryConfig(main))
+  const publicHostname = canonicalHostnameOrEmpty(config.publicHostname)
+  return {
+    remoteEnabled: config.enabled === true && publicHostname !== '',
+    publicHostname,
+  }
+}
+
+function getPushRuntime(ctx, options = {}) {
+  const existing = pushRuntimes.get(ctx)
+  if (existing !== undefined) return existing
+  const allowLoopbackEndpointsForTest = options.allowLoopbackEndpointsForTest === true
+  const store = createPushStore({
+    credentials: ctx.credentials,
+    logger: ctx.logger,
+    allowLoopbackEndpointsForTest,
+  })
+  const readState = () => readRemoteAccessState(ctx)
+  const sender = createPushSender({
+    store,
+    getSubject: () => {
+      const state = readState()
+      return state.remoteEnabled ? `https://${state.publicHostname}` : null
+    },
+    allowLoopbackEndpointsForTest,
+    logger: ctx.logger,
+  })
+  const policy = createPushPolicy({
+    ctx,
+    sender,
+    isEnabled: () => readState().remoteEnabled,
+    logger: ctx.logger,
+  })
+  const runtime = {
+    store,
+    sender,
+    policy,
+    dispose() {
+      policy.dispose()
+      sender.dispose()
+    },
+  }
+  pushRuntimes.set(ctx, runtime)
+  return runtime
+}
+
+async function buildPushStatus(ctx, runtime) {
+  const { store, sender, policy } = runtime
+  const state = readRemoteAccessState(ctx)
+  const storageSupported = store.hasRecordStorage()
+  const subscriptions = storageSupported ? await store.listPublicSubscriptions() : []
+  let ready = false
+  let reason = 'ok'
+  let vapidPublicKey = null
+  if (!state.remoteEnabled) {
+    reason = 'remote-disabled'
+  } else if (!storageSupported) {
+    reason = 'storage-unsupported'
+  } else {
+    try {
+      const vapid = await store.ensureVapid()
+      vapidPublicKey = vapid.publicKey
+      ready = true
+    } catch (error) {
+      if (error instanceof PushStoreError && error.code === 'vapid-invalid') {
+        reason = 'vapid-invalid'
+      } else if (error instanceof PushStoreError && error.code === 'credentials-error') {
+        throw error
+      } else {
+        reason = 'vapid-unavailable'
+      }
+    }
+  }
+  const diagnostics = sender.getDiagnostics()
+  return {
+    ok: true,
+    remoteEnabled: state.remoteEnabled,
+    publicHostname: state.publicHostname,
+    storageSupported,
+    ready,
+    reason,
+    vapidPublicKey,
+    subscriptionCount: subscriptions.length,
+    maxSubscriptions: MAX_SUBSCRIPTIONS,
+    subscriptions,
+    capabilities: { canConfirmCompletion: policy.canConfirmCompletion() },
+    diagnostics: {
+      lastAttemptAt: diagnostics.lastAttemptAt,
+      lastSuccessAt: diagnostics.lastSuccessAt,
+      lastErrorCode: diagnostics.lastErrorCode,
+      lastErrorAt: diagnostics.lastErrorAt,
+    },
+  }
+}
+
+async function handlePushRequest(ctx, sub, req, res, apiOptions) {
+  const runtime = getPushRuntime(ctx, apiOptions)
+  const { store, sender } = runtime
+  const method = String(req.method ?? 'GET').toUpperCase()
+  const allowLoopbackEndpointsForTest = apiOptions.allowLoopbackEndpointsForTest === true
+  if (sub === '/push/status') {
+    if (method !== 'GET') {
+      sendJson(res, 405, { ok: false, code: 'method-not-allowed', error: '只支持 GET' }, { allow: 'GET' })
+      return
+    }
+    sendJson(res, 200, await buildPushStatus(ctx, runtime))
+    return
+  }
+  if (sub === '/push/subscribe') {
+    if (method !== 'POST') {
+      sendJson(res, 405, { ok: false, code: 'method-not-allowed', error: '只支持 POST' }, { allow: 'POST' })
+      return
+    }
+    const body = await readJsonBody(req)
+    const state = readRemoteAccessState(ctx)
+    if (!state.remoteEnabled) throw new AdminError('远程访问未启用，无法订阅推送通知', 409, 'remote-disabled')
+    if (!store.hasRecordStorage()) throw new AdminError('当前 DSH Credentials 未提供记录存储接口', 501, 'push-storage-unsupported')
+    const normalized = parseSubscribePayload(body, {
+      allowLoopbackEndpointsForTest,
+      userAgent: typeof req.headers?.['user-agent'] === 'string' ? req.headers['user-agent'] : '',
+    })
+    await store.ensureVapid()
+    const result = await store.subscribe(normalized)
+    sendJson(res, 200, {
+      ok: true,
+      id: result.id,
+      created: result.created,
+      subscriptionCount: result.subscriptionCount,
+    })
+    return
+  }
+  if (sub === '/push/unsubscribe') {
+    if (method !== 'POST') {
+      sendJson(res, 405, { ok: false, code: 'method-not-allowed', error: '只支持 POST' }, { allow: 'POST' })
+      return
+    }
+    const body = await readJsonBody(req)
+    if (!store.hasRecordStorage()) throw new AdminError('当前 DSH Credentials 未提供记录存储接口', 501, 'push-storage-unsupported')
+    const target = parseUnsubscribePayload(body, { allowLoopbackEndpointsForTest })
+    const result = await store.unsubscribe(target)
+    sendJson(res, 200, { ok: true, removed: result.removed, subscriptionCount: result.subscriptionCount })
+    return
+  }
+  if (sub === '/push/test') {
+    if (method !== 'POST') {
+      sendJson(res, 405, { ok: false, code: 'method-not-allowed', error: '只支持 POST' }, { allow: 'POST' })
+      return
+    }
+    const body = await readOptionalJsonBody(req)
+    const state = readRemoteAccessState(ctx)
+    if (!state.remoteEnabled) throw new AdminError('远程访问未启用，无法发送测试通知', 409, 'remote-disabled')
+    if (!store.hasRecordStorage()) throw new AdminError('当前 DSH Credentials 未提供记录存储接口', 501, 'push-storage-unsupported')
+    let targetId
+    if (body.id !== undefined) {
+      if (typeof body.id !== 'string' || !SUBSCRIPTION_ID_RE.test(body.id)) {
+        throw new AdminError('id 必须是 16 位小写十六进制设备标识', 400, 'invalid-subscription-id')
+      }
+      targetId = body.id
+    }
+    await store.ensureVapid()
+    const subscriptions = await store.listSubscriptions()
+    const targets = targetId === undefined ? subscriptions : subscriptions.filter((entry) => entry.id === targetId)
+    if (targets.length === 0) throw new AdminError('当前没有可用的推送订阅', 404, 'no-subscriptions')
+    const result = await sender.test({ subscriptions: targets })
+    sendJson(res, 200, {
+      ok: true,
+      attempted: result.attempted,
+      delivered: result.delivered,
+      pruned: result.pruned,
+      failed: result.failed,
+      lastErrorCode: result.lastErrorCode,
+    })
+    return
+  }
+  sendJson(res, 404, { ok: false, code: 'not-found', error: '未找到该接口' })
+}
+
 export async function handleApi(ctx, req, res, peer, options = {}) {
   const apiOptions = isRecord(options) ? options : {}
   try {
@@ -1458,6 +1656,10 @@ export async function handleApi(ctx, req, res, peer, options = {}) {
     const url = new URL(req.url ?? '/', 'http://localhost')
     const sub = url.pathname.startsWith(API_PREFIX) ? url.pathname.slice(API_PREFIX.length) : url.pathname
     if (sub !== '/config') {
+      if (sub === '/push/status' || sub === '/push/subscribe' || sub === '/push/unsubscribe' || sub === '/push/test') {
+        await handlePushRequest(ctx, sub, req, res, apiOptions)
+        return
+      }
       if (sub === '/update') {
         if (req.method === 'GET') {
           const refresh = url.searchParams.get('refresh') === '1' || url.searchParams.get('refresh') === 'true'
@@ -1582,6 +1784,11 @@ export async function handleApi(ctx, req, res, peer, options = {}) {
       sendJson(res, error.statusCode, payload, closeConnection ? { connection: 'close' } : undefined)
       return
     }
+    if ((error instanceof PushStoreError || error instanceof PushSenderError)
+      && typeof error.code === 'string' && typeof error.statusCode === 'number') {
+      sendJson(res, error.statusCode, { ok: false, code: error.code, error: error.message })
+      return
+    }
     ctx.logger?.warn?.('easydsh: 配置接口内部错误', error)
     sendJson(res, 500, { ok: false, code: 'internal', error: '配置接口内部错误' })
   }
@@ -1592,10 +1799,26 @@ export async function handleApi(ctx, req, res, peer, options = {}) {
  * @param ctx - plugin Context.
  */
 export function apply(ctx) {
+  // The exact `/sw.js` route registers before the `/easydsh/api` prefix so
+  // existing prefix capture order stays intact while the Service Worker is
+  // served anonymously on the root path.
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: SW_PATH,
+    auth: 'anonymous',
+    handler: (req, res) => handleServiceWorkerRequest(req, res),
+  }), 'easydsh: service worker')
   ctx.effect(() => ctx.webServer.register({
     kind: 'prefix',
     path: API_PREFIX,
     auth: 'required',
     handler: (req, res, peer) => handleApi(ctx, req, res, peer),
   }), 'easydsh: admin api')
+  ctx.effect(() => {
+    const runtime = getPushRuntime(ctx)
+    return () => {
+      runtime.dispose()
+      pushRuntimes.delete(ctx)
+    }
+  }, 'easydsh: push runtime')
 }

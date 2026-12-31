@@ -780,6 +780,26 @@ test('the production registration serves GET /config without update-state fields
   assert.equal('pluginUpdates' in payload, false)
 })
 
+test('apply registers the anonymous exact /sw.js route before the /easydsh/api prefix', () => {
+  const routes = []
+  const { ctx } = makeAdminCtx()
+  apply({
+    ...ctx,
+    on: () => () => {},
+    effect(callback) { callback() },
+    webServer: {
+      getOrigin: () => 'http://127.0.0.1:3080',
+      register(route) { routes.push(route); return () => {} },
+    },
+  })
+  assert.deepEqual(routes.map((route) => [route.kind, route.path, route.auth]), [
+    ['exact', '/sw.js', 'anonymous'],
+    ['prefix', '/easydsh/api', 'required'],
+  ])
+  assert.equal(typeof routes[0].handler, 'function')
+  assert.equal(typeof routes[1].handler, 'function')
+})
+
 test('updatePluginFromUi respects DSH package.json.lock and .plugin-manager/run.json (F3)', async () => {
   const profileDir = await makeProfile({ version: '0.13.2' })
   const { ctx } = makeAdminCtx()

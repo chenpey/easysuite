@@ -1872,6 +1872,2208 @@ function createPackageUpdatesChecker(internals = {}) {
   };
 }
 
+// src/push-policy.js
+import { createHash } from "node:crypto";
+var COMPLETION_DEBOUNCE_MS = 3e3;
+var DECISION_GRACE_MS = 1500;
+var MAINTENANCE_POLL_MS = 50;
+var RETRY_STUCK_MIN_COUNT = 3;
+var RETRY_STUCK_ALWAYS_COUNT = 5;
+var RETRY_STUCK_MIN_ELAPSED_MS = 3e4;
+var MAX_DEDUPE_ENTRIES_PER_SESSION = 64;
+var LLM_CODE_RE = /^[A-Z0-9_]{1,40}$/u;
+var ROUTE_MODEL_CODES = /* @__PURE__ */ new Set([
+  "NO_ADAPTER",
+  "UNKNOWN_MODEL",
+  "MODEL_UNSUPPORTED",
+  "UNSUPPORTED_OPTION",
+  "UNSUPPORTED_REASONING_EFFORT",
+  "CLIENT_UPGRADE_REQUIRED"
+]);
+var AUTH_CODES = /* @__PURE__ */ new Set([
+  "AUTH",
+  "INVALID_CREDENTIAL",
+  "MISSING_CREDENTIAL",
+  "ACCOUNT_SIGN_IN_REQUIRED",
+  "ACCOUNT_TOKEN_INVALID",
+  "NO_CREDENTIAL_STORE"
+]);
+var QUOTA_CODES = /* @__PURE__ */ new Set(["QUOTA", "ACCOUNT_QUOTA", "RATE_LIMIT"]);
+var ROUTE_UNREACHABLE_CODES = /* @__PURE__ */ new Set([
+  "TIMEOUT",
+  "TRANSPORT",
+  "SERVER",
+  "STREAM_CLOSED",
+  "EMPTY_RESPONSE",
+  "MALFORMED_RESPONSE",
+  "INVALID_RESPONSE"
+]);
+var CONTEXT_CODES = /* @__PURE__ */ new Set([
+  "CONTEXT_WINDOW_EXCEEDED",
+  "CONTENT_REFUSED",
+  "IMAGE_OFFLOAD_REQUIRED",
+  "UNSUPPORTED_CONTENT"
+]);
+var KIND_TITLES = {
+  "task-completed": { zh: "DSH \xB7 \u4EFB\u52A1\u5DF2\u5B8C\u6210", en: "DSH \xB7 Task completed" },
+  "decision-required": { zh: "DSH \xB7 \u9700\u8981\u4F60\u7684\u51B3\u7B56", en: "DSH \xB7 Decision needed" },
+  "task-interrupted": { zh: "DSH \xB7 \u4EFB\u52A1\u5DF2\u4E2D\u65AD", en: "DSH \xB7 Task interrupted" },
+  "task-stuck": { zh: "DSH \xB7 \u4EFB\u52A1\u7591\u4F3C\u5361\u4F4F", en: "DSH \xB7 Task appears stuck" },
+  test: { zh: "DSH \xB7 \u6D4B\u8BD5\u901A\u77E5", en: "DSH \xB7 Test notification" }
+};
+var KIND_SHORT = {
+  "task-completed": "done",
+  "decision-required": "dec",
+  "task-interrupted": "int",
+  "task-stuck": "stk",
+  test: "test"
+};
+var KIND_DELIVERY = {
+  "task-completed": { ttl: 86400, urgency: "normal" },
+  "decision-required": { ttl: 14400, urgency: "high" },
+  "task-interrupted": { ttl: 21600, urgency: "high" },
+  "task-stuck": { ttl: 14400, urgency: "high" },
+  test: { ttl: 60, urgency: "high" }
+};
+var INTERRUPTED_TEXT = {
+  "route-model": {
+    zh: "\u6A21\u578B\u6216\u8DEF\u7531\u4E0D\u53EF\u7528\uFF0C\u5EFA\u8BAE\u68C0\u67E5\u6216\u5207\u6362\u6A21\u578B",
+    en: "The model or route is unavailable; check or switch models"
+  },
+  auth: {
+    zh: "\u6A21\u578B\u9274\u6743\u5F02\u5E38\uFF0C\u8BF7\u68C0\u67E5\u51ED\u636E\u6216\u5207\u6362\u6A21\u578B",
+    en: "Model authentication failed; check credentials or switch models"
+  },
+  "quota-rate": {
+    zh: "\u6A21\u578B\u989D\u5EA6\u6216\u9891\u63A7\u53D7\u9650\uFF0C\u5EFA\u8BAE\u8003\u8651\u5207\u6362\u6A21\u578B",
+    en: "Model quota or rate limit reached; consider switching models"
+  },
+  "route-unreachable": {
+    zh: "\u6A21\u578B\u8DEF\u7531\u6301\u7EED\u5F02\u5E38\u6216\u8D85\u65F6\uFF0C\u5EFA\u8BAE\u8003\u8651\u5207\u6362\u6A21\u578B",
+    en: "The model route keeps failing or timing out; consider switching models"
+  },
+  "context-content": {
+    zh: "\u8BF7\u6C42\u89E6\u53CA\u4E0A\u4E0B\u6587\u6216\u5185\u5BB9\u8FB9\u754C\uFF0C\u9700\u8981\u4F60\u5904\u7406",
+    en: "The request hit a context or content limit and needs your attention"
+  },
+  "max-tokens": {
+    zh: "\u8F93\u51FA\u8FBE\u5230\u4E0A\u9650\uFF0C\u4EFB\u52A1\u5DF2\u4E2D\u65AD",
+    en: "Output reached the limit and the task stopped"
+  },
+  blocked: {
+    zh: "\u4EFB\u52A1\u5728\u5F53\u524D\u6B65\u9AA4\u88AB\u6682\u505C\uFF0C\u9700\u8981\u4F60\u67E5\u770B",
+    en: "The task was held at its next step; review it when you can"
+  },
+  aborted: {
+    zh: "\u4EFB\u52A1\u5DF2\u88AB\u4E2D\u65AD",
+    en: "The task was interrupted"
+  },
+  other: {
+    zh: "\u4EFB\u52A1\u6267\u884C\u51FA\u9519\u5E76\u5DF2\u4E2D\u65AD",
+    en: "The task failed and stopped"
+  }
+};
+var GOAL_BLOCKED_TEXT = {
+  "round-limit": {
+    zh: "\u76EE\u6807\u8F6E\u6B21\u5DF2\u8FBE\u4E0A\u9650\uFF0C\u9700\u8981\u4F60\u51B3\u5B9A\u662F\u5426\u7EE7\u7EED",
+    en: "The goal reached its round limit; decide whether to continue"
+  },
+  "queue-failed": {
+    zh: "\u76EE\u6807\u7EED\u8DD1\u6392\u961F\u5931\u8D25\uFF0C\u9700\u8981\u4F60\u67E5\u770B",
+    en: "The goal continuation could not be queued; review it when you can"
+  },
+  "prompt-rejected": {
+    zh: "\u76EE\u6807\u7EED\u8DD1\u88AB\u62D2\u7EDD\uFF0C\u9700\u8981\u4F60\u67E5\u770B",
+    en: "The goal continuation was declined; review it when you can"
+  },
+  default: {
+    zh: "\u76EE\u6807\u5DF2\u963B\u585E\uFF0C\u9700\u8981\u4F60\u67E5\u770B",
+    en: "The goal is blocked and needs your attention"
+  }
+};
+function isRecord3(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+function sanitizeText(value, maxLength) {
+  if (typeof value !== "string") return "";
+  return value.replace(/[\u0000-\u001f\u007f]/gu, " ").replace(/\s+/gu, " ").trim().slice(0, maxLength);
+}
+function clipText(value, maxLength) {
+  const text = String(value);
+  return text.length <= maxLength ? text : text.slice(0, maxLength);
+}
+function classifyLlmFailure(error) {
+  const raw = isRecord3(error) && typeof error.code === "string" && LLM_CODE_RE.test(error.code) ? error.code : "";
+  let category = "other";
+  if (raw !== "") {
+    if (ROUTE_MODEL_CODES.has(raw) || raw.startsWith("INVALID_MODEL_")) category = "route-model";
+    else if (AUTH_CODES.has(raw)) category = "auth";
+    else if (QUOTA_CODES.has(raw)) category = "quota-rate";
+    else if (ROUTE_UNREACHABLE_CODES.has(raw) || raw.startsWith("HTTP_")) category = "route-unreachable";
+    else if (CONTEXT_CODES.has(raw)) category = "context-content";
+  }
+  return { category, code: raw };
+}
+function sessionHash(sessionId) {
+  return createHash("sha256").update(String(sessionId)).digest("base64url").slice(0, 12);
+}
+function notificationId(seed) {
+  return createHash("sha256").update(String(seed)).digest("hex").slice(0, 16);
+}
+function bodyFor({ kind, locale, title, category, reasonCode, decision }) {
+  const en = locale === "en";
+  const quotedTitle = title === "" ? "" : en ? `\u201C${title}\u201D ` : `\u300C${title}\u300D`;
+  if (kind === "task-completed") {
+    if (en) return title === "" ? "Your DSH task has finished" : `${title} has finished`;
+    return title === "" ? "DSH \u4EFB\u52A1\u5DF2\u5168\u90E8\u5B8C\u6210" : `${quotedTitle}\u5DF2\u5168\u90E8\u5B8C\u6210`;
+  }
+  if (kind === "decision-required") {
+    const type = isRecord3(decision) ? decision.type : "";
+    if (type === "approval") {
+      const toolName = sanitizeText(decision.toolName, 80);
+      const text2 = en ? `Tool approval needed${toolName === "" ? "" : `: ${toolName}`}` : `\u5DE5\u5177\u5BA1\u6279${toolName === "" ? "" : `\uFF1A${toolName}`}`;
+      return en ? `${quotedTitle}${text2}` : `${quotedTitle}${text2}`;
+    }
+    if (type === "question") {
+      const detail = sanitizeText(decision.header || decision.question, 80);
+      const text2 = en ? `Question${detail === "" ? "" : `: ${detail}`}` : `\u9700\u8981\u56DE\u7B54${detail === "" ? "" : `\uFF1A${detail}`}`;
+      return en ? `${quotedTitle}${text2}` : `${quotedTitle}${text2}`;
+    }
+    if (type === "plan-review") {
+      const detail = sanitizeText(decision.header || decision.question, 80);
+      const text2 = en ? `Plan review${detail === "" ? "" : `: ${detail}`}` : `\u8BA1\u5212\u5F85\u786E\u8BA4${detail === "" ? "" : `\uFF1A${detail}`}`;
+      return en ? `${quotedTitle}${text2}` : `${quotedTitle}${text2}`;
+    }
+    if (type === "goal-paused") {
+      const text2 = en ? "The model paused the goal and is waiting for your decision" : "\u6A21\u578B\u5DF2\u6682\u505C\u76EE\u6807\uFF0C\u7B49\u5F85\u4F60\u51B3\u5B9A\u662F\u5426\u7EE7\u7EED";
+      return en ? `${quotedTitle}${text2}` : `${quotedTitle}${text2}`;
+    }
+    const text = en ? "The task is paused and waiting for you" : "\u4EFB\u52A1\u6682\u505C\uFF0C\u7B49\u5F85\u4F60\u7684\u5904\u7406";
+    return en ? `${quotedTitle}${text}` : `${quotedTitle}${text}`;
+  }
+  if (kind === "task-interrupted") {
+    const entry = INTERRUPTED_TEXT[category] ?? INTERRUPTED_TEXT.other;
+    const text = en ? entry.en : entry.zh;
+    return en ? `${quotedTitle}${text}` : `${quotedTitle}${text}`;
+  }
+  if (kind === "task-stuck") {
+    if (category === "goal-blocked") {
+      const entry = GOAL_BLOCKED_TEXT[reasonCode] ?? GOAL_BLOCKED_TEXT.default;
+      const text2 = en ? entry.en : entry.zh;
+      return en ? `${quotedTitle}${text2}` : `${quotedTitle}${text2}`;
+    }
+    const text = en ? "The model route keeps retrying; consider switching models" : "\u6A21\u578B\u8DEF\u7531\u6301\u7EED\u91CD\u8BD5\uFF0C\u5EFA\u8BAE\u8003\u8651\u5207\u6362\u6A21\u578B";
+    return en ? `${quotedTitle}${text}` : `${quotedTitle}${text}`;
+  }
+  if (kind === "test") {
+    return en ? "EasyDSH push delivery works. You will be notified when tasks finish, stop, or need a decision." : "EasyDSH \u63A8\u9001\u94FE\u8DEF\u6B63\u5E38\uFF0C\u4EFB\u52A1\u5B8C\u6210\u3001\u4E2D\u65AD\u6216\u9700\u8981\u51B3\u7B56\u65F6\u4F1A\u901A\u77E5\u4F60\u3002";
+  }
+  return "";
+}
+function renderNotification({
+  kind,
+  locale = "zh",
+  sessionId = "",
+  sessionTitle = "",
+  category = "other",
+  reasonCode = "",
+  decision = null,
+  dedupeKey = "",
+  now = Date.now()
+}) {
+  const lang = locale === "en" ? "en" : "zh";
+  const safeKind = Object.hasOwn(KIND_TITLES, kind) ? kind : "task-interrupted";
+  const titleText = sanitizeText(sessionTitle, 36);
+  const title = KIND_TITLES[safeKind][lang];
+  const body = clipText(bodyFor({ kind: safeKind, locale: lang, title: titleText, category, reasonCode, decision }), 160);
+  const h12 = sessionHash(sessionId);
+  const short = KIND_SHORT[safeKind];
+  const tag = `ed-${short}-${h12}`;
+  const delivery = KIND_DELIVERY[safeKind];
+  const payload = {
+    v: 1,
+    id: notificationId(dedupeKey || `${safeKind}:${sessionId}:${now}`),
+    kind: safeKind,
+    title: clipText(title, 60),
+    body,
+    tag,
+    url: "/",
+    ts: typeof now === "number" && Number.isFinite(now) ? now : Date.now()
+  };
+  return {
+    payload,
+    ttl: delivery.ttl,
+    urgency: delivery.urgency,
+    ...safeKind === "test" ? {} : { topic: tag }
+  };
+}
+function isTopLevelSession(session) {
+  const origin = session?.header?.origin;
+  return origin !== "subagent" && origin !== "side";
+}
+function agentIdOf(agent) {
+  if (typeof agent?.id === "string" && agent.id !== "") return agent.id;
+  if (typeof agent?.session?.id === "string" && agent.session.id !== "") return agent.session.id;
+  return "";
+}
+function createState(sid) {
+  return {
+    sid,
+    session: void 0,
+    epoch: 0,
+    seenRunning: false,
+    lastStatus: void 0,
+    lastTurn: 0,
+    lastTurnEnd: null,
+    completionTimer: null,
+    goalCompleted: false,
+    goalSeen: false,
+    goalsServiceSeen: false,
+    subagentSeen: false,
+    subagentsServiceSeen: false,
+    activeSubagents: /* @__PURE__ */ new Set(),
+    pauses: [],
+    pendingDecisions: /* @__PURE__ */ new Map(),
+    approvalCallIds: /* @__PURE__ */ new Map(),
+    retryWindow: null,
+    errorTurn: null,
+    dedupe: /* @__PURE__ */ new Set(),
+    dedupeOrder: []
+  };
+}
+function createPushPolicy({
+  ctx,
+  sender,
+  isEnabled = () => true,
+  now = () => Date.now(),
+  setTimeoutFn = setTimeout,
+  clearTimeoutFn = clearTimeout,
+  logger
+}) {
+  const sessions = /* @__PURE__ */ new Map();
+  const subagentRoots = /* @__PURE__ */ new Map();
+  const disposers = [];
+  let disposed = false;
+  function readService2(name2) {
+    try {
+      return typeof ctx?.get === "function" ? ctx.get(name2) : ctx?.[name2];
+    } catch {
+      return void 0;
+    }
+  }
+  function ensureState(sid) {
+    let state = sessions.get(sid);
+    if (state === void 0) {
+      state = createState(sid);
+      sessions.set(sid, state);
+    }
+    return state;
+  }
+  function rememberDedupe(state, key) {
+    if (state.dedupe.has(key)) return false;
+    state.dedupe.add(key);
+    state.dedupeOrder.push(key);
+    while (state.dedupeOrder.length > MAX_DEDUPE_ENTRIES_PER_SESSION) {
+      const oldest = state.dedupeOrder.shift();
+      state.dedupe.delete(oldest);
+    }
+    return true;
+  }
+  function titleFor(state) {
+    try {
+      const service = readService2("sessionTitle");
+      let session = state.session;
+      if (session === void 0) {
+        const agents = readService2("agents");
+        session = agents?.get?.(state.sid)?.session;
+      }
+      const snapshot = session === void 0 ? void 0 : service?.get?.(session);
+      return typeof snapshot?.title === "string" ? snapshot.title : "";
+    } catch {
+      return "";
+    }
+  }
+  function emitNotification(state, { kind, dedupeKey, dispatchKey, category, reasonCode, decision }) {
+    if (!rememberDedupe(state, dedupeKey)) return false;
+    if (disposed) return false;
+    let enabled = false;
+    try {
+      enabled = isEnabled() === true;
+    } catch {
+      enabled = false;
+    }
+    if (!enabled) return false;
+    const model = {
+      kind,
+      sessionId: state.sid,
+      sessionTitle: titleFor(state),
+      category,
+      reasonCode,
+      decision,
+      dedupeKey,
+      now: now()
+    };
+    try {
+      const result = sender?.notify?.({ model, dispatchKey: dispatchKey ?? dedupeKey });
+      if (result !== null && typeof result === "object" && typeof result.catch === "function") {
+        result.catch((error) => {
+          logger?.warn?.("easydsh: \u63A8\u9001\u901A\u77E5\u5931\u8D25", { code: error?.code ?? "unknown" });
+        });
+      }
+    } catch (error) {
+      logger?.warn?.("easydsh: \u63A8\u9001\u901A\u77E5\u5931\u8D25", { code: error?.code ?? "unknown" });
+    }
+    return true;
+  }
+  function clearCompletion(state) {
+    if (state.completionTimer !== null) {
+      clearTimeoutFn(state.completionTimer);
+      state.completionTimer = null;
+    }
+  }
+  function scheduleCompletion(state, { purpose = "completed", turn, epoch = state.epoch, delay = COMPLETION_DEBOUNCE_MS } = {}) {
+    clearCompletion(state);
+    state.completionTimer = setTimeoutFn(() => {
+      state.completionTimer = null;
+      void verifyTaskCompleted(state, { epoch, turn, purpose });
+    }, delay);
+  }
+  function rescheduleForPurpose(state, epoch, turn, purpose) {
+    scheduleCompletion(state, { purpose, turn, epoch });
+  }
+  function markRunning(state) {
+    state.seenRunning = true;
+    state.epoch += 1;
+    state.lastTurnEnd = null;
+    clearCompletion(state);
+    try {
+      sender?.cancelPending?.(`task-completed:${state.sid}`);
+    } catch {
+    }
+  }
+  async function probeMaintenance(agent) {
+    let whenIdle;
+    try {
+      whenIdle = agent.whenIdle();
+    } catch {
+      return "unknown";
+    }
+    if (whenIdle === null || typeof whenIdle !== "object" || typeof whenIdle.then !== "function") return "unknown";
+    let settled = null;
+    const settledPromise = Promise.resolve(whenIdle).then(() => {
+      settled = "idle";
+      return settled;
+    }, () => {
+      settled = "unknown";
+      return settled;
+    });
+    let timer;
+    const timeoutPromise = new Promise((resolve) => {
+      timer = setTimeoutFn(() => resolve("busy"), MAINTENANCE_POLL_MS);
+    });
+    try {
+      return await Promise.race([settledPromise, timeoutPromise]);
+    } finally {
+      clearTimeoutFn(timer);
+    }
+  }
+  async function verifyTaskCompleted(state, { epoch, turn, purpose }) {
+    const sid = state.sid;
+    if (disposed || state.epoch !== epoch) return "stale";
+    const agents = readService2("agents");
+    const jobs = readService2("jobs");
+    if (agents === void 0 || agents === null || typeof agents.get !== "function" || jobs === void 0 || jobs === null || typeof jobs.list !== "function" || typeof ctx?.waterfall !== "function") {
+      return "unknown";
+    }
+    let agent;
+    try {
+      agent = agents.get(sid);
+    } catch {
+      return "unknown";
+    }
+    if (disposed || state.epoch !== epoch) return "stale";
+    if (!isRecord3(agent) || agent.status !== "idle") return "not-idle";
+    if (typeof agent.whenIdle !== "function" || !isRecord3(agent.inbox) || !Array.isArray(agent.inbox.nextTurn) || !Array.isArray(agent.inbox.nextStep)) {
+      return "unknown";
+    }
+    if (agent.inbox.nextTurn.length > 0 || agent.inbox.nextStep.length > 0) return "busy";
+    const maintenance = await probeMaintenance(agent);
+    if (disposed || state.epoch !== epoch) return "stale";
+    if (maintenance === "unknown") return "unknown";
+    if (maintenance === "busy") {
+      rescheduleForPurpose(state, epoch, turn, purpose);
+      return "deferred";
+    }
+    for (const scope of [void 0, sid]) {
+      let roster;
+      try {
+        roster = await jobs.list(scope);
+      } catch {
+        return "unknown";
+      }
+      if (disposed || state.epoch !== epoch) return "stale";
+      if (!Array.isArray(roster)) return "unknown";
+      for (const job of roster) {
+        if (!isRecord3(job) || typeof job.status !== "string") return "unknown";
+        if (job.status === "running" || job.status === "stopping") return "busy";
+      }
+    }
+    let activity;
+    try {
+      activity = await ctx.waterfall("workspace/session-activity", { sessionId: sid }, () => Promise.resolve([]));
+    } catch {
+      return "unknown";
+    }
+    if (disposed || state.epoch !== epoch) return "stale";
+    if (!Array.isArray(activity)) return "unknown";
+    for (const entry of activity) {
+      if (!isRecord3(entry) || typeof entry.kind !== "string") return "unknown";
+      if (entry.kind === "schedule") return "busy";
+    }
+    const goals = readService2("goals");
+    if (goals === void 0) {
+      if (state.goalSeen || state.goalsServiceSeen) return "unknown";
+    } else {
+      if (typeof goals.get !== "function") return "unknown";
+      state.goalsServiceSeen = true;
+      let goal;
+      try {
+        goal = await goals.get(agent);
+      } catch {
+        return "unknown";
+      }
+      if (disposed || state.epoch !== epoch) return "stale";
+      if (goal !== void 0 && goal !== null) {
+        if (!isRecord3(goal) || typeof goal.phase !== "string" || typeof goal.activation !== "string") return "unknown";
+        if (goal.phase === "active" && goal.activation === "armed") return "goal-armed";
+      }
+    }
+    const subagents = readService2("subagents");
+    if (subagents === void 0) {
+      if (state.subagentSeen || state.subagentsServiceSeen) return "unknown";
+    } else {
+      if (typeof subagents.waitForTreeWork !== "function") return "unknown";
+      state.subagentsServiceSeen = true;
+      let joined;
+      try {
+        joined = await subagents.waitForTreeWork(agent);
+      } catch {
+        return "unknown";
+      }
+      if (disposed || state.epoch !== epoch) return "stale";
+      if (typeof joined !== "boolean") return "unknown";
+      if (joined === true) {
+        rescheduleForPurpose(state, epoch, turn, purpose);
+        return "deferred";
+      }
+    }
+    if (disposed || state.epoch !== epoch) return "stale";
+    if (purpose === "blocked") {
+      const dedupeKey = `task-interrupted:${sid}:turn:${turn}:blocked`;
+      emitNotification(state, {
+        kind: "task-interrupted",
+        dedupeKey,
+        dispatchKey: dedupeKey,
+        category: "blocked"
+      });
+    } else {
+      emitNotification(state, {
+        kind: "task-completed",
+        dedupeKey: `task-completed:${sid}:turn:${turn}`,
+        dispatchKey: `task-completed:${sid}`
+      });
+    }
+    return "notified";
+  }
+  function handleTurnEnd(state, data) {
+    const turn = typeof data.turn === "number" ? data.turn : state.lastTurn;
+    state.lastTurn = turn;
+    const reason = isRecord3(data.reason) ? data.reason : {};
+    const kind = typeof reason.kind === "string" ? reason.kind : "";
+    state.lastTurnEnd = { turn, kind };
+    const sid = state.sid;
+    if (kind === "completed") return;
+    if (kind === "error") {
+      clearCompletion(state);
+      state.retryWindow = null;
+      state.errorTurn = turn;
+      const { category } = classifyLlmFailure(reason.error);
+      const dedupeKey = `task-interrupted:${sid}:turn:${turn}:error`;
+      emitNotification(state, { kind: "task-interrupted", dedupeKey, dispatchKey: dedupeKey, category });
+      return;
+    }
+    if (kind === "max-tokens") {
+      clearCompletion(state);
+      const dedupeKey = `task-interrupted:${sid}:turn:${turn}:max-tokens`;
+      emitNotification(state, { kind: "task-interrupted", dedupeKey, dispatchKey: dedupeKey, category: "max-tokens" });
+      return;
+    }
+    if (kind === "blocked") {
+      clearCompletion(state);
+      scheduleCompletion(state, { purpose: "blocked", turn, epoch: state.epoch });
+      return;
+    }
+    if (kind === "aborted") {
+      const cause = isRecord3(reason.reason) ? reason.reason.kind : void 0;
+      if (cause === "disposed" || cause === "parent" || cause === "hook") {
+        clearCompletion(state);
+        const dedupeKey = `task-interrupted:${sid}:turn:${turn}:aborted:${cause}`;
+        emitNotification(state, { kind: "task-interrupted", dedupeKey, dispatchKey: dedupeKey, category: "aborted" });
+      } else if (cause === "user" || cause === "legacy") {
+        clearCompletion(state);
+        state.retryWindow = null;
+      }
+    }
+  }
+  function handleJobSettled(state) {
+    if (state.lastStatus !== "idle") return;
+    if (state.lastTurnEnd?.kind !== "completed") return;
+    if (state.pauses.length > 0 || state.activeSubagents.size > 0) return;
+    scheduleCompletion(state, {
+      purpose: "completed",
+      turn: state.lastTurnEnd.turn,
+      epoch: state.epoch
+    });
+  }
+  function handleLlmRetry(state, data) {
+    const turn = data.turn;
+    const step = data.step;
+    const provider = data.provider;
+    const mode = data.mode === "always" ? "always" : "normal";
+    const retry = typeof data.retry === "number" ? data.retry : 0;
+    const maxRetries = typeof data.maxRetries === "number" ? data.maxRetries : void 0;
+    const retryId = typeof data.retryId === "string" && data.retryId !== "" ? data.retryId : `${turn}:${step}:${retry}`;
+    const current = now();
+    let window = state.retryWindow;
+    if (window === null || window.turn !== turn || window.step !== step || window.provider !== provider) {
+      window = { turn, step, provider, count: 0, firstAt: current, lastAt: current, notified: false };
+      state.retryWindow = window;
+    }
+    window.count += 1;
+    window.lastAt = current;
+    if (window.notified) return;
+    const elapsed = current - window.firstAt;
+    let stuck = false;
+    if (mode === "always") {
+      stuck = window.count >= RETRY_STUCK_MIN_COUNT && (elapsed >= RETRY_STUCK_MIN_ELAPSED_MS || window.count >= RETRY_STUCK_ALWAYS_COUNT);
+    } else {
+      stuck = window.count >= RETRY_STUCK_MIN_COUNT && elapsed >= RETRY_STUCK_MIN_ELAPSED_MS && (maxRetries === void 0 || retry < maxRetries);
+    }
+    if (!stuck) return;
+    window.notified = true;
+    const dedupeKey = `task-stuck:${state.sid}:retry:${retryId}`;
+    emitNotification(state, { kind: "task-stuck", dedupeKey, dispatchKey: dedupeKey, category: "retry" });
+  }
+  function latestPause(state) {
+    return state.pauses.length === 0 ? void 0 : state.pauses[state.pauses.length - 1];
+  }
+  function upgradePause(state, pauseEntry) {
+    if (pauseEntry.timer !== null) {
+      clearTimeoutFn(pauseEntry.timer);
+      pauseEntry.timer = null;
+    }
+    pauseEntry.upgraded = true;
+    try {
+      sender?.cancelPending?.(pauseEntry.dispatchKey);
+    } catch {
+    }
+  }
+  function cancelDecisionEntry(state, key, entry) {
+    if (entry.timer !== null) {
+      clearTimeoutFn(entry.timer);
+      entry.timer = null;
+    }
+    entry.cancelled = true;
+    state.pendingDecisions.delete(key);
+    try {
+      sender?.cancelPending?.(entry.dispatchKey);
+    } catch {
+    }
+  }
+  function scheduleDecision(state, dedupeKey, entry, decision) {
+    const previous = state.pendingDecisions.get(dedupeKey);
+    if (previous !== void 0) {
+      if (previous.timer !== null) clearTimeoutFn(previous.timer);
+      previous.cancelled = true;
+    }
+    state.pendingDecisions.set(dedupeKey, entry);
+    entry.timer = setTimeoutFn(() => {
+      entry.timer = null;
+      if (entry.cancelled || disposed) return;
+      state.pendingDecisions.delete(dedupeKey);
+      emitNotification(state, {
+        kind: "decision-required",
+        dedupeKey,
+        dispatchKey: entry.dispatchKey,
+        decision
+      });
+    }, DECISION_GRACE_MS);
+  }
+  function watchSignal(signal, onAbort) {
+    if (signal === null || signal === void 0 || typeof signal !== "object") return;
+    if (signal.aborted === true) {
+      onAbort();
+      return;
+    }
+    if (typeof signal.addEventListener === "function") {
+      try {
+        signal.addEventListener("abort", onAbort, { once: true });
+      } catch {
+      }
+    }
+  }
+  function handleApprovalRequest(req) {
+    if (!isRecord3(req)) return;
+    const agent = req.agent;
+    if (!isTopLevelSession(agent?.session)) return;
+    const sid = agentIdOf(agent);
+    if (sid === "") return;
+    const state = ensureState(sid);
+    state.session = agent.session;
+    const callId = typeof req.callId === "string" && req.callId !== "" ? req.callId : void 0;
+    const pauseEntry = latestPause(state);
+    const pauseId = pauseEntry?.pauseId;
+    const idPart = callId ?? pauseId ?? "approval";
+    const dedupeKey = `decision:${sid}:approval:${idPart}`;
+    let dispatchKey = dedupeKey;
+    if (pauseEntry !== void 0) {
+      dispatchKey = pauseEntry.dispatchKey;
+      upgradePause(state, pauseEntry);
+    }
+    const entry = { timer: null, dispatchKey, pauseId, callId, kind: "approval", cancelled: false };
+    scheduleDecision(state, dedupeKey, entry, {
+      type: "approval",
+      toolName: typeof req.toolName === "string" ? req.toolName : ""
+    });
+    watchSignal(req.signal, () => {
+      cancelDecisionEntry(state, dedupeKey, entry);
+    });
+  }
+  function handleUserQuestionsRequest(req) {
+    if (!isRecord3(req)) return;
+    const questions = Array.isArray(req.questions) ? req.questions : [];
+    const first = isRecord3(questions[0]) ? questions[0] : {};
+    const intent = isRecord3(first.intent) ? first.intent : void 0;
+    const type = intent?.kind === "plan-review" ? "plan-review" : intent?.kind === "approval" ? "approval" : "question";
+    const agent = req.agent;
+    let sid = "global";
+    let state;
+    if (agent !== void 0 && agent !== null) {
+      if (!isTopLevelSession(agent?.session)) return;
+      sid = agentIdOf(agent);
+      if (sid === "") return;
+      state = ensureState(sid);
+      state.session = agent.session;
+    } else {
+      state = ensureState("global");
+    }
+    const waitCallId = isRecord3(req.wait) && typeof req.wait.callId === "string" && req.wait.callId !== "" ? req.wait.callId : void 0;
+    const intentCallId = typeof intent?.callId === "string" && intent.callId !== "" ? intent.callId : void 0;
+    const timeoutId = isRecord3(req.timeout) && typeof req.timeout.id === "string" && req.timeout.id !== "" ? req.timeout.id : void 0;
+    const pauseEntry = agent !== void 0 && agent !== null ? latestPause(state) : void 0;
+    const pauseId = pauseEntry?.pauseId;
+    const idPart = waitCallId ?? intentCallId ?? timeoutId ?? pauseId ?? "question";
+    const dedupeKey = `decision:${sid}:question:${idPart}`;
+    let dispatchKey = dedupeKey;
+    if (pauseEntry !== void 0) {
+      dispatchKey = pauseEntry.dispatchKey;
+      upgradePause(state, pauseEntry);
+    }
+    const entry = {
+      timer: null,
+      dispatchKey,
+      pauseId,
+      callId: waitCallId ?? intentCallId ?? timeoutId,
+      kind: "question",
+      cancelled: false
+    };
+    scheduleDecision(state, dedupeKey, entry, {
+      type,
+      header: typeof first.header === "string" ? first.header : "",
+      question: typeof first.question === "string" ? first.question : ""
+    });
+    watchSignal(req.signal, () => {
+      cancelDecisionEntry(state, dedupeKey, entry);
+    });
+  }
+  function handleApprovalDecided(state, data) {
+    const approvalId = typeof data.id === "string" ? data.id : "";
+    if (approvalId === "") return;
+    const callId = state.approvalCallIds.get(approvalId);
+    state.approvalCallIds.delete(approvalId);
+    for (const [key, entry] of [...state.pendingDecisions]) {
+      if (entry.kind !== "approval") continue;
+      if (callId !== void 0 && entry.callId === callId) cancelDecisionEntry(state, key, entry);
+    }
+  }
+  function onAgentStatus(payload) {
+    try {
+      const { agent, status } = isRecord3(payload) ? payload : {};
+      if (!isTopLevelSession(agent?.session)) return;
+      const sid = agentIdOf(agent);
+      if (sid === "") return;
+      const state = ensureState(sid);
+      state.session = agent.session;
+      state.lastStatus = status;
+      if (status === "running") {
+        markRunning(state);
+        return;
+      }
+      if (status === "idle" && state.seenRunning === true && state.lastTurnEnd?.kind === "completed" && state.pauses.length === 0 && state.activeSubagents.size === 0) {
+        scheduleCompletion(state, {
+          purpose: "completed",
+          turn: state.lastTurnEnd.turn,
+          epoch: state.epoch
+        });
+      }
+    } catch (error) {
+      logger?.warn?.("easydsh: \u5904\u7406 agent/status \u5931\u8D25", { code: error?.code ?? "unknown" });
+    }
+  }
+  function onAgentError(payload) {
+    try {
+      const { agent, turn, error } = isRecord3(payload) ? payload : {};
+      if (!isTopLevelSession(agent?.session)) return;
+      const sid = agentIdOf(agent);
+      if (sid === "") return;
+      const state = ensureState(sid);
+      state.session = agent.session;
+      const errTurn = Number.isInteger(turn) ? turn : state.lastTurn;
+      queueMicrotask(() => {
+        try {
+          if (disposed) return;
+          if (state.errorTurn === errTurn) return;
+          state.errorTurn = errTurn;
+          const { category } = classifyLlmFailure(error);
+          const dedupeKey = `task-interrupted:${sid}:turn:${errTurn}:error`;
+          emitNotification(state, { kind: "task-interrupted", dedupeKey, dispatchKey: dedupeKey, category });
+        } catch (microError) {
+          logger?.warn?.("easydsh: \u5904\u7406 agent/error \u5931\u8D25", { code: microError?.code ?? "unknown" });
+        }
+      });
+    } catch (error) {
+      logger?.warn?.("easydsh: \u5904\u7406 agent/error \u5931\u8D25", { code: error?.code ?? "unknown" });
+    }
+  }
+  function onAgentPaused(payload) {
+    try {
+      const { agent, id } = isRecord3(payload) ? payload : {};
+      if (!isTopLevelSession(agent?.session)) return;
+      const sid = agentIdOf(agent);
+      if (sid === "") return;
+      const state = ensureState(sid);
+      state.session = agent.session;
+      const pauseId = typeof id === "string" ? id : String(id ?? "");
+      const dispatchKey = `decision:${sid}:pause:${pauseId}`;
+      const entry = { pauseId, dispatchKey, timer: null, upgraded: false, resumed: false };
+      state.pauses.push(entry);
+      entry.timer = setTimeoutFn(() => {
+        entry.timer = null;
+        if (disposed || entry.resumed || entry.upgraded) return;
+        emitNotification(state, {
+          kind: "decision-required",
+          dedupeKey: `decision:${sid}:pause:${pauseId}`,
+          dispatchKey,
+          decision: { type: "pause" }
+        });
+      }, DECISION_GRACE_MS);
+    } catch (error) {
+      logger?.warn?.("easydsh: \u5904\u7406 agent/paused \u5931\u8D25", { code: error?.code ?? "unknown" });
+    }
+  }
+  function onAgentResumed(payload) {
+    try {
+      const { agent, id } = isRecord3(payload) ? payload : {};
+      if (!isTopLevelSession(agent?.session)) return;
+      const sid = agentIdOf(agent);
+      const state = sessions.get(sid);
+      if (state === void 0) return;
+      const pauseId = typeof id === "string" ? id : String(id ?? "");
+      const index = state.pauses.findIndex((entry) => entry.pauseId === pauseId);
+      let dispatchKey = `decision:${sid}:pause:${pauseId}`;
+      if (index >= 0) {
+        const [entry] = state.pauses.splice(index, 1);
+        entry.resumed = true;
+        if (entry.timer !== null) {
+          clearTimeoutFn(entry.timer);
+          entry.timer = null;
+        }
+        dispatchKey = entry.dispatchKey;
+      }
+      for (const [key, entry] of [...state.pendingDecisions]) {
+        if (entry.pauseId === pauseId) cancelDecisionEntry(state, key, entry);
+      }
+      try {
+        sender?.cancelPending?.(dispatchKey);
+      } catch {
+      }
+    } catch (error) {
+      logger?.warn?.("easydsh: \u5904\u7406 agent/resumed \u5931\u8D25", { code: error?.code ?? "unknown" });
+    }
+  }
+  function onAgentDisposed(payload) {
+    try {
+      const { agent } = isRecord3(payload) ? payload : {};
+      if (!isTopLevelSession(agent?.session)) return;
+      const sid = agentIdOf(agent);
+      const state = sessions.get(sid);
+      if (state === void 0) return;
+      clearCompletion(state);
+      for (const entry of state.pauses) {
+        if (entry.timer !== null) clearTimeoutFn(entry.timer);
+      }
+      for (const entry of state.pendingDecisions.values()) {
+        if (entry.timer !== null) clearTimeoutFn(entry.timer);
+      }
+      state.pauses = [];
+      state.pendingDecisions.clear();
+      state.retryWindow = null;
+      try {
+        sender?.cancelPending?.(`task-completed:${sid}`);
+      } catch {
+      }
+      sessions.delete(sid);
+      for (const [child, root] of [...subagentRoots]) {
+        if (root === sid) subagentRoots.delete(child);
+      }
+    } catch (error) {
+      logger?.warn?.("easydsh: \u5904\u7406 agent/disposed \u5931\u8D25", { code: error?.code ?? "unknown" });
+    }
+  }
+  function onSessionEvent(session, event) {
+    try {
+      if (!isTopLevelSession(session) || !isRecord3(event) || typeof event.type !== "string") return;
+      const sid = session?.id;
+      if (typeof sid !== "string" || sid === "") return;
+      const state = ensureState(sid);
+      state.session = session;
+      const data = isRecord3(event.data) ? event.data : {};
+      switch (event.type) {
+        case "turn/start":
+          markRunning(state);
+          state.retryWindow = null;
+          state.goalCompleted = false;
+          if (typeof data.turn === "number") state.lastTurn = data.turn;
+          return;
+        case "step/start":
+          markRunning(state);
+          return;
+        case "turn/end":
+          handleTurnEnd(state, data);
+          return;
+        case "job/settled":
+          handleJobSettled(state);
+          return;
+        case "llm/retry":
+          handleLlmRetry(state, data);
+          return;
+        case "approval/asked":
+          if (typeof data.id === "string" && typeof data.callId === "string") {
+            state.approvalCallIds.set(data.id, data.callId);
+          }
+          return;
+        case "approval/decided":
+          handleApprovalDecided(state, data);
+          return;
+        case "goal/change":
+          state.goalSeen = true;
+          if (data.operation === "complete") state.goalCompleted = true;
+          return;
+        default:
+          return;
+      }
+    } catch (error) {
+      logger?.warn?.("easydsh: \u5904\u7406 session/event \u5931\u8D25", { code: error?.code ?? "unknown" });
+    }
+  }
+  function onApprovalRequest(req, next) {
+    try {
+      handleApprovalRequest(req);
+    } catch (error) {
+      logger?.warn?.("easydsh: \u5904\u7406\u5BA1\u6279\u8BF7\u6C42\u63A8\u9001\u5931\u8D25", { code: error?.code ?? "unknown" });
+    }
+    return next();
+  }
+  function onUserQuestionsRequest(req, next) {
+    try {
+      handleUserQuestionsRequest(req);
+    } catch (error) {
+      logger?.warn?.("easydsh: \u5904\u7406\u63D0\u95EE\u8BF7\u6C42\u63A8\u9001\u5931\u8D25", { code: error?.code ?? "unknown" });
+    }
+    return next();
+  }
+  function onGoalChanged(payload) {
+    try {
+      const { agent, change } = isRecord3(payload) ? payload : {};
+      if (!isTopLevelSession(agent?.session)) return;
+      const sid = agentIdOf(agent);
+      if (sid === "") return;
+      const state = ensureState(sid);
+      state.session = agent.session;
+      state.goalSeen = true;
+      if (!isRecord3(change)) return;
+      const operation = change.operation;
+      const goal = isRecord3(change.goal) ? change.goal : void 0;
+      if (operation === "complete") {
+        state.goalCompleted = true;
+        return;
+      }
+      if (operation === "clear" || goal === void 0) return;
+      if (operation === "block") {
+        const reasonCode = typeof goal.blockedReason?.code === "string" ? goal.blockedReason.code : "";
+        const dedupeKey = `goal-blocked:${sid}:${goal.id}:${goal.revision}`;
+        emitNotification(state, {
+          kind: "task-stuck",
+          dedupeKey,
+          dispatchKey: dedupeKey,
+          category: "goal-blocked",
+          reasonCode
+        });
+        return;
+      }
+      if (operation === "pause") {
+        let initiator;
+        try {
+          initiator = readService2("agents")?.currentInitiator?.();
+        } catch {
+          initiator = void 0;
+        }
+        if (initiator !== agent) return;
+        const dedupeKey = `goal-paused:${sid}:${goal.id}:${goal.revision}`;
+        emitNotification(state, {
+          kind: "decision-required",
+          dedupeKey,
+          dispatchKey: dedupeKey,
+          decision: { type: "goal-paused" }
+        });
+      }
+    } catch (error) {
+      logger?.warn?.("easydsh: \u5904\u7406 goal/changed \u5931\u8D25", { code: error?.code ?? "unknown" });
+    }
+  }
+  function onSubagentStart(info) {
+    try {
+      if (!isRecord3(info)) return;
+      const parent = typeof info.parentSessionId === "string" ? info.parentSessionId : "";
+      const runId = typeof info.runId === "string" ? info.runId : "";
+      const childId = typeof info.id === "string" ? info.id : "";
+      if (parent === "" || runId === "") return;
+      const root = subagentRoots.get(parent) ?? parent;
+      if (childId !== "") subagentRoots.set(childId, root);
+      let state = sessions.get(root);
+      if (state === void 0 && root === parent) state = ensureState(root);
+      if (state === void 0) return;
+      state.subagentSeen = true;
+      state.activeSubagents.add(runId);
+      clearCompletion(state);
+    } catch (error) {
+      logger?.warn?.("easydsh: \u5904\u7406 subagent/start \u5931\u8D25", { code: error?.code ?? "unknown" });
+    }
+  }
+  function onSubagentEnd(info) {
+    try {
+      if (!isRecord3(info)) return;
+      const parent = typeof info.parentSessionId === "string" ? info.parentSessionId : "";
+      const runId = typeof info.runId === "string" ? info.runId : "";
+      const childId = typeof info.id === "string" ? info.id : "";
+      const root = subagentRoots.get(parent) ?? parent;
+      const state = sessions.get(root);
+      if (state !== void 0) {
+        state.subagentSeen = true;
+        if (runId !== "") state.activeSubagents.delete(runId);
+      }
+      if (childId !== "") subagentRoots.delete(childId);
+    } catch (error) {
+      logger?.warn?.("easydsh: \u5904\u7406 subagent/end \u5931\u8D25", { code: error?.code ?? "unknown" });
+    }
+  }
+  function register(name2, handler, options) {
+    if (typeof ctx?.on !== "function") return;
+    try {
+      const dispose2 = options === void 0 ? ctx.on(name2, handler) : ctx.on(name2, handler, options);
+      if (typeof dispose2 === "function") disposers.push(dispose2);
+    } catch (error) {
+      logger?.warn?.("easydsh: \u8BA2\u9605\u63A8\u9001\u4E8B\u4EF6\u5931\u8D25", { event: name2, code: error?.code ?? "unknown" });
+    }
+  }
+  register("agent/status", onAgentStatus);
+  register("agent/error", onAgentError);
+  register("agent/paused", onAgentPaused);
+  register("agent/resumed", onAgentResumed);
+  register("agent/disposed", onAgentDisposed);
+  register("session/event", onSessionEvent);
+  register("approval/request", onApprovalRequest, { prepend: true });
+  register("user-questions/request", onUserQuestionsRequest, { prepend: true });
+  register("goal/changed", onGoalChanged);
+  register("subagent/start", onSubagentStart);
+  register("subagent/end", onSubagentEnd);
+  function canConfirmCompletion() {
+    try {
+      const agents = readService2("agents");
+      const jobs = readService2("jobs");
+      return typeof agents?.get === "function" && typeof jobs?.list === "function" && typeof ctx?.waterfall === "function";
+    } catch {
+      return false;
+    }
+  }
+  function dispose() {
+    disposed = true;
+    for (const disposeListener of disposers.splice(0)) {
+      try {
+        disposeListener();
+      } catch {
+      }
+    }
+    for (const state of sessions.values()) {
+      clearCompletion(state);
+      for (const entry of state.pauses) {
+        if (entry.timer !== null) clearTimeoutFn(entry.timer);
+      }
+      for (const entry of state.pendingDecisions.values()) {
+        if (entry.timer !== null) clearTimeoutFn(entry.timer);
+      }
+    }
+    sessions.clear();
+    subagentRoots.clear();
+  }
+  return { dispose, canConfirmCompletion };
+}
+
+// src/push-crypto.js
+import { createCipheriv, createECDH, createHash as createHash2, createPrivateKey, hkdfSync, randomBytes, sign } from "node:crypto";
+var MAX_PLAINTEXT_BYTES = 3993;
+var VAPID_JWT_TTL_SECONDS = 43200;
+var VAPID_JWT_REFRESH_MS = 6 * 60 * 60 * 1e3;
+var CONTENT_ENCODING_INFO = "Content-Encoding: aes128gcm\0";
+var NONCE_INFO = "Content-Encoding: nonce\0";
+var WEB_PUSH_KEY_INFO = "WebPush: info\0";
+var RECORD_SIZE = 4096;
+var HEADER_BYTES = 86;
+var VAPID_JWT_HEADER = { typ: "JWT", alg: "ES256" };
+var P256_SCALAR_BYTES = 32;
+var P256_POINT_BYTES = 65;
+var AUTH_SECRET_BYTES = 16;
+var SALT_BYTES = 16;
+var VALIDATION_SCALAR = Buffer.from("01".repeat(P256_SCALAR_BYTES), "hex");
+var PushCryptoError = class extends Error {
+  constructor(code, message) {
+    super(message ?? code);
+    this.name = "PushCryptoError";
+    this.code = code;
+  }
+};
+function toBase64Url(buffer) {
+  return Buffer.from(buffer).toString("base64url");
+}
+function decodeBase64Url(value) {
+  if (typeof value !== "string" || value === "" || !/^[A-Za-z0-9_-]+$/u.test(value)) return void 0;
+  try {
+    return Buffer.from(value, "base64url");
+  } catch {
+    return void 0;
+  }
+}
+function isIpHostname(hostname) {
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/u.test(hostname)) return true;
+  return hostname.includes(":") || hostname.startsWith("[");
+}
+function parseVapidPrivateKey(privateKey) {
+  const raw = Buffer.isBuffer(privateKey) ? privateKey : decodeBase64Url(privateKey);
+  if (raw === void 0 || raw.length !== P256_SCALAR_BYTES) {
+    throw new PushCryptoError("invalid-vapid-key", "VAPID private key must be a 32-byte P-256 scalar");
+  }
+  return raw;
+}
+function generateVapidKeyPair() {
+  const ecdh = createECDH("prime256v1");
+  ecdh.generateKeys();
+  const rawPrivate = ecdh.getPrivateKey();
+  const privateScalar = Buffer.alloc(P256_SCALAR_BYTES);
+  rawPrivate.copy(privateScalar, P256_SCALAR_BYTES - rawPrivate.length);
+  return {
+    privateKey: toBase64Url(privateScalar),
+    publicKey: toBase64Url(ecdh.getPublicKey())
+  };
+}
+function deriveVapidPublicKey(privateKey) {
+  const raw = parseVapidPrivateKey(privateKey);
+  const ecdh = createECDH("prime256v1");
+  try {
+    ecdh.setPrivateKey(raw);
+    return toBase64Url(ecdh.getPublicKey());
+  } catch {
+    throw new PushCryptoError("invalid-vapid-key", "VAPID private key is not a valid P-256 scalar");
+  }
+}
+function validateSubscriptionKeys(p256dh, auth) {
+  const point = decodeBase64Url(p256dh);
+  if (point === void 0 || point.length !== P256_POINT_BYTES || point[0] !== 4) {
+    throw new PushCryptoError("invalid-subscription-key", "p256dh must be a 65-byte uncompressed P-256 point");
+  }
+  const ecdh = createECDH("prime256v1");
+  try {
+    ecdh.setPrivateKey(VALIDATION_SCALAR);
+    ecdh.computeSecret(point);
+  } catch {
+    throw new PushCryptoError("invalid-subscription-key", "p256dh is not a valid P-256 curve point");
+  }
+  const secret = decodeBase64Url(auth);
+  if (secret === void 0 || secret.length !== AUTH_SECRET_BYTES) {
+    throw new PushCryptoError("invalid-subscription-key", "auth must be a 16-byte base64url secret");
+  }
+  return {
+    p256dh: toBase64Url(point),
+    auth: toBase64Url(secret)
+  };
+}
+function encryptWebPushPayload({
+  plaintext,
+  uaPublic,
+  authSecret,
+  salt,
+  privateKey,
+  recordSize = RECORD_SIZE
+}) {
+  const data = Buffer.isBuffer(plaintext) ? plaintext : Buffer.from(String(plaintext), "utf8");
+  if (data.length > MAX_PLAINTEXT_BYTES) {
+    throw new PushCryptoError("plaintext-too-large", `plaintext exceeds ${MAX_PLAINTEXT_BYTES} bytes`);
+  }
+  if (!Number.isInteger(recordSize) || recordSize <= data.length + 17 || recordSize > 4294967295) {
+    throw new PushCryptoError("invalid-record-size", "record size must be a uint32 above plaintext length + 17");
+  }
+  const saltBuffer = salt === void 0 ? randomBytes(SALT_BYTES) : Buffer.from(salt);
+  if (saltBuffer.length !== SALT_BYTES) {
+    throw new PushCryptoError("invalid-salt", "salt must be 16 bytes");
+  }
+  const ecdh = createECDH("prime256v1");
+  if (privateKey === void 0) ecdh.generateKeys();
+  else ecdh.setPrivateKey(Buffer.isBuffer(privateKey) ? privateKey : decodeBase64Url(privateKey));
+  const asPublic = ecdh.getPublicKey();
+  const ecdhSecret = ecdh.computeSecret(uaPublic);
+  const keyInfo = Buffer.concat([
+    Buffer.from(WEB_PUSH_KEY_INFO, "ascii"),
+    Buffer.from(uaPublic),
+    asPublic
+  ]);
+  const ikm = Buffer.from(hkdfSync("sha256", ecdhSecret, Buffer.from(authSecret), keyInfo, 32));
+  const cek = Buffer.from(hkdfSync("sha256", ikm, saltBuffer, Buffer.from(CONTENT_ENCODING_INFO, "ascii"), 16));
+  const nonce = Buffer.from(hkdfSync("sha256", ikm, saltBuffer, Buffer.from(NONCE_INFO, "ascii"), 12));
+  const cipher = createCipheriv("aes-128-gcm", cek, nonce);
+  const ciphertext = Buffer.concat([
+    cipher.update(Buffer.concat([data, Buffer.from([2])])),
+    cipher.final(),
+    cipher.getAuthTag()
+  ]);
+  const header = Buffer.alloc(HEADER_BYTES);
+  saltBuffer.copy(header, 0);
+  header.writeUInt32BE(recordSize, 16);
+  header.writeUInt8(P256_POINT_BYTES, 20);
+  asPublic.copy(header, 21);
+  return Buffer.concat([header, ciphertext]);
+}
+function validateVapidSubject(subject) {
+  if (typeof subject !== "string" || !subject.startsWith("https://")) {
+    throw new PushCryptoError("invalid-subject", "VAPID subject must be an https:// URL");
+  }
+  let url;
+  try {
+    url = new URL(subject);
+  } catch {
+    throw new PushCryptoError("invalid-subject", "VAPID subject is not a valid URL");
+  }
+  const hostname = url.hostname.toLowerCase();
+  if (url.protocol !== "https:" || url.username !== "" || url.password !== "" || url.port !== "" || url.pathname !== "/" && url.pathname !== "" || url.search !== "" || url.hash !== "" || hostname === "" || hostname === "localhost" || hostname.endsWith(".localhost") || isIpHostname(hostname)) {
+    throw new PushCryptoError("invalid-subject", "VAPID subject must be a public https:// hostname");
+  }
+  return subject;
+}
+function validateVapidOrigin(origin) {
+  if (typeof origin !== "string" || !(origin.startsWith("https://") || origin.startsWith("http://"))) {
+    throw new PushCryptoError("invalid-origin", "VAPID audience must be an origin URL");
+  }
+  let url;
+  try {
+    url = new URL(origin);
+  } catch {
+    throw new PushCryptoError("invalid-origin", "VAPID audience is not a valid origin");
+  }
+  if (url.origin !== origin) {
+    throw new PushCryptoError("invalid-origin", "VAPID audience must be a bare origin");
+  }
+  return origin;
+}
+function createVapidAuthorization({ privateKey, publicKey, subject, origin, now = Date.now() }) {
+  validateVapidSubject(subject);
+  validateVapidOrigin(origin);
+  const privateRaw = parseVapidPrivateKey(privateKey);
+  const publicKeyValue = publicKey === void 0 ? deriveVapidPublicKey(privateRaw) : publicKey;
+  const publicRaw = decodeBase64Url(publicKeyValue);
+  if (publicRaw === void 0 || publicRaw.length !== P256_POINT_BYTES || publicRaw[0] !== 4) {
+    throw new PushCryptoError("invalid-vapid-key", "VAPID public key must be a 65-byte uncompressed P-256 point");
+  }
+  const header = toBase64Url(Buffer.from(JSON.stringify(VAPID_JWT_HEADER), "utf8"));
+  const exp = Math.floor(now / 1e3) + VAPID_JWT_TTL_SECONDS;
+  const payload = toBase64Url(Buffer.from(JSON.stringify({ aud: origin, exp, sub: subject }), "utf8"));
+  const signingInput = `${header}.${payload}`;
+  let key;
+  try {
+    key = createPrivateKey({
+      key: {
+        kty: "EC",
+        crv: "P-256",
+        d: toBase64Url(privateRaw),
+        x: toBase64Url(publicRaw.subarray(1, 33)),
+        y: toBase64Url(publicRaw.subarray(33, 65))
+      },
+      format: "jwk"
+    });
+  } catch {
+    throw new PushCryptoError("invalid-vapid-key", "VAPID private key cannot be imported as a P-256 JWK");
+  }
+  const signature = sign("sha256", Buffer.from(signingInput, "ascii"), { key, dsaEncoding: "ieee-p1363" });
+  if (signature.length !== 64) throw new PushCryptoError("invalid-vapid-key", "ES256 signature must be 64 bytes");
+  const token = `${signingInput}.${toBase64Url(signature)}`;
+  return {
+    authorization: `vapid t=${token},k=${publicKeyValue}`,
+    token,
+    publicKey: publicKeyValue,
+    expiresAt: exp * 1e3
+  };
+}
+var VapidTokenCache = class {
+  constructor({ now = () => Date.now() } = {}) {
+    this.now = now;
+    this.entries = /* @__PURE__ */ new Map();
+  }
+  /**
+   * Return a cached or freshly signed `Authorization` header value.
+   * @param options.privateKey - base64url VAPID private scalar.
+   * @param options.subject - `https://<publicHostname>`.
+   * @param options.origin - endpoint origin.
+   * @param options.publicKey - optional pre-derived public key.
+   * @returns `Authorization` header value (`vapid t=...,k=...`).
+   */
+  get({ privateKey, subject, origin, publicKey }) {
+    const pub = publicKey ?? deriveVapidPublicKey(privateKey);
+    const cacheKey = `${origin}
+${subject}
+${pub}`;
+    const current = this.now();
+    const cached = this.entries.get(cacheKey);
+    if (cached !== void 0 && current < cached.refreshAt) return cached.authorization;
+    const fresh = createVapidAuthorization({ privateKey, publicKey: pub, subject, origin, now: current });
+    this.entries.set(cacheKey, {
+      authorization: fresh.authorization,
+      refreshAt: current + VAPID_JWT_REFRESH_MS,
+      expiresAt: fresh.expiresAt
+    });
+    return fresh.authorization;
+  }
+  /** Drop cached tokens (one origin after 401/403, or all when omitted). */
+  clear(origin) {
+    if (origin === void 0) {
+      this.entries.clear();
+      return;
+    }
+    for (const key of [...this.entries.keys()]) {
+      if (key.startsWith(`${origin}
+`)) this.entries.delete(key);
+    }
+  }
+};
+
+// src/push-store.js
+import { createHash as createHash3 } from "node:crypto";
+var VAPID_PRIVATE_KEY_REF = "EASYDSH_VAPID_PRIVATE_KEY";
+var PUSH_SUBSCRIPTIONS_RECORD_KEY = "easydsh-admin/push-subscriptions";
+var MAX_SUBSCRIPTIONS = 20;
+var ALLOWED_PUSH_HOST_SUFFIXES = Object.freeze([
+  "fcm.googleapis.com",
+  "android.googleapis.com",
+  ".push.apple.com",
+  ".push.services.mozilla.com",
+  ".notify.windows.com"
+]);
+var MAX_ENDPOINT_LENGTH = 2048;
+var MAX_LABEL_LENGTH = 64;
+var MAX_USER_AGENT_LENGTH = 256;
+var SUBSCRIPTION_ID_RE = /^[0-9a-f]{16}$/u;
+var PushStoreError = class extends Error {
+  constructor(code, statusCode, message) {
+    super(message ?? code);
+    this.name = "PushStoreError";
+    this.code = code;
+    this.statusCode = statusCode;
+  }
+};
+function isRecord4(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+function errorMessage2(error) {
+  return error instanceof Error ? error.message : String(error);
+}
+function isIpHost(hostname) {
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/u.test(hostname)) return true;
+  return hostname.includes(":") || hostname.startsWith("[");
+}
+function sanitizeText2(value, maxLength) {
+  if (typeof value !== "string") return "";
+  return value.replace(/[\u0000-\u001f\u007f]/gu, " ").replace(/\s+/gu, " ").trim().slice(0, maxLength);
+}
+function normalizeLocale(value) {
+  if (typeof value === "string" && value.trim().toLowerCase().startsWith("zh")) return "zh";
+  return "en";
+}
+function isAllowedPushEndpoint(endpoint, { allowLoopbackEndpointsForTest = false } = {}) {
+  if (typeof endpoint !== "string" || endpoint.length === 0 || endpoint.length > MAX_ENDPOINT_LENGTH) return false;
+  let url;
+  try {
+    url = new URL(endpoint);
+  } catch {
+    return false;
+  }
+  if (url.username !== "" || url.password !== "" || url.hash !== "") return false;
+  const hostname = url.hostname.toLowerCase();
+  if (hostname === "") return false;
+  if (allowLoopbackEndpointsForTest === true && (url.protocol === "http:" || url.protocol === "https:") && (hostname === "127.0.0.1" || hostname === "localhost" || hostname === "[::1]" || hostname === "::1")) {
+    return true;
+  }
+  if (url.protocol !== "https:") return false;
+  if (url.port !== "" && url.port !== "443") return false;
+  if (isIpHost(hostname) || hostname === "localhost" || hostname.endsWith(".localhost") || hostname.endsWith(".")) return false;
+  return ALLOWED_PUSH_HOST_SUFFIXES.some((entry) => entry.startsWith(".") ? hostname.endsWith(entry) && hostname.length > entry.length : hostname === entry);
+}
+function deriveSubscriptionId(endpoint) {
+  return createHash3("sha256").update(String(endpoint)).digest("hex").slice(0, 16);
+}
+function parseSubscribePayload(payload, { allowLoopbackEndpointsForTest = false, userAgent = "" } = {}) {
+  if (!isRecord4(payload)) {
+    throw new PushStoreError("invalid-subscription", 400, "\u8BF7\u6C42\u4F53\u5FC5\u987B\u662F JSON \u5BF9\u8C61");
+  }
+  const subscription = payload.subscription;
+  if (!isRecord4(subscription)) {
+    throw new PushStoreError("invalid-subscription", 400, "\u7F3A\u5C11 subscription \u5BF9\u8C61");
+  }
+  const endpoint = subscription.endpoint;
+  if (!isAllowedPushEndpoint(endpoint, { allowLoopbackEndpointsForTest })) {
+    throw new PushStoreError("invalid-endpoint", 400, "\u63A8\u9001\u8BA2\u9605\u5730\u5740\u4E0D\u5728\u5141\u8BB8\u7684\u63A8\u9001\u670D\u52A1\u8303\u56F4\u5185");
+  }
+  const keys = subscription.keys;
+  if (!isRecord4(keys) || typeof keys.p256dh !== "string" || typeof keys.auth !== "string") {
+    throw new PushStoreError("invalid-subscription-key", 400, "\u7F3A\u5C11\u6709\u6548\u7684\u8BA2\u9605\u5BC6\u94A5");
+  }
+  let normalizedKeys;
+  try {
+    normalizedKeys = validateSubscriptionKeys(keys.p256dh, keys.auth);
+  } catch (error) {
+    if (error instanceof PushCryptoError) {
+      throw new PushStoreError("invalid-subscription-key", 400, "\u8BA2\u9605\u5BC6\u94A5\u683C\u5F0F\u65E0\u6548");
+    }
+    throw error;
+  }
+  const uaSource = typeof payload.userAgent === "string" && payload.userAgent !== "" ? payload.userAgent : typeof userAgent === "string" ? userAgent : "";
+  return {
+    id: deriveSubscriptionId(endpoint),
+    endpoint,
+    p256dh: normalizedKeys.p256dh,
+    auth: normalizedKeys.auth,
+    locale: normalizeLocale(payload.locale),
+    label: sanitizeText2(payload.label, MAX_LABEL_LENGTH),
+    userAgent: sanitizeText2(uaSource, MAX_USER_AGENT_LENGTH)
+  };
+}
+function parseUnsubscribePayload(payload, { allowLoopbackEndpointsForTest = false } = {}) {
+  if (!isRecord4(payload)) {
+    throw new PushStoreError("invalid-unsubscribe", 400, "\u8BF7\u6C42\u4F53\u5FC5\u987B\u662F JSON \u5BF9\u8C61");
+  }
+  if (payload.all === true) return { all: true };
+  if (payload.id !== void 0) {
+    if (typeof payload.id !== "string" || !SUBSCRIPTION_ID_RE.test(payload.id)) {
+      throw new PushStoreError("invalid-unsubscribe", 400, "id \u5FC5\u987B\u662F 16 \u4F4D\u5C0F\u5199\u5341\u516D\u8FDB\u5236\u8BBE\u5907\u6807\u8BC6");
+    }
+    return { id: payload.id };
+  }
+  if (payload.endpoint !== void 0) {
+    if (!isAllowedPushEndpoint(payload.endpoint, { allowLoopbackEndpointsForTest })) {
+      throw new PushStoreError("invalid-unsubscribe", 400, "\u63A8\u9001\u8BA2\u9605\u5730\u5740\u4E0D\u5728\u5141\u8BB8\u7684\u63A8\u9001\u670D\u52A1\u8303\u56F4\u5185");
+    }
+    return { endpoint: payload.endpoint };
+  }
+  throw new PushStoreError("invalid-unsubscribe", 400, "\u9700\u8981\u63D0\u4F9B id\u3001endpoint \u6216 all:true");
+}
+function emptyRecord() {
+  return { version: 1, subscriptions: [] };
+}
+function sanitizeStoredEntry(entry, { allowLoopbackEndpointsForTest }) {
+  if (!isRecord4(entry)) return void 0;
+  if (typeof entry.id !== "string" || !SUBSCRIPTION_ID_RE.test(entry.id)) return void 0;
+  if (!isAllowedPushEndpoint(entry.endpoint, { allowLoopbackEndpointsForTest })) return void 0;
+  if (typeof entry.p256dh !== "string" || typeof entry.auth !== "string") return void 0;
+  let keys;
+  try {
+    keys = validateSubscriptionKeys(entry.p256dh, entry.auth);
+  } catch {
+    return void 0;
+  }
+  return {
+    id: entry.id,
+    endpoint: entry.endpoint,
+    p256dh: keys.p256dh,
+    auth: keys.auth,
+    locale: normalizeLocale(entry.locale),
+    label: sanitizeText2(entry.label, MAX_LABEL_LENGTH),
+    userAgent: sanitizeText2(entry.userAgent, MAX_USER_AGENT_LENGTH),
+    createdAt: typeof entry.createdAt === "number" && Number.isFinite(entry.createdAt) ? entry.createdAt : 0,
+    updatedAt: typeof entry.updatedAt === "number" && Number.isFinite(entry.updatedAt) ? entry.updatedAt : 0
+  };
+}
+function createPushStore({
+  credentials,
+  logger,
+  now = () => Date.now(),
+  allowLoopbackEndpointsForTest = false
+}) {
+  const loopbackOptions = { allowLoopbackEndpointsForTest };
+  let vapidInFlight = null;
+  let writeChain = Promise.resolve();
+  function hasRecordStorage() {
+    return credentials !== null && typeof credentials === "object" && typeof credentials.readRecord === "function" && typeof credentials.modifyRecord === "function" && typeof credentials.deleteRecord === "function";
+  }
+  function parseRecord(record) {
+    if (record === void 0 || record === null) return emptyRecord();
+    const corrupt = () => {
+      logger?.warn?.("easydsh: \u63A8\u9001\u8BA2\u9605\u8BB0\u5F55\u7ED3\u6784\u635F\u574F\uFF0C\u6309\u7A7A\u96C6\u5904\u7406\u5E76\u5728\u4E0B\u6B21\u5199\u5165\u65F6\u4FEE\u590D");
+      return emptyRecord();
+    };
+    if (!isRecord4(record) || record.kind !== "grant" || !isRecord4(record.payload)) return corrupt();
+    const payload = record.payload;
+    if (payload.version !== 1 || !Array.isArray(payload.subscriptions)) return corrupt();
+    const subscriptions = [];
+    for (const entry of payload.subscriptions) {
+      const normalized = sanitizeStoredEntry(entry, loopbackOptions);
+      if (normalized !== void 0) subscriptions.push(normalized);
+    }
+    return { version: 1, subscriptions };
+  }
+  async function readRecord() {
+    if (!hasRecordStorage()) throw new PushStoreError("push-storage-unsupported", 501, "\u5F53\u524D DSH Credentials \u672A\u63D0\u4F9B\u8BB0\u5F55\u5B58\u50A8\u63A5\u53E3");
+    let record;
+    try {
+      record = await credentials.readRecord(PUSH_SUBSCRIPTIONS_RECORD_KEY);
+    } catch (error) {
+      throw new PushStoreError("credentials-error", 500, `\u8BFB\u53D6\u63A8\u9001\u8BA2\u9605\u8BB0\u5F55\u5931\u8D25\uFF1A${errorMessage2(error)}`);
+    }
+    return parseRecord(record);
+  }
+  function serializeWrite(operation) {
+    const run = writeChain.then(operation, operation);
+    writeChain = run.then(() => void 0, () => void 0);
+    return run;
+  }
+  async function writeSubscriptions(mutate) {
+    if (!hasRecordStorage()) throw new PushStoreError("push-storage-unsupported", 501, "\u5F53\u524D DSH Credentials \u672A\u63D0\u4F9B\u8BB0\u5F55\u5B58\u50A8\u63A5\u53E3");
+    return serializeWrite(async () => {
+      let nextSubscriptions = null;
+      let deleteAll = false;
+      try {
+        await credentials.modifyRecord(PUSH_SUBSCRIPTIONS_RECORD_KEY, async (current) => {
+          const base = parseRecord(current);
+          const next = mutate(base.subscriptions);
+          nextSubscriptions = next;
+          if (next.length === 0) {
+            deleteAll = true;
+            return void 0;
+          }
+          return { kind: "grant", payload: { version: 1, subscriptions: next } };
+        });
+      } catch (error) {
+        if (error instanceof PushStoreError) throw error;
+        throw new PushStoreError("credentials-error", 500, `\u5199\u5165\u63A8\u9001\u8BA2\u9605\u8BB0\u5F55\u5931\u8D25\uFF1A${errorMessage2(error)}`);
+      }
+      if (deleteAll) {
+        try {
+          await credentials.deleteRecord(PUSH_SUBSCRIPTIONS_RECORD_KEY);
+        } catch (error) {
+          throw new PushStoreError("credentials-error", 500, `\u6E05\u7406\u63A8\u9001\u8BA2\u9605\u8BB0\u5F55\u5931\u8D25\uFF1A${errorMessage2(error)}`);
+        }
+      }
+      return nextSubscriptions ?? [];
+    });
+  }
+  async function readVapid() {
+    let hit;
+    try {
+      hit = await credentials.resolve(VAPID_PRIVATE_KEY_REF);
+    } catch (error) {
+      throw new PushStoreError("credentials-error", 500, `\u8BFB\u53D6 VAPID \u79C1\u94A5\u5931\u8D25\uFF1A${errorMessage2(error)}`);
+    }
+    const value = typeof hit?.value === "string" ? hit.value.trim() : "";
+    if (value === "") return { status: "missing" };
+    try {
+      return { status: "ready", privateKey: value, publicKey: deriveVapidPublicKey(value) };
+    } catch {
+      return { status: "invalid" };
+    }
+  }
+  function ensureVapid() {
+    if (vapidInFlight !== null) return vapidInFlight;
+    const run = (async () => {
+      const current = await readVapid();
+      if (current.status === "ready") return { privateKey: current.privateKey, publicKey: current.publicKey };
+      if (current.status === "invalid") {
+        throw new PushStoreError("vapid-invalid", 500, `VAPID \u79C1\u94A5\u683C\u5F0F\u635F\u574F\uFF0C\u8BF7\u68C0\u67E5 DSH Credentials \u4E2D\u7684 ${VAPID_PRIVATE_KEY_REF}`);
+      }
+      const pair = generateVapidKeyPair();
+      try {
+        await credentials.set(VAPID_PRIVATE_KEY_REF, pair.privateKey);
+      } catch (error) {
+        throw new PushStoreError("credentials-error", 500, `\u4FDD\u5B58 VAPID \u79C1\u94A5\u5931\u8D25\uFF1A${errorMessage2(error)}`);
+      }
+      return { privateKey: pair.privateKey, publicKey: pair.publicKey };
+    })();
+    vapidInFlight = run;
+    const settle = () => {
+      if (vapidInFlight === run) vapidInFlight = null;
+    };
+    run.then(settle, settle);
+    return run;
+  }
+  async function listSubscriptions() {
+    return (await readRecord()).subscriptions;
+  }
+  async function listPublicSubscriptions() {
+    const subscriptions = await listSubscriptions();
+    return subscriptions.map((entry) => {
+      let host = "";
+      try {
+        host = new URL(entry.endpoint).hostname;
+      } catch {
+        host = "";
+      }
+      return {
+        id: entry.id,
+        host,
+        label: entry.label,
+        locale: entry.locale,
+        createdAt: entry.createdAt,
+        updatedAt: entry.updatedAt
+      };
+    });
+  }
+  async function subscribe(normalized) {
+    let created = false;
+    let subscriptionCount = 0;
+    await writeSubscriptions((subscriptions) => {
+      const index = subscriptions.findIndex((entry) => entry.id === normalized.id);
+      const timestamp = now();
+      if (index >= 0) {
+        const previous = subscriptions[index];
+        const updated = {
+          ...previous,
+          ...normalized,
+          createdAt: previous.createdAt || timestamp,
+          updatedAt: timestamp
+        };
+        const next2 = [...subscriptions];
+        next2[index] = updated;
+        created = false;
+        subscriptionCount = next2.length;
+        return next2;
+      }
+      if (subscriptions.length >= MAX_SUBSCRIPTIONS) {
+        throw new PushStoreError("subscription-limit-reached", 409, `\u6700\u591A\u4FDD\u5B58 ${MAX_SUBSCRIPTIONS} \u4E2A\u63A8\u9001\u8BA2\u9605`);
+      }
+      const next = [...subscriptions, { ...normalized, createdAt: timestamp, updatedAt: timestamp }];
+      created = true;
+      subscriptionCount = next.length;
+      return next;
+    });
+    return { id: normalized.id, created, subscriptionCount };
+  }
+  async function unsubscribe(target) {
+    let removed = 0;
+    let subscriptionCount = 0;
+    await writeSubscriptions((subscriptions) => {
+      let next;
+      if (target.all === true) {
+        next = [];
+      } else if (target.id !== void 0) {
+        next = subscriptions.filter((entry) => entry.id !== target.id);
+      } else {
+        next = subscriptions.filter((entry) => entry.endpoint !== target.endpoint);
+      }
+      removed = subscriptions.length - next.length;
+      subscriptionCount = next.length;
+      return next;
+    });
+    return { removed, subscriptionCount };
+  }
+  async function pruneSubscriptions(ids) {
+    const idSet = new Set(Array.isArray(ids) ? ids.filter((id) => typeof id === "string") : []);
+    let removed = 0;
+    let subscriptionCount = 0;
+    if (idSet.size === 0) return { removed: 0, subscriptionCount: (await listSubscriptions()).length };
+    await writeSubscriptions((subscriptions) => {
+      const next = subscriptions.filter((entry) => !idSet.has(entry.id));
+      removed = subscriptions.length - next.length;
+      subscriptionCount = next.length;
+      return next;
+    });
+    return { removed, subscriptionCount };
+  }
+  return {
+    hasRecordStorage,
+    readVapid,
+    ensureVapid,
+    readRecord,
+    listSubscriptions,
+    listPublicSubscriptions,
+    subscribe,
+    unsubscribe,
+    pruneSubscriptions
+  };
+}
+
+// src/push-sender.js
+var REQUEST_TIMEOUT_MS = 1e4;
+var MAX_CONCURRENT_DELIVERIES = 4;
+var MAX_QUEUE_SIZE = 64;
+var MAX_DELIVERY_ATTEMPTS = 3;
+var TEST_PUSH_COOLDOWN_MS = 5e3;
+var DISPATCH_EXPIRE_MS = 3e5;
+var RETRY_DELAYS_MS = [2e3, 4e3];
+var JITTER_RATIO = 0.1;
+var RETRY_AFTER_MIN_MS = 1e3;
+var RETRY_AFTER_MAX_MS = 3e4;
+var CONTENT_ENCODING = "aes128gcm";
+var PushSenderError = class extends Error {
+  constructor(code, statusCode, message) {
+    super(message ?? code);
+    this.name = "PushSenderError";
+    this.code = code;
+    this.statusCode = statusCode;
+  }
+};
+function hostOf(endpoint) {
+  try {
+    return new URL(endpoint).hostname;
+  } catch {
+    return "unknown";
+  }
+}
+function parseRetryAfter(res, nowMs) {
+  let raw;
+  try {
+    raw = typeof res?.headers?.get === "function" ? res.headers.get("retry-after") : void 0;
+  } catch {
+    raw = void 0;
+  }
+  if (typeof raw !== "string" || raw.trim() === "") return RETRY_AFTER_MIN_MS;
+  const trimmed = raw.trim();
+  let delayMs;
+  if (/^\d+(?:\.\d+)?$/u.test(trimmed)) {
+    delayMs = Number(trimmed) * 1e3;
+  } else {
+    const date = Date.parse(trimmed);
+    if (!Number.isFinite(date)) return RETRY_AFTER_MIN_MS;
+    delayMs = date - nowMs;
+  }
+  if (!Number.isFinite(delayMs)) return RETRY_AFTER_MIN_MS;
+  return Math.min(RETRY_AFTER_MAX_MS, Math.max(RETRY_AFTER_MIN_MS, delayMs));
+}
+function createPushSender({
+  store,
+  getSubject,
+  fetchImpl = globalThis.fetch,
+  now = () => Date.now(),
+  random = Math.random,
+  setTimeoutFn = setTimeout,
+  clearTimeoutFn = clearTimeout,
+  requestTimeoutMs = REQUEST_TIMEOUT_MS,
+  maxConcurrent = MAX_CONCURRENT_DELIVERIES,
+  maxQueue = MAX_QUEUE_SIZE,
+  maxAttempts = MAX_DELIVERY_ATTEMPTS,
+  testCooldownMs = TEST_PUSH_COOLDOWN_MS,
+  retryDelaysMs = RETRY_DELAYS_MS,
+  jitterRatio = JITTER_RATIO,
+  allowLoopbackEndpointsForTest = false,
+  logger
+}) {
+  const tokenCache = new VapidTokenCache({ now });
+  const diagnostics = { lastAttemptAt: null, lastSuccessAt: null, lastErrorCode: null, lastErrorAt: null };
+  const queue = [];
+  const waiting = /* @__PURE__ */ new Set();
+  let inFlight = 0;
+  let lastTestAt = null;
+  let disposed = false;
+  let taskSeq = 0;
+  function logFailure(task, status, code) {
+    logger?.warn?.("easydsh: \u63A8\u9001\u6295\u9012\u5931\u8D25", {
+      id: task.subscription.id,
+      host: hostOf(task.subscription.endpoint),
+      status,
+      code
+    });
+  }
+  function recordError(code, task, status) {
+    diagnostics.lastErrorCode = code;
+    diagnostics.lastErrorAt = now();
+    if (task !== void 0) logFailure(task, status, code);
+  }
+  function finish(task, outcome) {
+    if (task.settled) return;
+    task.settled = true;
+    task.outcome = outcome;
+    if (typeof task.resolve === "function") task.resolve(outcome);
+  }
+  function pendingCount() {
+    return queue.length + waiting.size;
+  }
+  function evictOldestIfNeeded() {
+    if (pendingCount() < maxQueue) return;
+    let index = queue.findIndex((task) => task.kind !== "decision-required" && !task.cancelled);
+    if (index === -1) {
+      for (const task of waiting) {
+        if (task.kind !== "decision-required") {
+          clearTimeoutFn(task.timer);
+          task.timer = null;
+          waiting.delete(task);
+          task.cancelled = true;
+          finish(task, "cancelled");
+          return;
+        }
+      }
+      index = 0;
+    }
+    const [evicted] = queue.splice(index, 1);
+    if (evicted !== void 0) {
+      evicted.cancelled = true;
+      finish(evicted, "cancelled");
+    }
+  }
+  function pump() {
+    if (disposed) return;
+    while (inFlight < maxConcurrent && queue.length > 0) {
+      const task = queue.shift();
+      if (task.cancelled || task.settled) continue;
+      inFlight += 1;
+      void runTask(task).catch((error) => {
+        logger?.warn?.("easydsh: \u63A8\u9001\u6295\u9012\u5185\u90E8\u9519\u8BEF", { id: task.subscription.id, code: error?.code ?? "unknown" });
+        recordError("push-delivery-failed", task, 0);
+        finish(task, "failed");
+      }).finally(() => {
+        inFlight -= 1;
+        pump();
+      });
+    }
+  }
+  function enqueueTask(task) {
+    if (disposed) {
+      finish(task, "cancelled");
+      return;
+    }
+    evictOldestIfNeeded();
+    queue.push(task);
+    pump();
+  }
+  function scheduleRetry(task, delayMs) {
+    if (task.cancelled || task.settled) {
+      finish(task, "cancelled");
+      return;
+    }
+    task.waiting = true;
+    waiting.add(task);
+    const delay = Math.max(0, Math.min(DISPATCH_EXPIRE_MS, delayMs));
+    task.timer = setTimeoutFn(() => {
+      task.timer = null;
+      waiting.delete(task);
+      task.waiting = false;
+      if (task.cancelled || task.settled) {
+        finish(task, "cancelled");
+        return;
+      }
+      queue.push(task);
+      pump();
+    }, delay);
+  }
+  function retryDelayFor(attempt) {
+    const base = retryDelaysMs[Math.min(attempt - 1, retryDelaysMs.length - 1)] ?? retryDelaysMs.at(-1) ?? 2e3;
+    const jitter = 1 + random() * jitterRatio;
+    return Math.round(base * jitter);
+  }
+  function makeTask({ subscription, payload, kind, ttl, urgency, topic, dispatchKey, track }) {
+    taskSeq += 1;
+    const task = {
+      seq: taskSeq,
+      subscription,
+      payload,
+      kind,
+      ttl,
+      urgency,
+      topic,
+      dispatchKey,
+      attempts: 0,
+      authRetried: false,
+      cancelled: false,
+      settled: false,
+      waiting: false,
+      timer: null,
+      outcome: null
+    };
+    if (track === true) {
+      task.done = new Promise((resolve) => {
+        task.resolve = resolve;
+      });
+    }
+    return task;
+  }
+  async function handleResponse(task, res, origin) {
+    const status = typeof res?.status === "number" ? res.status : 0;
+    if (status >= 200 && status < 300) {
+      diagnostics.lastSuccessAt = now();
+      finish(task, "delivered");
+      return;
+    }
+    if (status === 404 || status === 410) {
+      recordError("subscription-gone", task, status);
+      try {
+        await store.pruneSubscriptions([task.subscription.id]);
+      } catch (error) {
+        logger?.warn?.("easydsh: \u6E05\u7406\u5931\u6548\u63A8\u9001\u8BA2\u9605\u5931\u8D25", { id: task.subscription.id, code: error?.code ?? "unknown" });
+      }
+      finish(task, "pruned");
+      return;
+    }
+    if (status === 413) {
+      recordError("payload-too-large", task, status);
+      finish(task, "failed");
+      return;
+    }
+    if (status === 401 || status === 403) {
+      if (!task.authRetried && task.attempts < maxAttempts) {
+        task.authRetried = true;
+        tokenCache.clear(origin);
+        queue.unshift(task);
+        return;
+      }
+      recordError("vapid-auth-rejected", task, status);
+      finish(task, "failed");
+      return;
+    }
+    if (status === 429) {
+      if (task.attempts < maxAttempts) {
+        scheduleRetry(task, parseRetryAfter(res, now()));
+        return;
+      }
+      recordError("push-rate-limited", task, status);
+      finish(task, "failed");
+      return;
+    }
+    if (status >= 500 || status === 0) {
+      if (task.attempts < maxAttempts) {
+        scheduleRetry(task, retryDelayFor(task.attempts));
+        return;
+      }
+      recordError("push-delivery-failed", task, status);
+      finish(task, "failed");
+      return;
+    }
+    recordError("push-delivery-failed", task, status);
+    finish(task, "failed");
+  }
+  async function runTask(task) {
+    if (task.cancelled || task.settled) {
+      finish(task, "cancelled");
+      return;
+    }
+    const endpoint = task.subscription.endpoint;
+    if (!isAllowedPushEndpoint(endpoint, { allowLoopbackEndpointsForTest })) {
+      recordError("invalid-endpoint", task, 0);
+      finish(task, "failed");
+      return;
+    }
+    task.attempts += 1;
+    diagnostics.lastAttemptAt = now();
+    let vapid;
+    try {
+      vapid = await store.ensureVapid();
+    } catch (error) {
+      const code = error instanceof PushStoreError ? error.code : "vapid-unavailable";
+      recordError(code, task, 0);
+      finish(task, "failed");
+      return;
+    }
+    const subject = typeof getSubject === "function" ? getSubject() : null;
+    if (typeof subject !== "string" || subject === "") {
+      recordError("vapid-unavailable", task, 0);
+      finish(task, "failed");
+      return;
+    }
+    const controller = new AbortController();
+    const timer = setTimeoutFn(() => {
+      try {
+        controller.abort();
+      } catch {
+      }
+    }, requestTimeoutMs);
+    let res;
+    try {
+      const body = encryptWebPushPayload({
+        plaintext: JSON.stringify(task.payload),
+        uaPublic: Buffer.from(task.subscription.p256dh, "base64url"),
+        authSecret: Buffer.from(task.subscription.auth, "base64url")
+      });
+      const origin = new URL(endpoint).origin;
+      const authorization = tokenCache.get({
+        privateKey: vapid.privateKey,
+        publicKey: vapid.publicKey,
+        subject,
+        origin
+      });
+      const headers = {
+        "content-type": "application/octet-stream",
+        "content-encoding": CONTENT_ENCODING,
+        "content-length": String(body.length),
+        ttl: String(task.ttl),
+        urgency: task.urgency,
+        ...task.topic === void 0 ? {} : { topic: task.topic },
+        authorization
+      };
+      res = await fetchImpl(endpoint, {
+        method: "POST",
+        redirect: "error",
+        headers,
+        body,
+        signal: controller.signal
+      });
+    } catch (error) {
+      if (task.cancelled) {
+        finish(task, "cancelled");
+        return;
+      }
+      if (error instanceof PushCryptoError) {
+        recordError(error.code, task, 0);
+        finish(task, "failed");
+        return;
+      }
+      if (error instanceof PushSenderError || error instanceof PushStoreError) {
+        recordError(error.code, task, 0);
+        finish(task, "failed");
+        return;
+      }
+      if (task.attempts < maxAttempts) {
+        scheduleRetry(task, retryDelayFor(task.attempts));
+        return;
+      }
+      recordError("push-delivery-failed", task, 0);
+      finish(task, "failed");
+      return;
+    } finally {
+      clearTimeoutFn(timer);
+    }
+    if (task.cancelled) {
+      finish(task, "cancelled");
+      return;
+    }
+    await handleResponse(task, res, new URL(endpoint).origin);
+  }
+  async function notify({ model, dispatchKey, subscriptions }) {
+    if (disposed) return 0;
+    let targets = subscriptions;
+    if (!Array.isArray(targets)) {
+      try {
+        targets = await store.listSubscriptions();
+      } catch (error) {
+        logger?.warn?.("easydsh: \u8BFB\u53D6\u63A8\u9001\u8BA2\u9605\u5931\u8D25", { code: error?.code ?? "unknown" });
+        return 0;
+      }
+    }
+    let queued = 0;
+    for (const subscription of targets) {
+      let rendered;
+      try {
+        rendered = renderNotification({ ...model, locale: subscription.locale });
+      } catch (error) {
+        logger?.warn?.("easydsh: \u751F\u6210\u63A8\u9001\u901A\u77E5\u5931\u8D25", { code: error?.code ?? "unknown" });
+        continue;
+      }
+      const task = makeTask({
+        subscription,
+        payload: rendered.payload,
+        kind: model.kind,
+        ttl: rendered.ttl,
+        urgency: rendered.urgency,
+        topic: rendered.topic,
+        dispatchKey: dispatchKey ?? model.dedupeKey,
+        track: false
+      });
+      enqueueTask(task);
+      queued += 1;
+    }
+    return queued;
+  }
+  function cancelPending(dispatchKey) {
+    if (typeof dispatchKey !== "string" || dispatchKey === "") return 0;
+    let cancelled = 0;
+    for (let i = queue.length - 1; i >= 0; i -= 1) {
+      if (queue[i].dispatchKey !== dispatchKey) continue;
+      const [task] = queue.splice(i, 1);
+      task.cancelled = true;
+      finish(task, "cancelled");
+      cancelled += 1;
+    }
+    for (const task of [...waiting]) {
+      if (task.dispatchKey !== dispatchKey) continue;
+      clearTimeoutFn(task.timer);
+      task.timer = null;
+      waiting.delete(task);
+      task.cancelled = true;
+      finish(task, "cancelled");
+      cancelled += 1;
+    }
+    return cancelled;
+  }
+  async function test({ subscriptions }) {
+    const current = now();
+    const subject = typeof getSubject === "function" ? getSubject() : null;
+    if (typeof subject !== "string" || subject === "") {
+      throw new PushSenderError("vapid-unavailable", 503, "\u8FDC\u7A0B\u8BBF\u95EE\u5F53\u524D\u672A\u542F\u7528\uFF0C\u65E0\u6CD5\u53D1\u9001\u6D4B\u8BD5\u901A\u77E5");
+    }
+    if (lastTestAt !== null && current - lastTestAt < testCooldownMs) {
+      throw new PushSenderError("rate-limited", 429, "\u6D4B\u8BD5\u63A8\u9001\u8FC7\u4E8E\u9891\u7E41\uFF0C\u8BF7\u7A0D\u540E\u518D\u8BD5");
+    }
+    lastTestAt = current;
+    const targets = Array.isArray(subscriptions) ? subscriptions : [];
+    const tasks = targets.map((subscription) => {
+      const rendered = renderNotification({ kind: "test", locale: subscription.locale, sessionId: "test", now: current });
+      return makeTask({
+        subscription,
+        payload: rendered.payload,
+        kind: "test",
+        ttl: rendered.ttl,
+        urgency: rendered.urgency,
+        topic: rendered.topic,
+        dispatchKey: `test:${subscription.id}`,
+        track: true
+      });
+    });
+    for (const task of tasks) enqueueTask(task);
+    const outcomes = await Promise.all(tasks.map((task) => task.done));
+    const count = (outcome) => outcomes.filter((value) => value === outcome).length;
+    return {
+      attempted: tasks.length,
+      delivered: count("delivered"),
+      pruned: count("pruned"),
+      failed: count("failed") + count("cancelled"),
+      lastErrorCode: diagnostics.lastErrorCode
+    };
+  }
+  function getDiagnostics() {
+    return { ...diagnostics };
+  }
+  function dispose() {
+    disposed = true;
+    for (const task of queue.splice(0)) {
+      task.cancelled = true;
+      finish(task, "cancelled");
+    }
+    for (const task of [...waiting]) {
+      clearTimeoutFn(task.timer);
+      task.timer = null;
+      waiting.delete(task);
+      task.cancelled = true;
+      finish(task, "cancelled");
+    }
+  }
+  return { notify, cancelPending, test, getDiagnostics, dispose };
+}
+
+// src/push-sw.js
+var SW_PATH = "/sw.js";
+var SW_VERSION = "1";
+var SW_HEADERS = Object.freeze({
+  "content-type": "application/javascript; charset=utf-8",
+  "cache-control": "no-cache, no-store, must-revalidate",
+  "service-worker-allowed": "/",
+  "x-content-type-options": "nosniff"
+});
+var SW_SCRIPT = `/* EasyDSH Web Push Service Worker v${SW_VERSION} */
+self.addEventListener('install', function () {
+  self.skipWaiting()
+})
+
+self.addEventListener('activate', function (event) {
+  event.waitUntil(self.clients.claim())
+})
+
+self.addEventListener('push', function (event) {
+  var data = null
+  try {
+    data = event.data ? event.data.json() : null
+  } catch (error) {
+    data = null
+  }
+  var payload = data && typeof data === 'object' ? data : {}
+  var title = typeof payload.title === 'string' && payload.title !== '' ? payload.title : 'DSH'
+  var body = typeof payload.body === 'string' && payload.body !== '' ? payload.body : 'New DSH notification'
+  var tag = typeof payload.tag === 'string' && payload.tag !== '' ? payload.tag : 'ed-notify'
+  var notification = {
+    body: body,
+    tag: tag,
+    renotify: false,
+    data: {
+      url: '/',
+      id: typeof payload.id === 'string' ? payload.id : '',
+      kind: typeof payload.kind === 'string' ? payload.kind : '',
+    },
+  }
+  event.waitUntil(self.registration.showNotification(title, notification))
+})
+
+self.addEventListener('notificationclick', function (event) {
+  event.notification.close()
+  event.waitUntil((async function () {
+    var target = new URL('/', self.location.origin).href
+    var windows = []
+    try {
+      windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true })
+    } catch (error) {
+      windows = []
+    }
+    for (var i = 0; i < windows.length; i += 1) {
+      var client = windows[i]
+      try {
+        if (new URL(client.url).origin === self.location.origin && typeof client.focus === 'function') {
+          return client.focus()
+        }
+      } catch (error) {
+        // Ignore an unparseable client URL and keep looking.
+      }
+    }
+    return self.clients.openWindow(target)
+  })())
+})
+`;
+function handleServiceWorkerRequest(req, res) {
+  if (res?.headersSent === true || res?.destroyed === true) return;
+  const method = String(req?.method ?? "GET").toUpperCase();
+  if (method !== "GET" && method !== "HEAD") {
+    res.writeHead(405, {
+      allow: "GET, HEAD",
+      "content-type": "text/plain; charset=utf-8",
+      "cache-control": "no-store"
+    });
+    res.end("Method Not Allowed");
+    return;
+  }
+  const body = Buffer.from(SW_SCRIPT, "utf8");
+  res.writeHead(200, {
+    ...SW_HEADERS,
+    "content-length": String(body.length)
+  });
+  res.end(method === "HEAD" ? void 0 : body);
+}
+
 // src/admin.js
 var name = "easydsh-admin";
 var inject = ["webServer", "configEditor", "credentials"];
@@ -1913,7 +4115,7 @@ var AdminError = class extends Error {
     Object.assign(this, extra);
   }
 };
-function isRecord3(value) {
+function isRecord5(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 function isOwnerPeer(peer) {
@@ -1930,7 +4132,7 @@ function isLoopbackAddress(address) {
   return /^127(?:\.\d{1,3}){3}$/.test(raw) || /^::ffff:127(?:\.\d{1,3}){3}$/.test(raw);
 }
 function isViaCloudflare(headers, publicHostname = "", remoteAddress = "") {
-  const h = isRecord3(headers) ? headers : {};
+  const h = isRecord5(headers) ? headers : {};
   if (h["cf-ray"] !== void 0 || h["cf-connecting-ip"] !== void 0 || h["cf-access-jwt-assertion"] !== void 0) return true;
   const host = bareHost(h.host);
   const name2 = canonicalHostnameOrEmpty(publicHostname);
@@ -1967,7 +4169,7 @@ function isPublicHostTrusted(trustedHosts, publicHostname) {
   });
 }
 function projectConfig(source) {
-  const src = isRecord3(source) ? source : {};
+  const src = isRecord5(source) ? source : {};
   const string = (key) => typeof src[key] === "string" ? src[key] : "";
   const allowedIdentities = Array.isArray(src.allowedIdentities) ? src.allowedIdentities.filter((item) => typeof item === "string").map((item) => item.trim()).filter(Boolean) : [];
   return {
@@ -1980,7 +4182,7 @@ function projectConfig(source) {
   };
 }
 function sanitizeUiConfig(input) {
-  if (!isRecord3(input)) throw new AdminError("config \u5FC5\u987B\u662F\u5BF9\u8C61", 400, "invalid-config");
+  if (!isRecord5(input)) throw new AdminError("config \u5FC5\u987B\u662F\u5BF9\u8C61", 400, "invalid-config");
   if (typeof input.enabled !== "boolean") throw new AdminError("enabled \u5FC5\u987B\u662F\u5E03\u5C14\u503C", 400, "invalid-config");
   const strings = ["publicHostname", "teamDomain", "audience"];
   for (const key of strings) {
@@ -2007,11 +4209,11 @@ function sanitizeUiConfig(input) {
 function entryConfig(entry) {
   if (entry === void 0) return {};
   const effective = entry.fiber?.effectiveConfig;
-  if (isRecord3(effective)) return effective;
-  return isRecord3(entry.options?.config) ? entry.options.config : {};
+  if (isRecord5(effective)) return effective;
+  return isRecord5(entry.options?.config) ? entry.options.config : {};
 }
 function rawConfig(entry) {
-  return isRecord3(entry?.options?.config) ? entry.options.config : {};
+  return isRecord5(entry?.options?.config) ? entry.options.config : {};
 }
 function effectiveTrustedHosts(connection) {
   const value = connection?.fiber?.effectiveConfig?.trustedHosts;
@@ -2049,7 +4251,7 @@ function canonicalHostnameOrEmpty(value) {
   }
 }
 function sanitizeInternalPatch(input) {
-  if (!isRecord3(input)) return {};
+  if (!isRecord5(input)) return {};
   const patch = {};
   if (typeof input.managedAccessAppId === "string") patch.managedAccessAppId = input.managedAccessAppId.trim();
   if (input.managedTrustedHosts !== void 0) patch.managedTrustedHosts = normalizeManagedTrustedHosts(input.managedTrustedHosts);
@@ -2109,7 +4311,7 @@ async function snapshotStoredApiToken(ctx) {
   return { stored: true, value };
 }
 function profileDirFromOptions(options) {
-  const opts = isRecord3(options) ? options : {};
+  const opts = isRecord5(options) ? options : {};
   if ("profileDir" in opts) return opts.profileDir;
   return resolveProfileDir({
     moduleUrl: opts.moduleUrl ?? import.meta.url,
@@ -2167,13 +4369,13 @@ async function readJsonBody(req) {
   } catch {
     throw new AdminError("\u8BF7\u6C42\u4F53\u4E0D\u662F\u6709\u6548 JSON", 400, "invalid-json");
   }
-  if (!isRecord3(parsed)) throw new AdminError("\u8BF7\u6C42\u4F53\u5FC5\u987B\u662F JSON \u5BF9\u8C61", 400, "invalid-json");
+  if (!isRecord5(parsed)) throw new AdminError("\u8BF7\u6C42\u4F53\u5FC5\u987B\u662F JSON \u5BF9\u8C61", 400, "invalid-json");
   return parsed;
 }
 async function readOptionalJsonBody(req) {
   const contentType = req?.headers?.["content-type"];
   if (contentType !== void 0 && contentType !== "") return readJsonBody(req);
-  const headers = isRecord3(req?.headers) ? req.headers : {};
+  const headers = isRecord5(req?.headers) ? req.headers : {};
   const declaredLength = Number(headers["content-length"]);
   if (headers["transfer-encoding"] !== void 0 || Number.isFinite(declaredLength) && declaredLength > 0) {
     throw new AdminError("Content-Type \u5FC5\u987B\u662F application/json", 415, "unsupported-media-type");
@@ -2225,7 +4427,7 @@ async function prepareSavePlan(ctx, headers, body, { remoteAddress = "", forceCr
   if (isViaCloudflare(headers, current.publicHostname, remoteAddress)) {
     throw new AdminError("\u6B63\u5728\u7ECF Cloudflare \u516C\u7F51\u8BBF\u95EE\uFF1A\u4FDD\u5B58\u4F1A\u91CD\u542F\u96A7\u9053\u5E76\u65AD\u5F00\u5F53\u524D\u8FDE\u63A5\uFF0C\u6B64\u5904\u53EA\u8BFB\u3002\u8BF7\u5728\u672C\u673A DSH \u9875\u9762\uFF08localOrigin\uFF09\u7684 Plugins \u914D\u7F6E\u9875\u4FEE\u6539\u5E76\u4FDD\u5B58\u3002", 403, "remote-save-disabled");
   }
-  if (!isRecord3(body)) throw new AdminError("\u8BF7\u6C42\u4F53\u5FC5\u987B\u662F JSON \u5BF9\u8C61", 400, "invalid-json");
+  if (!isRecord5(body)) throw new AdminError("\u8BF7\u6C42\u4F53\u5FC5\u987B\u662F JSON \u5BF9\u8C61", 400, "invalid-json");
   const patch = sanitizeUiConfig(body.config);
   if (body.tunnelToken !== void 0 && typeof body.tunnelToken !== "string") throw new AdminError("tunnelToken \u5FC5\u987B\u662F\u5B57\u7B26\u4E32", 400, "invalid-config");
   const tunnelToken = typeof body.tunnelToken === "string" ? body.tunnelToken.trim() : "";
@@ -2614,7 +4816,7 @@ async function provisionFromUiLocked(ctx, headers, body, options = {}) {
   const ensureNotAborted = () => {
     if (signal?.aborted === true) throw abortProvision();
   };
-  if (!isRecord3(body)) throw new AdminError("\u8BF7\u6C42\u4F53\u5FC5\u987B\u662F JSON \u5BF9\u8C61", 400, "invalid-json");
+  if (!isRecord5(body)) throw new AdminError("\u8BF7\u6C42\u4F53\u5FC5\u987B\u662F JSON \u5BF9\u8C61", 400, "invalid-json");
   const patch = sanitizeUiConfig(body.config);
   ensureNotAborted();
   const apiTokenInput = readApiTokenInput(body);
@@ -2803,7 +5005,7 @@ async function cleanupFromUiLocked(ctx, headers, body, options = {}) {
   if (isViaCloudflare(headers, current.publicHostname, remoteAddress)) {
     throw new AdminError("\u6B63\u5728\u7ECF Cloudflare \u516C\u7F51\u8BBF\u95EE\uFF1A\u4FDD\u5B58\u4F1A\u91CD\u542F\u96A7\u9053\u5E76\u65AD\u5F00\u5F53\u524D\u8FDE\u63A5\uFF0C\u6B64\u5904\u53EA\u8BFB\u3002\u8BF7\u5728\u672C\u673A DSH \u9875\u9762\uFF08localOrigin\uFF09\u7684 Plugins \u914D\u7F6E\u9875\u4FEE\u6539\u5E76\u4FDD\u5B58\u3002", 403, "remote-save-disabled");
   }
-  if (!isRecord3(body)) throw new AdminError("\u8BF7\u6C42\u4F53\u5FC5\u987B\u662F JSON \u5BF9\u8C61", 400, "invalid-json");
+  if (!isRecord5(body)) throw new AdminError("\u8BF7\u6C42\u4F53\u5FC5\u987B\u662F JSON \u5BF9\u8C61", 400, "invalid-json");
   if (body.deleteCloudflareResources !== void 0 && typeof body.deleteCloudflareResources !== "boolean") {
     throw new AdminError("deleteCloudflareResources \u5FC5\u987B\u662F\u5E03\u5C14\u503C", 400, "invalid-config");
   }
@@ -2923,8 +5125,8 @@ function createRequestAbort(req, res) {
   return { controller, cleanup };
 }
 async function updatePluginFromUi(ctx, options = {}) {
-  const opts = isRecord3(options) ? options : {};
-  const state = isRecord3(opts.state) ? opts.state : defaultUpdateState;
+  const opts = isRecord5(options) ? options : {};
+  const state = isRecord5(opts.state) ? opts.state : defaultUpdateState;
   const targetName = opts.name === void 0 ? PACKAGE_NAME : opts.name;
   if (!isPackageName(targetName)) {
     throw new AdminError("\u66F4\u65B0\u76EE\u6807\u5FC5\u987B\u662F\u6709\u6548\u7684\u63D2\u4EF6\u5305\u540D\u3002", 400, "invalid-package-name");
@@ -3009,7 +5211,7 @@ async function updatePluginFromUi(ctx, options = {}) {
   }
 }
 async function deleteSessionFromUi(ctx, body) {
-  if (!isRecord3(body)) throw new AdminError("\u8BF7\u6C42\u4F53\u5FC5\u987B\u662F JSON \u5BF9\u8C61", 400, "invalid-json");
+  if (!isRecord5(body)) throw new AdminError("\u8BF7\u6C42\u4F53\u5FC5\u987B\u662F JSON \u5BF9\u8C61", 400, "invalid-json");
   const sessionId = body.sessionId;
   if (typeof sessionId !== "string" || sessionId.trim() === "" || sessionId !== sessionId.trim() || sessionId.length > MAX_SESSION_ID_LENGTH) {
     throw new AdminError("sessionId \u5FC5\u987B\u662F\u975E\u7A7A\u5B57\u7B26\u4E32", 400, "invalid-session-id");
@@ -3040,13 +5242,195 @@ async function deleteSessionFromUi(ctx, body) {
   const deletedIds = Array.isArray(deleted) ? deleted.filter((id) => typeof id === "string" && id !== "") : [];
   return { ok: true, sessionId, deletedSessionIds: deletedIds.length > 0 ? deletedIds : [sessionId] };
 }
+var pushRuntimes = /* @__PURE__ */ new WeakMap();
+var SUBSCRIPTION_ID_RE2 = /^[0-9a-f]{16}$/u;
+function readRemoteAccessState(ctx) {
+  const { main } = findEntries(ctx);
+  if (main === void 0) return { remoteEnabled: false, publicHostname: "" };
+  const config = projectConfig(entryConfig(main));
+  const publicHostname = canonicalHostnameOrEmpty(config.publicHostname);
+  return {
+    remoteEnabled: config.enabled === true && publicHostname !== "",
+    publicHostname
+  };
+}
+function getPushRuntime(ctx, options = {}) {
+  const existing = pushRuntimes.get(ctx);
+  if (existing !== void 0) return existing;
+  const allowLoopbackEndpointsForTest = options.allowLoopbackEndpointsForTest === true;
+  const store = createPushStore({
+    credentials: ctx.credentials,
+    logger: ctx.logger,
+    allowLoopbackEndpointsForTest
+  });
+  const readState = () => readRemoteAccessState(ctx);
+  const sender = createPushSender({
+    store,
+    getSubject: () => {
+      const state = readState();
+      return state.remoteEnabled ? `https://${state.publicHostname}` : null;
+    },
+    allowLoopbackEndpointsForTest,
+    logger: ctx.logger
+  });
+  const policy = createPushPolicy({
+    ctx,
+    sender,
+    isEnabled: () => readState().remoteEnabled,
+    logger: ctx.logger
+  });
+  const runtime = {
+    store,
+    sender,
+    policy,
+    dispose() {
+      policy.dispose();
+      sender.dispose();
+    }
+  };
+  pushRuntimes.set(ctx, runtime);
+  return runtime;
+}
+async function buildPushStatus(ctx, runtime) {
+  const { store, sender, policy } = runtime;
+  const state = readRemoteAccessState(ctx);
+  const storageSupported = store.hasRecordStorage();
+  const subscriptions = storageSupported ? await store.listPublicSubscriptions() : [];
+  let ready = false;
+  let reason = "ok";
+  let vapidPublicKey = null;
+  if (!state.remoteEnabled) {
+    reason = "remote-disabled";
+  } else if (!storageSupported) {
+    reason = "storage-unsupported";
+  } else {
+    try {
+      const vapid = await store.ensureVapid();
+      vapidPublicKey = vapid.publicKey;
+      ready = true;
+    } catch (error) {
+      if (error instanceof PushStoreError && error.code === "vapid-invalid") {
+        reason = "vapid-invalid";
+      } else if (error instanceof PushStoreError && error.code === "credentials-error") {
+        throw error;
+      } else {
+        reason = "vapid-unavailable";
+      }
+    }
+  }
+  const diagnostics = sender.getDiagnostics();
+  return {
+    ok: true,
+    remoteEnabled: state.remoteEnabled,
+    publicHostname: state.publicHostname,
+    storageSupported,
+    ready,
+    reason,
+    vapidPublicKey,
+    subscriptionCount: subscriptions.length,
+    maxSubscriptions: MAX_SUBSCRIPTIONS,
+    subscriptions,
+    capabilities: { canConfirmCompletion: policy.canConfirmCompletion() },
+    diagnostics: {
+      lastAttemptAt: diagnostics.lastAttemptAt,
+      lastSuccessAt: diagnostics.lastSuccessAt,
+      lastErrorCode: diagnostics.lastErrorCode,
+      lastErrorAt: diagnostics.lastErrorAt
+    }
+  };
+}
+async function handlePushRequest(ctx, sub, req, res, apiOptions) {
+  const runtime = getPushRuntime(ctx, apiOptions);
+  const { store, sender } = runtime;
+  const method = String(req.method ?? "GET").toUpperCase();
+  const allowLoopbackEndpointsForTest = apiOptions.allowLoopbackEndpointsForTest === true;
+  if (sub === "/push/status") {
+    if (method !== "GET") {
+      sendJson(res, 405, { ok: false, code: "method-not-allowed", error: "\u53EA\u652F\u6301 GET" }, { allow: "GET" });
+      return;
+    }
+    sendJson(res, 200, await buildPushStatus(ctx, runtime));
+    return;
+  }
+  if (sub === "/push/subscribe") {
+    if (method !== "POST") {
+      sendJson(res, 405, { ok: false, code: "method-not-allowed", error: "\u53EA\u652F\u6301 POST" }, { allow: "POST" });
+      return;
+    }
+    const body = await readJsonBody(req);
+    const state = readRemoteAccessState(ctx);
+    if (!state.remoteEnabled) throw new AdminError("\u8FDC\u7A0B\u8BBF\u95EE\u672A\u542F\u7528\uFF0C\u65E0\u6CD5\u8BA2\u9605\u63A8\u9001\u901A\u77E5", 409, "remote-disabled");
+    if (!store.hasRecordStorage()) throw new AdminError("\u5F53\u524D DSH Credentials \u672A\u63D0\u4F9B\u8BB0\u5F55\u5B58\u50A8\u63A5\u53E3", 501, "push-storage-unsupported");
+    const normalized = parseSubscribePayload(body, {
+      allowLoopbackEndpointsForTest,
+      userAgent: typeof req.headers?.["user-agent"] === "string" ? req.headers["user-agent"] : ""
+    });
+    await store.ensureVapid();
+    const result = await store.subscribe(normalized);
+    sendJson(res, 200, {
+      ok: true,
+      id: result.id,
+      created: result.created,
+      subscriptionCount: result.subscriptionCount
+    });
+    return;
+  }
+  if (sub === "/push/unsubscribe") {
+    if (method !== "POST") {
+      sendJson(res, 405, { ok: false, code: "method-not-allowed", error: "\u53EA\u652F\u6301 POST" }, { allow: "POST" });
+      return;
+    }
+    const body = await readJsonBody(req);
+    if (!store.hasRecordStorage()) throw new AdminError("\u5F53\u524D DSH Credentials \u672A\u63D0\u4F9B\u8BB0\u5F55\u5B58\u50A8\u63A5\u53E3", 501, "push-storage-unsupported");
+    const target = parseUnsubscribePayload(body, { allowLoopbackEndpointsForTest });
+    const result = await store.unsubscribe(target);
+    sendJson(res, 200, { ok: true, removed: result.removed, subscriptionCount: result.subscriptionCount });
+    return;
+  }
+  if (sub === "/push/test") {
+    if (method !== "POST") {
+      sendJson(res, 405, { ok: false, code: "method-not-allowed", error: "\u53EA\u652F\u6301 POST" }, { allow: "POST" });
+      return;
+    }
+    const body = await readOptionalJsonBody(req);
+    const state = readRemoteAccessState(ctx);
+    if (!state.remoteEnabled) throw new AdminError("\u8FDC\u7A0B\u8BBF\u95EE\u672A\u542F\u7528\uFF0C\u65E0\u6CD5\u53D1\u9001\u6D4B\u8BD5\u901A\u77E5", 409, "remote-disabled");
+    if (!store.hasRecordStorage()) throw new AdminError("\u5F53\u524D DSH Credentials \u672A\u63D0\u4F9B\u8BB0\u5F55\u5B58\u50A8\u63A5\u53E3", 501, "push-storage-unsupported");
+    let targetId;
+    if (body.id !== void 0) {
+      if (typeof body.id !== "string" || !SUBSCRIPTION_ID_RE2.test(body.id)) {
+        throw new AdminError("id \u5FC5\u987B\u662F 16 \u4F4D\u5C0F\u5199\u5341\u516D\u8FDB\u5236\u8BBE\u5907\u6807\u8BC6", 400, "invalid-subscription-id");
+      }
+      targetId = body.id;
+    }
+    await store.ensureVapid();
+    const subscriptions = await store.listSubscriptions();
+    const targets = targetId === void 0 ? subscriptions : subscriptions.filter((entry) => entry.id === targetId);
+    if (targets.length === 0) throw new AdminError("\u5F53\u524D\u6CA1\u6709\u53EF\u7528\u7684\u63A8\u9001\u8BA2\u9605", 404, "no-subscriptions");
+    const result = await sender.test({ subscriptions: targets });
+    sendJson(res, 200, {
+      ok: true,
+      attempted: result.attempted,
+      delivered: result.delivered,
+      pruned: result.pruned,
+      failed: result.failed,
+      lastErrorCode: result.lastErrorCode
+    });
+    return;
+  }
+  sendJson(res, 404, { ok: false, code: "not-found", error: "\u672A\u627E\u5230\u8BE5\u63A5\u53E3" });
+}
 async function handleApi(ctx, req, res, peer, options = {}) {
-  const apiOptions = isRecord3(options) ? options : {};
+  const apiOptions = isRecord5(options) ? options : {};
   try {
     if (!isOwnerPeer(peer)) throw new AdminError("\u53EA\u6709 DSH owner \u624D\u80FD\u8BFB\u53D6\u6216\u4FEE\u6539\u6B64\u914D\u7F6E", 403, "owner-only");
     const url = new URL(req.url ?? "/", "http://localhost");
     const sub = url.pathname.startsWith(API_PREFIX) ? url.pathname.slice(API_PREFIX.length) : url.pathname;
     if (sub !== "/config") {
+      if (sub === "/push/status" || sub === "/push/subscribe" || sub === "/push/unsubscribe" || sub === "/push/test") {
+        await handlePushRequest(ctx, sub, req, res, apiOptions);
+        return;
+      }
       if (sub === "/update") {
         if (req.method === "GET") {
           const refresh = url.searchParams.get("refresh") === "1" || url.searchParams.get("refresh") === "true";
@@ -3168,17 +5552,34 @@ async function handleApi(ctx, req, res, peer, options = {}) {
       sendJson(res, error.statusCode, payload, closeConnection ? { connection: "close" } : void 0);
       return;
     }
+    if ((error instanceof PushStoreError || error instanceof PushSenderError) && typeof error.code === "string" && typeof error.statusCode === "number") {
+      sendJson(res, error.statusCode, { ok: false, code: error.code, error: error.message });
+      return;
+    }
     ctx.logger?.warn?.("easydsh: \u914D\u7F6E\u63A5\u53E3\u5185\u90E8\u9519\u8BEF", error);
     sendJson(res, 500, { ok: false, code: "internal", error: "\u914D\u7F6E\u63A5\u53E3\u5185\u90E8\u9519\u8BEF" });
   }
 }
 function apply(ctx) {
   ctx.effect(() => ctx.webServer.register({
+    kind: "exact",
+    path: SW_PATH,
+    auth: "anonymous",
+    handler: (req, res) => handleServiceWorkerRequest(req, res)
+  }), "easydsh: service worker");
+  ctx.effect(() => ctx.webServer.register({
     kind: "prefix",
     path: API_PREFIX,
     auth: "required",
     handler: (req, res, peer) => handleApi(ctx, req, res, peer)
   }), "easydsh: admin api");
+  ctx.effect(() => {
+    const runtime = getPushRuntime(ctx);
+    return () => {
+      runtime.dispose();
+      pushRuntimes.delete(ctx);
+    };
+  }, "easydsh: push runtime");
 }
 export {
   API_PREFIX,

@@ -14,6 +14,14 @@ window.__ModuleLoader__.load({
     const UPDATE_REFRESH_API = 'easydsh/api/update?refresh=1'
     const PLUGINS_API = 'easydsh/api/plugins'
     const DELETE_SESSION_API = 'easydsh/api/sessions/delete'
+    const PUSH_STATUS_API = 'easydsh/api/push/status'
+    const PUSH_SUBSCRIBE_API = 'easydsh/api/push/subscribe'
+    const PUSH_UNSUBSCRIBE_API = 'easydsh/api/push/unsubscribe'
+    const PUSH_TEST_API = 'easydsh/api/push/test'
+    const SW_URL = '/sw.js'
+    const PUSH_LAST_ENDPOINT_KEY = 'easydsh.push.lastEndpoint'
+    const PUSH_LOST_KEY = 'easydsh.push.subscriptionLost'
+    const PUSH_RECONCILE_THROTTLE_MS = 10 * 60 * 1000
     // plugins.bundle.config is keyed by the npm package name of the bundle
     // itself (no "#<row id>" suffix); DSH renders it on the EasyDSH bundle
     // detail page's Settings tab, which is the plugin's only settings entry.
@@ -115,6 +123,44 @@ window.__ModuleLoader__.load({
       deleteSessionOwnerOnly: '删除失败：只有 DSH owner 可以删除会话。',
       deleteSessionUnavailable: '删除失败：工作区服务当前不可用。',
       deleteSessionRequestTimeout: '删除会话请求超时，请刷新页面确认会话是否已删除。',
+      sectionPush: '推送通知',
+      pushIntro: '开启后，当整个任务完成、任务中断或卡住、或需要你做决定时，会在手机、平板或桌面浏览器收到锁屏安全的通知。',
+      pushDesktopHint: '桌面客户端请在浏览器中打开本页面来开启推送通知。',
+      pushInsecureHint: '请在 HTTPS 地址下开启推送通知：{url}',
+      pushIosInstall: '在 iPhone / iPad 上，请点 Safari 的「分享」→「添加到主屏幕」，然后从主屏幕图标打开本页面再开启通知。',
+      pushUnsupported: '当前浏览器暂不提供 Web Push 通知能力。',
+      pushRemoteDisabled: '远程访问尚未开启，请先完成一键配置。',
+      pushStorageUnsupported: '当前 DSH 版本的凭据存储暂不可用，无法保存推送订阅。',
+      pushVapidInvalid: '服务端 VAPID 密钥格式异常，请在 DSH Credentials 中检查 EASYDSH_VAPID_PRIVATE_KEY。',
+      pushVapidUnavailable: '服务端推送密钥暂不可用，请稍后重试。',
+      pushLoadFailed: '读取推送状态失败',
+      pushPermissionDenied: '通知权限已被禁用，请在浏览器的站点设置中恢复通知权限后重试。',
+      pushPermissionDeniedResult: '未获得通知权限，请在浏览器中允许通知后重试。',
+      pushEnable: '开启本设备推送通知',
+      pushEnabling: '正在开启…',
+      pushDisable: '关闭本设备通知',
+      pushDisabling: '正在关闭…',
+      pushDisableMissing: '未找到本设备的推送订阅，已刷新设备列表。',
+      pushTest: '发送测试通知',
+      pushTesting: '正在发送测试通知…',
+      pushEnabledDone: '本设备已开启推送通知。',
+      pushDisabledDone: '本设备已关闭推送通知。',
+      pushTestSent: '测试通知已发送：成功 {delivered}，清理 {pruned}，失败 {failed}。',
+      pushTestNone: '当前没有可用的推送订阅，请先开启本设备推送通知。',
+      pushRateLimited: '测试通知发送过于频繁，请稍后再试。',
+      pushSwSecurityError: '登录状态可能已过期，请刷新页面重新登录后再试。',
+      pushEnableFailed: '开启推送通知失败',
+      pushDisableFailed: '关闭推送通知失败',
+      pushTestFailed: '发送测试通知失败',
+      pushDevicesTitle: '已订阅设备',
+      pushDevicesEmpty: '还没有已订阅的设备。',
+      pushDeviceRemove: '移除',
+      pushDeviceRemoving: '正在移除…',
+      pushDeviceRemoved: '已移除该设备。',
+      pushDeviceRemoveFailed: '移除设备失败',
+      pushThisDevice: '本设备已开启推送通知。',
+      pushSubscriptionLost: '本设备的推送订阅已丢失，请重新点击「开启本设备推送通知」。',
+      pushIncompleteHint: '当前环境只能确认中断与决策通知，任务完成通知需要更多 DSH 服务支持。',
     }
 
     const en = {
@@ -203,6 +249,44 @@ window.__ModuleLoader__.load({
       deleteSessionOwnerOnly: 'Delete failed: only the DSH owner can delete sessions.',
       deleteSessionUnavailable: 'Delete failed: the workspace service is currently unavailable.',
       deleteSessionRequestTimeout: 'Delete session request timed out. Refresh the page to confirm whether the session was deleted.',
+      sectionPush: 'Push notifications',
+      pushIntro: 'Once enabled, a lock-screen-safe notification arrives on your phone, tablet or desktop browser when a whole task finishes, stops or gets stuck, or when a decision needs you.',
+      pushDesktopHint: 'Open this page in a browser to enable push notifications for the desktop app.',
+      pushInsecureHint: 'Enable push notifications from an HTTPS address: {url}',
+      pushIosInstall: 'On iPhone / iPad, open Safari’s Share menu → Add to Home Screen, then open this page from the Home Screen icon before enabling notifications.',
+      pushUnsupported: 'This browser does not provide Web Push notifications.',
+      pushRemoteDisabled: 'Remote access is not active yet; complete one-click setup first.',
+      pushStorageUnsupported: 'Credential record storage is not available in this DSH version, so push subscriptions cannot be saved.',
+      pushVapidInvalid: 'The server VAPID key is malformed; check EASYDSH_VAPID_PRIVATE_KEY in DSH Credentials.',
+      pushVapidUnavailable: 'The server push key is temporarily unavailable; try again shortly.',
+      pushLoadFailed: 'Could not load push status',
+      pushPermissionDenied: 'Notification permission is blocked; restore it in the browser’s site settings and try again.',
+      pushPermissionDeniedResult: 'Notification permission was not granted; allow notifications in the browser and try again.',
+      pushEnable: 'Enable push notifications on this device',
+      pushEnabling: 'Enabling…',
+      pushDisable: 'Disable notifications on this device',
+      pushDisabling: 'Disabling…',
+      pushDisableMissing: 'No local push subscription was found; the device list has been refreshed.',
+      pushTest: 'Send test notification',
+      pushTesting: 'Sending test notification…',
+      pushEnabledDone: 'Push notifications are enabled on this device.',
+      pushDisabledDone: 'Push notifications are disabled on this device.',
+      pushTestSent: 'Test notification sent: delivered {delivered}, pruned {pruned}, failed {failed}.',
+      pushTestNone: 'There are no push subscriptions yet; enable notifications on this device first.',
+      pushRateLimited: 'Test notifications were sent too recently; try again shortly.',
+      pushSwSecurityError: 'Your sign-in may have expired; reload the page, sign in again and retry.',
+      pushEnableFailed: 'Could not enable push notifications',
+      pushDisableFailed: 'Could not disable push notifications',
+      pushTestFailed: 'Could not send the test notification',
+      pushDevicesTitle: 'Subscribed devices',
+      pushDevicesEmpty: 'No devices are subscribed yet.',
+      pushDeviceRemove: 'Remove',
+      pushDeviceRemoving: 'Removing…',
+      pushDeviceRemoved: 'Device removed.',
+      pushDeviceRemoveFailed: 'Could not remove the device',
+      pushThisDevice: 'Push notifications are enabled on this device.',
+      pushSubscriptionLost: 'This device’s push subscription was lost; press “Enable push notifications on this device” again.',
+      pushIncompleteHint: 'This environment can confirm interruption and decision notifications only; completion notifications need more DSH services.',
     }
 
     // Update reminder banner rule, injected through STYLE below. Inside the
@@ -251,6 +335,10 @@ ${UPDATE_CSS}
 .cfr-plugin-name { font-size: 13px; font-weight: 500; line-height: 1.5; color: var(--dsw-alias-label-primary); overflow-wrap: anywhere; }
 .cfr-plugin-versions { font-size: 12px; line-height: 1.5; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
 .cfr-plugin-row > .cfr-actions { padding-top: 0; }
+.cfr-push-hint { padding-bottom: 8px; }
+.cfr-push-devices { display: flex; flex-direction: column; gap: 6px; padding: 8px 0 12px; }
+.cfr-push-device { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 6px 0; border-top: 0.5px solid var(--dsw-alias-border-l1); }
+.cfr-push-device-label { font-size: 12px; line-height: 1.5; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
 @media (max-width: 520px) { .cfr-panel { padding: 0 12px; } .cfr-actions { flex-direction: column; align-items: stretch; } .cfr-button { width: 100%; } .cfr-plugin-row-head { flex-direction: column; align-items: flex-start; } }
 `
 
@@ -340,6 +428,234 @@ ${UPDATE_CSS}
 
     function confirmDestructive(message) {
       return typeof window.confirm === 'function' && window.confirm(message) === true
+    }
+
+    // ---- Web Push browser helpers (every browser global is feature-detected) ----
+
+    const B64URL_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
+
+    function urlBase64ToUint8Array(value) {
+      const clean = String(value).replace(/=+$/u, '')
+      const bytes = []
+      let buffer = 0
+      let bits = 0
+      for (const char of clean) {
+        const index = B64URL_CHARS.indexOf(char)
+        if (index < 0) continue
+        buffer = (buffer << 6) | index
+        bits += 6
+        if (bits >= 8) {
+          bits -= 8
+          bytes.push((buffer >> bits) & 0xff)
+        }
+      }
+      return new Uint8Array(bytes)
+    }
+
+    function applicationServerKeyBytes(subscription) {
+      const key = subscription?.options?.applicationServerKey
+      if (key === null || key === undefined) return null
+      if (typeof key === 'string') return urlBase64ToUint8Array(key)
+      if (typeof ArrayBuffer !== 'undefined' && key instanceof ArrayBuffer) return new Uint8Array(key)
+      if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView(key)) {
+        return new Uint8Array(key.buffer, key.byteOffset, key.byteLength)
+      }
+      return null
+    }
+
+    function sameKeyBytes(left, right) {
+      if (left === null || left === undefined || right === null || right === undefined) return false
+      if (left.length !== right.length) return false
+      for (let index = 0; index < left.length; index += 1) {
+        if (left[index] !== right[index]) return false
+      }
+      return true
+    }
+
+    function storageGet(key) {
+      try {
+        if (typeof localStorage === 'undefined') return null
+        return localStorage.getItem(key)
+      } catch {
+        return null
+      }
+    }
+
+    function storageSet(key, value) {
+      try {
+        if (typeof localStorage === 'undefined') return
+        localStorage.setItem(key, value)
+      } catch {
+        // Storage may be unavailable in private browsing modes.
+      }
+    }
+
+    function storageRemove(key) {
+      try {
+        if (typeof localStorage === 'undefined') return
+        localStorage.removeItem(key)
+      } catch {
+        // Storage may be unavailable in private browsing modes.
+      }
+    }
+
+    function detectPushLocale() {
+      const language = typeof navigator !== 'undefined' && typeof navigator.language === 'string' ? navigator.language : 'zh'
+      return language.toLowerCase().startsWith('zh') ? 'zh' : 'en'
+    }
+
+    function isDesktopShell() {
+      return (typeof globalThis !== 'undefined' && 'dshDesktop' in globalThis)
+        || (typeof window !== 'undefined' && 'dshDesktop' in window)
+    }
+
+    function isSecurePushContext() {
+      if (typeof window === 'undefined') return false
+      if (window.isSecureContext === false) return false
+      const location = window.location
+      if (location === undefined || typeof location.protocol !== 'string') return true
+      if (location.protocol === 'https:') return true
+      return location.hostname === '127.0.0.1' || location.hostname === 'localhost'
+    }
+
+    function isIosNonStandalone() {
+      if (typeof navigator === 'undefined') return false
+      const agent = String(navigator.userAgent ?? '')
+      const ios = /iPad|iPhone|iPod/u.test(agent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
+      if (!ios) return false
+      if (navigator.standalone === true) return false
+      try {
+        if (typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+          && window.matchMedia('(display-mode: standalone)').matches === true) return false
+      } catch {
+        // matchMedia may be unavailable; treat as non-standalone.
+      }
+      return true
+    }
+
+    function pushBrowserSupported() {
+      return typeof window !== 'undefined'
+        && typeof navigator !== 'undefined'
+        && typeof Notification !== 'undefined'
+        && typeof Notification.requestPermission === 'function'
+        && navigator.serviceWorker !== undefined
+        && navigator.serviceWorker !== null
+        && typeof navigator.serviceWorker.register === 'function'
+        && typeof window.PushManager !== 'undefined'
+    }
+
+    function pushStatusFrom(data) {
+      if (!isRecord(data) || data.ok !== true) return null
+      return {
+        remoteEnabled: data.remoteEnabled === true,
+        publicHostname: typeof data.publicHostname === 'string' ? data.publicHostname : '',
+        storageSupported: data.storageSupported === true,
+        ready: data.ready === true,
+        reason: typeof data.reason === 'string' ? data.reason : '',
+        vapidPublicKey: typeof data.vapidPublicKey === 'string' && data.vapidPublicKey !== '' ? data.vapidPublicKey : null,
+        subscriptionCount: typeof data.subscriptionCount === 'number' ? data.subscriptionCount : 0,
+        maxSubscriptions: typeof data.maxSubscriptions === 'number' ? data.maxSubscriptions : 0,
+        subscriptions: Array.isArray(data.subscriptions)
+          ? data.subscriptions.filter((entry) => isRecord(entry) && typeof entry.id === 'string').map((entry) => ({
+            id: entry.id,
+            host: typeof entry.host === 'string' ? entry.host : '',
+            label: typeof entry.label === 'string' ? entry.label : '',
+            locale: typeof entry.locale === 'string' ? entry.locale : '',
+          }))
+          : [],
+        canConfirmCompletion: isRecord(data.capabilities) ? data.capabilities.canConfirmCompletion !== false : true,
+      }
+    }
+
+    async function fetchPushStatus(signal) {
+      const res = await fetch(PUSH_STATUS_API, {
+        method: 'GET',
+        credentials: 'same-origin',
+        cache: 'no-store',
+        headers: { accept: 'application/json' },
+        signal,
+      })
+      let data = null
+      try {
+        data = await res.json()
+      } catch {
+        data = null
+      }
+      return { data, status: res.status, ok: res.ok === true }
+    }
+
+    function pushReconcileSupported() {
+      return typeof navigator !== 'undefined'
+        && navigator.serviceWorker !== undefined
+        && navigator.serviceWorker !== null
+        && typeof navigator.serviceWorker.getRegistration === 'function'
+        && typeof Notification !== 'undefined'
+        && typeof localStorage !== 'undefined'
+        && typeof document !== 'undefined'
+        && typeof document.addEventListener === 'function'
+    }
+
+    // 16-hex device id matching push-store deriveSubscriptionId: the first 8
+    // bytes of SHA-256(endpoint). Returns null when the browser cannot compute
+    // it (non-secure context or missing crypto.subtle/TextEncoder).
+    async function pushEndpointId(endpoint) {
+      if (typeof endpoint !== 'string' || endpoint === '') return null
+      if (typeof crypto === 'undefined' || crypto === null || crypto.subtle === undefined || crypto.subtle === null) return null
+      if (typeof crypto.subtle.digest !== 'function' || typeof TextEncoder === 'undefined') return null
+      try {
+        const encoded = new TextEncoder().encode(endpoint)
+        const digest = await crypto.subtle.digest('SHA-256', encoded)
+        const bytes = new Uint8Array(digest)
+        let hex = ''
+        for (let index = 0; index < 8 && index < bytes.length; index += 1) {
+          hex += bytes[index].toString(16).padStart(2, '0')
+        }
+        return hex.length === 16 ? hex : null
+      } catch {
+        return null
+      }
+    }
+
+    // Silent foreground reconciliation (covers iOS, which never fires
+    // pushsubscriptionchange): re-post a changed endpoint and flag a lost one.
+    async function reconcilePushSubscription() {
+      if (!pushReconcileSupported()) return
+      if (Notification.permission !== 'granted') return
+      try {
+        const registration = await navigator.serviceWorker.getRegistration()
+        const subscription = registration !== null && registration !== undefined && registration.pushManager
+          ? await registration.pushManager.getSubscription()
+          : null
+        if (subscription !== null && subscription !== undefined) {
+          const endpoint = typeof subscription.endpoint === 'string' ? subscription.endpoint : ''
+          const last = storageGet(PUSH_LAST_ENDPOINT_KEY) ?? ''
+          if (endpoint !== '' && endpoint !== last) {
+            const json = typeof subscription.toJSON === 'function'
+              ? subscription.toJSON()
+              : { endpoint, keys: {} }
+            const res = await fetch(PUSH_SUBSCRIBE_API, {
+              method: 'POST',
+              credentials: 'same-origin',
+              headers: { 'content-type': 'application/json', accept: 'application/json' },
+              body: JSON.stringify({ subscription: json, locale: detectPushLocale() }),
+            })
+            let data = null
+            try {
+              data = await res.json()
+            } catch {
+              data = null
+            }
+            if (res.ok && isRecord(data) && data.ok === true) {
+              storageSet(PUSH_LAST_ENDPOINT_KEY, endpoint)
+              storageRemove(PUSH_LOST_KEY)
+            }
+          }
+          return
+        }
+        if ((storageGet(PUSH_LAST_ENDPOINT_KEY) ?? '') !== '') storageSet(PUSH_LOST_KEY, '1')
+      } catch {
+        // Reconciliation is silent on every failure.
+      }
     }
 
     function clockSkewValid(text) {
@@ -638,6 +954,13 @@ ${UPDATE_CSS}
       const activeWrite = useRef(0)
       const writeController = useRef(null)
       const writeTimer = useRef(null)
+      const [pushPhase, setPushPhase] = useState('idle')
+      const [pushStatus, setPushStatus] = useState(null)
+      const [pushError, setPushError] = useState('')
+      const [pushBusy, setPushBusy] = useState('')
+      const [pushNotice, setPushNotice] = useState(null)
+      const [pushLocalSubscribed, setPushLocalSubscribed] = useState(false)
+      const pushLost = storageGet(PUSH_LOST_KEY) === '1'
       const updateSeq = useRef(0)
       const activeUpdate = useRef(0)
       const updateController = useRef(null)
@@ -764,6 +1087,52 @@ ${UPDATE_CSS}
         return true
       }, [])
 
+      const loadPushStatus = useCallback(async () => {
+        setPushPhase((previous) => (previous === 'ready' ? previous : 'loading'))
+        try {
+          const { data, status, ok } = await fetchPushStatus(undefined)
+          if (!ok || data === null || data.ok !== true) {
+            const message = isRecord(data) && typeof data.error === 'string' && data.error.trim() !== ''
+              ? data.error.trim()
+              : `HTTP ${status}`
+            setPushError(message)
+            setPushPhase('error')
+            return
+          }
+          const next = pushStatusFrom(data)
+          if (next === null) {
+            setPushError('invalid response')
+            setPushPhase('error')
+            return
+          }
+          setPushStatus(next)
+          setPushError('')
+          setPushPhase('ready')
+        } catch (error) {
+          setPushError(errorText(error))
+          setPushPhase('error')
+        }
+      }, [])
+
+      const refreshLocalPushState = useCallback(async () => {
+        if (typeof navigator === 'undefined' || navigator.serviceWorker === undefined
+          || navigator.serviceWorker === null || typeof navigator.serviceWorker.getRegistration !== 'function') return
+        try {
+          const registration = await navigator.serviceWorker.getRegistration()
+          const subscription = registration !== null && registration !== undefined && registration.pushManager
+            ? await registration.pushManager.getSubscription()
+            : null
+          if (subscription !== null && subscription !== undefined) {
+            const endpoint = typeof subscription.endpoint === 'string' ? subscription.endpoint : ''
+            setPushLocalSubscribed(endpoint !== '' && (storageGet(PUSH_LAST_ENDPOINT_KEY) ?? '') === endpoint)
+          } else {
+            setPushLocalSubscribed(false)
+          }
+        } catch {
+          // Local subscription probing stays silent.
+        }
+      }, [])
+
       const load = useCallback(async () => {
         const { ticket, signal, controller } = beginGet()
         setPhase('loading')
@@ -792,6 +1161,10 @@ ${UPDATE_CSS}
           }
           setApiTokenInput('')
           applyServer(data)
+          // Push status loads only after the CONFIG GET succeeded, and its
+          // failures stay inside the push section instead of the page notice.
+          void loadPushStatus()
+          void refreshLocalPushState()
         } catch (error) {
           if (!isCurrentGet(ticket)) return
           setLoadError(errorText(error))
@@ -799,7 +1172,7 @@ ${UPDATE_CSS}
         } finally {
           clearTimer()
         }
-      }, [applyServer, beginGet, beginGetTimeout, isCurrentGet])
+      }, [applyServer, beginGet, beginGetTimeout, isCurrentGet, loadPushStatus, refreshLocalPushState])
 
       useEffect(() => {
         if (view === 'page') void load()
@@ -1300,6 +1673,333 @@ ${UPDATE_CSS}
         )
       }
 
+      // ---- Push notifications section handlers ----
+
+      const pushUnreadyText = (reason) => {
+        if (reason === 'remote-disabled') return t('pushRemoteDisabled')
+        if (reason === 'storage-unsupported') return t('pushStorageUnsupported')
+        if (reason === 'vapid-invalid') return t('pushVapidInvalid')
+        if (reason === 'vapid-unavailable') return t('pushVapidUnavailable')
+        return t('pushRemoteDisabled')
+      }
+
+      const enablePush = async () => {
+        if (pushBusy !== '' || pushStatus === null || pushStatus.vapidPublicKey === null) return
+        const vapidPublicKey = pushStatus.vapidPublicKey
+        setPushBusy('enabling')
+        setPushNotice(null)
+        try {
+          // Keep the user gesture alive: request permission synchronously before
+          // any fetch or long await.
+          const permission = await Notification.requestPermission()
+          if (permission !== 'granted') {
+            setPushNotice({ kind: 'error', text: t('pushPermissionDeniedResult') })
+            return
+          }
+          let registration
+          try {
+            registration = await navigator.serviceWorker.register(SW_URL, { scope: '/' })
+          } catch (error) {
+            if (error !== null && typeof error === 'object' && error.name === 'SecurityError') {
+              setPushNotice({ kind: 'error', text: t('pushSwSecurityError') })
+              return
+            }
+            throw error
+          }
+          const applicationServerKey = urlBase64ToUint8Array(vapidPublicKey)
+          let subscription = await registration.pushManager.getSubscription()
+          if (subscription !== null && subscription !== undefined) {
+            const currentKey = applicationServerKeyBytes(subscription)
+            if (!sameKeyBytes(currentKey, applicationServerKey)) {
+              await subscription.unsubscribe()
+              subscription = null
+            }
+          }
+          if (subscription === null || subscription === undefined) {
+            subscription = await registration.pushManager.subscribe({
+              userVisibleOnly: true,
+              applicationServerKey,
+            })
+          }
+          const json = typeof subscription.toJSON === 'function'
+            ? subscription.toJSON()
+            : { endpoint: subscription.endpoint, keys: {} }
+          const res = await fetch(PUSH_SUBSCRIBE_API, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'content-type': 'application/json', accept: 'application/json' },
+            body: JSON.stringify({ subscription: json, locale: detectPushLocale() }),
+          })
+          let data = null
+          try {
+            data = await res.json()
+          } catch {
+            data = null
+          }
+          if (!res.ok || !isRecord(data) || data.ok !== true) {
+            const message = isRecord(data) && typeof data.error === 'string' ? data.error : `HTTP ${res.status}`
+            throw new Error(message)
+          }
+          const endpoint = typeof json.endpoint === 'string' ? json.endpoint : (subscription.endpoint ?? '')
+          if (endpoint !== '') storageSet(PUSH_LAST_ENDPOINT_KEY, endpoint)
+          storageRemove(PUSH_LOST_KEY)
+          setPushLocalSubscribed(true)
+          setPushNotice({ kind: 'ok', text: t('pushEnabledDone') })
+          await loadPushStatus()
+        } catch (error) {
+          setPushNotice({ kind: 'error', text: `${t('pushEnableFailed')}: ${errorText(error)}` })
+        } finally {
+          setPushBusy('')
+        }
+      }
+
+      const disablePush = async () => {
+        if (pushBusy !== '') return
+        setPushBusy('disabling')
+        setPushNotice(null)
+        try {
+          let endpoint = ''
+          if (typeof navigator !== 'undefined' && navigator.serviceWorker !== undefined
+            && navigator.serviceWorker !== null && typeof navigator.serviceWorker.getRegistration === 'function') {
+            const registration = await navigator.serviceWorker.getRegistration()
+            const subscription = registration !== null && registration !== undefined && registration.pushManager
+              ? await registration.pushManager.getSubscription()
+              : null
+            if (subscription !== null && subscription !== undefined) {
+              endpoint = typeof subscription.endpoint === 'string' ? subscription.endpoint : ''
+              await subscription.unsubscribe()
+            }
+          }
+          if (endpoint === '') endpoint = storageGet(PUSH_LAST_ENDPOINT_KEY) ?? ''
+          if (endpoint === '') {
+            setPushLocalSubscribed(false)
+            storageRemove(PUSH_LAST_ENDPOINT_KEY)
+            storageRemove(PUSH_LOST_KEY)
+            setPushNotice({ kind: 'ok', text: t('pushDisableMissing') })
+            await loadPushStatus()
+            return
+          }
+          const res = await fetch(PUSH_UNSUBSCRIBE_API, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'content-type': 'application/json', accept: 'application/json' },
+            body: JSON.stringify({ endpoint }),
+          })
+          let data = null
+          try {
+            data = await res.json()
+          } catch {
+            data = null
+          }
+          if (!res.ok || !isRecord(data) || data.ok !== true) {
+            const message = isRecord(data) && typeof data.error === 'string' ? data.error : `HTTP ${res.status}`
+            throw new Error(message)
+          }
+          storageRemove(PUSH_LAST_ENDPOINT_KEY)
+          storageRemove(PUSH_LOST_KEY)
+          setPushLocalSubscribed(false)
+          setPushNotice({ kind: 'ok', text: t('pushDisabledDone') })
+          await loadPushStatus()
+        } catch (error) {
+          setPushNotice({ kind: 'error', text: `${t('pushDisableFailed')}: ${errorText(error)}` })
+        } finally {
+          setPushBusy('')
+        }
+      }
+
+      const sendTestPush = async () => {
+        if (pushBusy !== '') return
+        setPushBusy('testing')
+        setPushNotice(null)
+        try {
+          const res = await fetch(PUSH_TEST_API, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'content-type': 'application/json', accept: 'application/json' },
+            body: '{}',
+          })
+          let data = null
+          try {
+            data = await res.json()
+          } catch {
+            data = null
+          }
+          const code = isRecord(data) && typeof data.code === 'string' ? data.code : ''
+          if (res.status === 429 || code === 'rate-limited') {
+            setPushNotice({ kind: 'error', text: t('pushRateLimited') })
+            return
+          }
+          if (res.status === 404 || code === 'no-subscriptions') {
+            setPushNotice({ kind: 'error', text: t('pushTestNone') })
+            return
+          }
+          if (!res.ok || !isRecord(data) || data.ok !== true) {
+            const message = isRecord(data) && typeof data.error === 'string' ? data.error : `HTTP ${res.status}`
+            throw new Error(message)
+          }
+          const delivered = typeof data.delivered === 'number' ? data.delivered : 0
+          const pruned = typeof data.pruned === 'number' ? data.pruned : 0
+          const failed = typeof data.failed === 'number' ? data.failed : 0
+          setPushNotice({
+            kind: delivered > 0 ? 'ok' : 'error',
+            text: t('pushTestSent').replace('{delivered}', String(delivered)).replace('{pruned}', String(pruned)).replace('{failed}', String(failed)),
+          })
+          await loadPushStatus()
+        } catch (error) {
+          setPushNotice({ kind: 'error', text: `${t('pushTestFailed')}: ${errorText(error)}` })
+        } finally {
+          setPushBusy('')
+        }
+      }
+
+      const removePushDevice = async (id) => {
+        if (pushBusy !== '') return
+        setPushBusy(`removing:${id}`)
+        setPushNotice(null)
+        try {
+          const res = await fetch(PUSH_UNSUBSCRIBE_API, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'content-type': 'application/json', accept: 'application/json' },
+            body: JSON.stringify({ id }),
+          })
+          let data = null
+          try {
+            data = await res.json()
+          } catch {
+            data = null
+          }
+          if (!res.ok || !isRecord(data) || data.ok !== true) {
+            const message = isRecord(data) && typeof data.error === 'string' ? data.error : `HTTP ${res.status}`
+            throw new Error(message)
+          }
+          // Removing this device's own server entry also tears down the local
+          // subscription and its markers; removing another device only refreshes.
+          if (typeof navigator !== 'undefined' && navigator.serviceWorker !== undefined
+            && navigator.serviceWorker !== null && typeof navigator.serviceWorker.getRegistration === 'function') {
+            try {
+              const registration = await navigator.serviceWorker.getRegistration()
+              const subscription = registration !== null && registration !== undefined && registration.pushManager
+                && typeof registration.pushManager.getSubscription === 'function'
+                ? await registration.pushManager.getSubscription()
+                : null
+              const localEndpoint = subscription !== null && subscription !== undefined
+                ? (typeof subscription.endpoint === 'string' ? subscription.endpoint : '')
+                : (storageGet(PUSH_LAST_ENDPOINT_KEY) ?? '')
+              const localId = await pushEndpointId(localEndpoint)
+              if (localId !== null && localId === id) {
+                if (subscription !== null && subscription !== undefined && typeof subscription.unsubscribe === 'function') {
+                  await subscription.unsubscribe()
+                }
+                storageRemove(PUSH_LAST_ENDPOINT_KEY)
+                storageRemove(PUSH_LOST_KEY)
+                setPushLocalSubscribed(false)
+              }
+            } catch {
+              // Local cleanup stays best-effort; the server-side record is already removed.
+            }
+          }
+          setPushNotice({ kind: 'ok', text: t('pushDeviceRemoved') })
+          await loadPushStatus()
+          await refreshLocalPushState()
+        } catch (error) {
+          setPushNotice({ kind: 'error', text: `${t('pushDeviceRemoveFailed')}: ${errorText(error)}` })
+        } finally {
+          setPushBusy('')
+        }
+      }
+
+      const pushSectionContent = () => {
+        const children = [
+          h('p', { className: 'cfr-hint', style: { paddingTop: '12px' } }, t('pushIntro')),
+        ]
+        const hint = (id, text) => h('p', { className: 'cfr-hint cfr-push-hint', id }, text)
+        if (isDesktopShell()) {
+          children.push(hint('cfr-push-desktop', t('pushDesktopHint')))
+        } else if (!isSecurePushContext()) {
+          const host = server.publicHostname || (pushStatus !== null ? pushStatus.publicHostname : '')
+          children.push(hint('cfr-push-insecure', t('pushInsecureHint').replace('{url}', `https://${host}`)))
+        } else if (isIosNonStandalone()) {
+          children.push(hint('cfr-push-ios-install', t('pushIosInstall')))
+        } else if (!pushBrowserSupported()) {
+          children.push(hint('cfr-push-unsupported', t('pushUnsupported')))
+        } else if (pushPhase === 'idle' || pushPhase === 'loading') {
+          children.push(h('p', { className: 'cfr-hint cfr-push-hint', id: 'cfr-push-loading', role: 'status' }, t('loading')))
+        } else if (pushPhase === 'error' || pushStatus === null) {
+          children.push(h('p', { className: 'cfr-hint cfr-push-hint', id: 'cfr-push-error' }, `${t('pushLoadFailed')}: ${pushError}`))
+          children.push(h('div', { className: 'cfr-actions' },
+            h('button', {
+              type: 'button',
+              className: 'cfr-button cfr-button-secondary',
+              onClick: () => { void loadPushStatus() },
+            }, t('retry')),
+          ))
+        } else if (pushStatus.ready !== true) {
+          children.push(hint('cfr-push-unready', pushUnreadyText(pushStatus.reason)))
+        } else {
+          const permission = typeof Notification !== 'undefined' ? Notification.permission : 'default'
+          if (permission === 'denied') {
+            children.push(hint('cfr-push-denied', t('pushPermissionDenied')))
+          } else if (pushLocalSubscribed) {
+            children.push(hint('cfr-push-local', t('pushThisDevice')))
+            children.push(h('div', { className: 'cfr-actions' },
+              h('button', {
+                type: 'button',
+                className: 'cfr-button',
+                id: 'cfr-push-test',
+                disabled: pushBusy !== '',
+                onClick: () => { void sendTestPush() },
+              }, pushBusy === 'testing' ? t('pushTesting') : t('pushTest')),
+              h('button', {
+                type: 'button',
+                className: 'cfr-button cfr-button-secondary',
+                id: 'cfr-push-disable',
+                disabled: pushBusy !== '',
+                onClick: () => { void disablePush() },
+              }, pushBusy === 'disabling' ? t('pushDisabling') : t('pushDisable')),
+            ))
+          } else {
+            if (pushLost) children.push(hint('cfr-push-lost', t('pushSubscriptionLost')))
+            children.push(h('div', { className: 'cfr-actions' },
+              h('button', {
+                type: 'button',
+                className: 'cfr-button',
+                id: 'cfr-push-enable',
+                disabled: pushBusy !== '',
+                onClick: () => { void enablePush() },
+              }, pushBusy === 'enabling' ? t('pushEnabling') : t('pushEnable')),
+            ))
+          }
+          if (pushStatus.canConfirmCompletion === false) {
+            children.push(hint('cfr-push-degraded', t('pushIncompleteHint')))
+          }
+          const subscriptions = pushStatus.subscriptions
+          children.push(h('div', { className: 'cfr-push-devices' },
+            h('span', { className: 'cfr-label' }, t('pushDevicesTitle')),
+            ...(subscriptions.length === 0
+              ? [h('p', { className: 'cfr-hint' }, t('pushDevicesEmpty'))]
+              : subscriptions.map((entry) => h('div', { className: 'cfr-push-device', key: entry.id },
+                h('span', { className: 'cfr-push-device-label' },
+                  `${entry.label !== '' ? entry.label : entry.host} · ${entry.locale === 'zh' ? '中文' : 'English'}`),
+                h('button', {
+                  type: 'button',
+                  className: 'cfr-button cfr-button-secondary',
+                  disabled: pushBusy !== '',
+                  onClick: () => { void removePushDevice(entry.id) },
+                }, pushBusy === `removing:${entry.id}` ? t('pushDeviceRemoving') : t('pushDeviceRemove')),
+              ))),
+          ))
+        }
+        if (pushNotice !== null) {
+          children.push(h('p', {
+            className: `cfr-notice ${pushNotice.kind === 'error' ? 'cfr-notice-error' : 'cfr-notice-ok'}`,
+            role: pushNotice.kind === 'error' ? 'alert' : 'status',
+            'aria-live': pushNotice.kind === 'error' ? 'assertive' : 'polite',
+          }, pushNotice.text))
+        }
+        return children
+      }
+
       const currentHostname = comparableHostname(form.publicHostname)
       const hostHint = currentHostname === ''
         ? t('publicHostnameHint')
@@ -1397,6 +2097,10 @@ ${UPDATE_CSS}
               }, cleaningUp ? t('cleaning') : t('cleanup')),
             ),
           ),
+        ),
+        h('section', { className: 'cfr-section', 'aria-labelledby': 'cfr-push-heading' },
+          h('h4', { className: 'cfr-section-title', id: 'cfr-push-heading' }, t('sectionPush')),
+          h('div', { className: 'cfr-panel' }, ...pushSectionContent()),
         ),
         ownedPlugins.length > 0
           ? h('section', { className: 'cfr-section', 'aria-labelledby': 'cfr-owned-plugins-heading' },
@@ -1668,6 +2372,29 @@ ${UPDATE_CSS}
         if (typeof ctx.plugin === 'function') {
           ctx.plugin({ name: 'easydsh-session-delete-menu', inject: ['contextMenus'], apply: registerSessionDeleteMenu })
         }
+        // Foreground subscription reconciliation: once at page start and on
+        // visibilitychange → visible, throttled to ten minutes. Every browser
+        // global is feature-detected so non-browser harnesses stay inert.
+        ctx.effect(() => {
+          if (!pushReconcileSupported()) return undefined
+          let lastReconcileAt = 0
+          const runReconcile = () => {
+            lastReconcileAt = Date.now()
+            void reconcilePushSubscription()
+          }
+          runReconcile()
+          const onVisibility = () => {
+            if (typeof document.visibilityState === 'string' && document.visibilityState !== 'visible') return
+            if (Date.now() - lastReconcileAt < PUSH_RECONCILE_THROTTLE_MS) return
+            runReconcile()
+          }
+          document.addEventListener('visibilitychange', onVisibility)
+          return () => {
+            if (typeof document.removeEventListener === 'function') {
+              document.removeEventListener('visibilitychange', onVisibility)
+            }
+          }
+        }, 'easydsh: push reconcile')
       },
     }
   },

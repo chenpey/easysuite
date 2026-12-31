@@ -168,6 +168,11 @@ test('browser module id, bundle settings slot key, locale namespace and API rout
   assert.match(client, /const UPDATE_API = 'easydsh\/api\/update'/)
   assert.match(client, /const PLUGINS_API = 'easydsh\/api\/plugins'/)
   assert.match(client, /const DELETE_SESSION_API = 'easydsh\/api\/sessions\/delete'/)
+  assert.match(client, /const PUSH_STATUS_API = 'easydsh\/api\/push\/status'/)
+  assert.match(client, /const PUSH_SUBSCRIBE_API = 'easydsh\/api\/push\/subscribe'/)
+  assert.match(client, /const PUSH_UNSUBSCRIBE_API = 'easydsh\/api\/push\/unsubscribe'/)
+  assert.match(client, /const PUSH_TEST_API = 'easydsh\/api\/push\/test'/)
+  assert.match(client, /const SW_URL = '\/sw\.js'/)
   assert.doesNotMatch(client, /settings\.section|MaintenanceSettings|MAINTENANCE_API|RESTART_API|PACKAGE_UPDATES_API/, 'global Restart & update settings section is gone')
   assert.doesNotMatch(client, /sectionLifecycle|lifecycleHint|cfr-lifecycle-heading|restartMacOnly/, 'the bundle Settings tab lifecycle section is gone')
   assert.match(client, /PREP_URL = 'https:\/\/github\.com\/chenpey\/easysuite\/blob\/main\/easydsh\/README\.md'/)
@@ -251,7 +256,7 @@ test('dist artifacts match src, carry the EasyDSH banner and never contain stale
 })
 
 test('runtime sources remove all old plugin branding and legacy resource names', async () => {
-  for (const file of ['index.js', 'admin.js', 'client.js', 'cloudflare.js', 'cloudflared-env.js', 'cloudflared.js', 'config.js', 'errors.js', 'jwt.js', 'owned-plugins.js', 'peers.js', 'trust-probe.js', 'access-login-retry.js', 'update-check.js']) {
+  for (const file of ['index.js', 'admin.js', 'client.js', 'cloudflare.js', 'cloudflared-env.js', 'cloudflared.js', 'config.js', 'errors.js', 'jwt.js', 'owned-plugins.js', 'peers.js', 'trust-probe.js', 'access-login-retry.js', 'update-check.js', 'push-crypto.js', 'push-policy.js', 'push-sender.js', 'push-store.js', 'push-sw.js']) {
     const source = await read(`src/${file}`)
     for (const stale of ['@local/dsh-pi', 'DSH-Pi', 'dsh-pi', 'DSH-Remote', 'dsh-remote', 'dshRemote', 'LEGACY_DISPLAY_NAMES', 'LEGACY_SHARED_TUNNEL_NAMES']) {
       assert.equal(source.includes(stale), false, `${file} still references ${stale}`)

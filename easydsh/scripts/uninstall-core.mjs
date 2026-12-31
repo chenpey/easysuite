@@ -10,7 +10,9 @@
  *     itself is kept. Cloud failures abort before any local change.
  *  2. profile `cordis.patch.yml`: owned rows and the trusted-host entries they
  *     added; every other row, comment and blank line is kept byte for byte.
- *  3. DSH Credentials: `CLOUDFLARE_TUNNEL_TOKEN` and `CLOUDFLARE_API_TOKEN`.
+ *  3. DSH Credentials: `CLOUDFLARE_TUNNEL_TOKEN`, `CLOUDFLARE_API_TOKEN`,
+ *     `EASYDSH_VAPID_PRIVATE_KEY` and the `easydsh-admin/push-subscriptions`
+ *     record.
  *  4. Stale `allowBuilds` approvals in `pnpm-workspace.yaml`.
  *  5. The dependency itself (`pnpm remove`, with a direct manifest +
  *     `node_modules` fallback), its `.bin` shims and its
@@ -34,7 +36,8 @@ const LEGACY_PACKAGE_NAME = 'dsh-cloudflare-remote'
 const OWNED_ROW_IDS = Object.freeze(['easydsh', 'easydsh-admin', 'easydsh-client'])
 const LEGACY_ROW_IDS = Object.freeze(['cloudflare-remote'])
 const KNOWN_BIN_NAMES = Object.freeze(['easydsh', 'easydsh-update', 'easydsh-uninstall', 'easydsh-restart'])
-const CREDENTIAL_REFS = Object.freeze(['CLOUDFLARE_TUNNEL_TOKEN', 'CLOUDFLARE_API_TOKEN'])
+const CREDENTIAL_REFS = Object.freeze(['CLOUDFLARE_TUNNEL_TOKEN', 'CLOUDFLARE_API_TOKEN', 'EASYDSH_VAPID_PRIVATE_KEY'])
+const CREDENTIAL_RECORD_KEYS = Object.freeze(['easydsh-admin/push-subscriptions'])
 const API_TOKEN_REF = 'CLOUDFLARE_API_TOKEN'
 const API_TOKEN_ENV = 'CLOUDFLARE_API_TOKEN'
 const CONNECTION_NAME = '@deepseek-ai/dsh-client-connection'
@@ -806,9 +809,9 @@ function unquoteKey(raw) {
   return value
 }
 
-/** Locate the top-level `refs:` block ranges; undefined when no block exists. */
-function locateRefsBlock(lines) {
-  const start = lines.findIndex((line) => /^refs:\s*(?:#.*)?$/u.test(line))
+/** Locate a top-level `refs:` or `records:` block; undefined when absent. */
+function locateSectionBlock(lines, section) {
+  const start = lines.findIndex((line) => new RegExp(`^${section}:\\s*(?:#.*)?$`, 'u').test(line))
   if (start === -1) return undefined
   let end = start + 1
   while (end < lines.length) {
@@ -831,7 +834,19 @@ function locateRefsBlock(lines) {
   return { start, end, entryIndent }
 }
 
-function refEntries(lines, block) {
+/** Locate the top-level `refs:` block ranges; undefined when no block exists. */
+function locateRefsBlock(lines) {
+  return locateSectionBlock(lines, 'refs')
+}
+
+/** Records keys are `<scope>/<id>`; plain YAML scalars may contain `/` and `-`. */
+function recordKeyMatch(line) {
+  const match = /^(\s*)(?:"([^"]+)"|'([^']+)'|([A-Za-z_][\w./-]*)):(?:\s*(.*))?$/u.exec(line)
+  if (match === null) return undefined
+  return { indent: match[1].length, key: match[2] ?? match[3] ?? match[4], raw: match[5] ?? '' }
+}
+
+function sectionEntries(lines, block, matchKey) {
   if (block.entryIndent === undefined) return []
   const entries = []
   for (let i = block.start + 1; i < block.end; ) {
@@ -842,7 +857,7 @@ function refEntries(lines, block) {
       continue
     }
     const indent = /^\s*/u.exec(line)[0].length
-    const match = keyMatch(line)
+    const match = matchKey(line)
     if (indent !== block.entryIndent || match === undefined) {
       i += 1
       continue
@@ -859,6 +874,10 @@ function refEntries(lines, block) {
     i = end
   }
   return entries
+}
+
+function refEntries(lines, block) {
+  return sectionEntries(lines, block, keyMatch)
 }
 
 /**
@@ -908,6 +927,63 @@ export function rewriteCredentialRefs(text, keys = CREDENTIAL_REFS) {
   result.changed = true
   result.text = `${out.join(eol)}${trailing ? eol : ''}`
   return result
+}
+
+/**
+ * Remove the given record keys from the top-level `records:` block of a DSH
+ * credentials document. Only the matching entries (key line plus nested
+ * fields) are deleted; every other ref, record, comment and EOL stays as it is.
+ */
+export function rewriteCredentialRecords(text, keys = CREDENTIAL_RECORD_KEYS) {
+  const eol = eolOf(text)
+  const lines = text.split(/\r?\n/u)
+  const trailing = lines.at(-1) === ''
+  if (trailing) lines.pop()
+  const result = { text, changed: false, removedKeys: [], notes: [] }
+  const block = locateSectionBlock(lines, 'records')
+  if (block === undefined) return result
+  const entries = sectionEntries(lines, block, recordKeyMatch)
+  const removable = entries.filter((entry) => keys.includes(entry.key))
+  if (removable.length === 0) return result
+  const drop = new Set()
+  for (const entry of removable) {
+    result.removedKeys.push(entry.key)
+    for (let i = entry.start; i < entry.end; i += 1) drop.add(i)
+  }
+  let keptInside = false
+  for (let i = block.start + 1; i < block.end; i += 1) {
+    if (drop.has(i)) continue
+    const trimmed = lines[i].trim()
+    if (trimmed !== '' && !trimmed.startsWith('#')) {
+      keptInside = true
+      break
+    }
+  }
+  const out = []
+  for (let i = 0; i < lines.length; i += 1) {
+    if (drop.has(i)) continue
+    if (i === block.start && !keptInside) {
+      const headerComment = /^records:\s*(#.*)$/u.exec(lines[i])
+      out.push(headerComment === null ? 'records: {}' : `records: {} ${headerComment[1]}`)
+      continue
+    }
+    out.push(lines[i])
+  }
+  result.changed = true
+  result.text = `${out.join(eol)}${trailing ? eol : ''}`
+  return result
+}
+
+/** Apply both ref and record cleanup to one credentials document text. */
+function rewriteCredentialsDocument(text) {
+  const refs = rewriteCredentialRefs(text)
+  const records = rewriteCredentialRecords(refs.text)
+  return {
+    text: records.text,
+    changed: refs.changed || records.changed,
+    removedKeys: [...refs.removedKeys, ...records.removedKeys],
+    notes: [...refs.notes, ...records.notes],
+  }
 }
 
 /** The stored value for one credentials ref, or '' when absent/unreadable. */
@@ -1137,7 +1213,7 @@ function planProfileFiles(profileDir, dshHome, manifest, env) {
         credentials.skipped = 'DSH Credentials 无法读取，已跳过'
       } else {
         credentials.exists = true
-        const rewrite = rewriteCredentialRefs(text)
+        const rewrite = rewriteCredentialsDocument(text)
         credentials.removedKeys = rewrite.removedKeys
         credentials.notes = rewrite.notes
         if (readCredentialRef(text, API_TOKEN_REF).trim() !== '') credentials.apiToken = 'stored'
@@ -1232,7 +1308,7 @@ function credentialCleanup(credentialsPath, dshHome) {
     if (!isStrictlyInside(dshHome, credentialsPath)) return { changed: false, removedKeys: [], notes: [], skipped: 'DSH Credentials 路径位于 DSH_HOME 之外，已跳过' }
     const text = readTextOrUndefined(credentialsPath)
     if (text === undefined) return { changed: false, removedKeys: [], notes: [], skipped: 'DSH Credentials 无法读取，已跳过' }
-    const result = rewriteCredentialRefs(text)
+    const result = rewriteCredentialsDocument(text)
     if (result.changed) writeFileAtomicSync(credentialsPath, result.text)
     return result
   })

@@ -9,6 +9,7 @@ import {
   applyUninstall,
   parseUninstallArgs,
   planUninstall,
+  rewriteCredentialRecords,
   rewriteCredentialRefs,
   rewriteModulesState,
   rewriteProfilePatch,
@@ -20,6 +21,7 @@ import {
 const cli = fileURLToPath(new URL('../scripts/easydsh-uninstall.mjs', import.meta.url))
 const API_TOKEN = 'cf-api-token-for-tests'
 const TUNNEL_TOKEN = 'tunnel-token-for-tests'
+const VAPID_PRIVATE_KEY = 'a'.repeat(43)
 
 const PROJECT_PATCH = `# header comment stays
 - id: keep-row
@@ -72,11 +74,17 @@ const PROJECT_PATCH_AFTER = `# header comment stays
 
 const PROJECT_CREDENTIALS = `version: 1
 records:
+  easydsh-admin/push-subscriptions:
+    kind: grant
+    payload:
+      version: 1
+      subscriptions: []
   scope/id:
     kind: api-key
     key: keep-record
 refs:
   CLOUDFLARE_TUNNEL_TOKEN: ${TUNNEL_TOKEN}
+  EASYDSH_VAPID_PRIVATE_KEY: ${VAPID_PRIVATE_KEY}
   MAGPIE_GATEWAY_KEY: magpie-secret
   CLOUDFLARE_API_TOKEN: ${API_TOKEN}
 `
@@ -224,7 +232,12 @@ test('planUninstall reports every removal and touches nothing', () => {
     assert.deepEqual(plan.files.patch.removedRows.map((row) => row.id), ['cloudflare-remote', 'easydsh'])
     assert.deepEqual(plan.files.patch.hostnames, [{ hostname: 'dsh.example.com', managedAccessAppId: 'app-1' }])
     assert.deepEqual(plan.files.patch.trustedHostsRemoved, ['dsh.example.com'])
-    assert.deepEqual(plan.files.credentials.removedKeys, ['CLOUDFLARE_TUNNEL_TOKEN', 'CLOUDFLARE_API_TOKEN'])
+    assert.deepEqual(plan.files.credentials.removedKeys, [
+      'CLOUDFLARE_TUNNEL_TOKEN',
+      'EASYDSH_VAPID_PRIVATE_KEY',
+      'CLOUDFLARE_API_TOKEN',
+      'easydsh-admin/push-subscriptions',
+    ])
     assert.equal(plan.files.credentials.apiToken, 'stored')
     assert.equal(plan.files.workspace.removedKeys.length, 1)
     assert.equal(plan.files.stateFiles.length, 2)
@@ -834,6 +847,72 @@ refs:
   const flat = rewriteCredentialRefs('CLOUDFLARE_API_TOKEN: abc\n')
   assert.equal(flat.changed, false)
   assert.ok(flat.notes.some((note) => /旧版扁平布局/u.test(note)))
+})
+
+test('credential records rewrite removes only the push subscription record and keeps other entries and comments byte for byte', () => {
+  const text = `version: 1
+# top comment stays
+records:
+  easydsh-admin/push-subscriptions:
+    kind: grant
+    payload:
+      version: 1
+      subscriptions:
+        - id: 0123456789abcdef
+          endpoint: https://web.push.apple.com/device
+  scope/id:
+    kind: api-key
+    key: keep-record
+refs:
+  EASYDSH_VAPID_PRIVATE_KEY: ${VAPID_PRIVATE_KEY}
+  # keep this comment
+  MAGPIE_GATEWAY_KEY: magpie-secret
+`
+  const result = rewriteCredentialRecords(text)
+  assert.equal(result.changed, true)
+  assert.deepEqual(result.removedKeys, ['easydsh-admin/push-subscriptions'])
+  assert.equal(result.text, `version: 1
+# top comment stays
+records:
+  scope/id:
+    kind: api-key
+    key: keep-record
+refs:
+  EASYDSH_VAPID_PRIVATE_KEY: ${VAPID_PRIVATE_KEY}
+  # keep this comment
+  MAGPIE_GATEWAY_KEY: magpie-secret
+`)
+
+  // A records block emptied by the removal becomes an inline empty map.
+  const emptied = rewriteCredentialRecords(`version: 1
+records:
+  easydsh-admin/push-subscriptions:
+    kind: grant
+    payload:
+      version: 1
+      subscriptions: []
+refs:
+  OTHER_KEY: keep
+`)
+  assert.equal(emptied.changed, true)
+  assert.equal(emptied.text, `version: 1
+records: {}
+refs:
+  OTHER_KEY: keep
+`)
+
+  // A quoted record key is recognized, and an absent records block stays untouched.
+  const quoted = rewriteCredentialRecords('version: 1\nrecords:\n  "easydsh-admin/push-subscriptions":\n    kind: grant\n    payload: {}\n')
+  assert.equal(quoted.changed, true)
+  assert.equal(quoted.text, 'version: 1\nrecords: {}\n')
+  const absent = rewriteCredentialRecords('version: 1\nrefs:\n  OTHER_KEY: keep\n')
+  assert.equal(absent.changed, false)
+  const other = rewriteCredentialRecords('version: 1\nrecords:\n  scope/id:\n    kind: api-key\n    key: keep\n')
+  assert.equal(other.changed, false)
+
+  // CRLF line endings survive the rewrite.
+  const crlf = rewriteCredentialRecords('version: 1\r\nrecords:\r\n  easydsh-admin/push-subscriptions:\r\n    kind: grant\r\n    payload: {}\r\n  scope/id:\r\n    kind: api-key\r\n    key: keep\r\n')
+  assert.equal(crlf.text, 'version: 1\r\nrecords:\r\n  scope/id:\r\n    kind: api-key\r\n    key: keep\r\n')
 })
 
 test('credentials cleanup skips when the DSH lock is held by a live process and takes over a stale lock', async () => {

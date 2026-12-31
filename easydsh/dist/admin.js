@@ -818,8 +818,30 @@ function checkSingleHostDestination(app, hostname) {
   if (domainHost !== hostname) return "multi-destination";
   return "ok";
 }
-function isManagedAccessAppSignature(app, hostname, displayName) {
-  return app?.type === "self_hosted" && typeof app?.name === "string" && app.name === `${displayName} ${hostname}` && checkSingleHostDestination(app, hostname) === "ok";
+var MANAGED_APP_PREFIX_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/;
+function managedAccessAppPrefix(app, hostname) {
+  if (app?.type !== "self_hosted" || typeof app?.name !== "string") return void 0;
+  const suffix = ` ${hostname}`;
+  if (!app.name.endsWith(suffix)) return void 0;
+  const prefix = app.name.slice(0, -suffix.length);
+  return MANAGED_APP_PREFIX_PATTERN.test(prefix) ? prefix : void 0;
+}
+function managedAccessPolicyPrefix(policy) {
+  if (!isPlainObject(policy) || typeof policy.name !== "string" || !policy.name.endsWith(" allow")) return void 0;
+  const prefix = policy.name.slice(0, -" allow".length);
+  return MANAGED_APP_PREFIX_PATTERN.test(prefix) ? prefix : void 0;
+}
+function resolveManagedAccessPrefix(app, hostname, policies, recordedAccessAppId) {
+  const policyPrefix = policies.length === 1 ? managedAccessPolicyPrefix(policies[0]) : void 0;
+  if (recordedAccessAppId !== "") {
+    return app?.id === recordedAccessAppId ? policyPrefix : void 0;
+  }
+  const appPrefix = managedAccessAppPrefix(app, hostname);
+  if (appPrefix === void 0 || policyPrefix === void 0 || appPrefix !== policyPrefix) return void 0;
+  return appPrefix;
+}
+function isManagedAccessAppSignature(app, hostname) {
+  return managedAccessAppPrefix(app, hostname) !== void 0 && checkSingleHostDestination(app, hostname) === "ok";
 }
 function accessIncludeRules(identities) {
   const rules = [];
@@ -896,7 +918,7 @@ var MANAGED_ACCESS_POLICY_KEYS = /* @__PURE__ */ new Set([
 function isEmptyOrAbsentList(value) {
   return value === void 0 || value === null || Array.isArray(value) && value.length === 0;
 }
-function isManagedAccessPolicy(policy, displayName) {
+function isManagedAccessPolicy(policy, appPrefix) {
   if (!isPlainObject(policy)) return false;
   for (const key of Reflect.ownKeys(policy)) {
     if (typeof key !== "string" || !MANAGED_ACCESS_POLICY_KEYS.has(key)) return false;
@@ -909,7 +931,7 @@ function isManagedAccessPolicy(policy, displayName) {
   if (policy.session_duration !== void 0 && policy.session_duration !== null && policy.session_duration !== "") return false;
   if (policy.decision !== "allow") return false;
   if (policy.reusable !== void 0 && policy.reusable !== false) return false;
-  if (policy.name !== `${displayName} allow`) return false;
+  if (policy.name !== `${appPrefix} allow`) return false;
   if (!isEmptyOrAbsentList(policy.require) || !isEmptyOrAbsentList(policy.exclude)) return false;
   if (!Array.isArray(policy.include) || policy.include.length === 0) return false;
   return policy.include.every(isRecognizableAccessRule);
@@ -930,6 +952,7 @@ var ACCESS_APP_WRITABLE_FIELDS = [
   "custom_non_identity_deny_url",
   "custom_pages",
   "enable_binding_cookie",
+  "eager_redirect_cookie_setting",
   "logo_url",
   "options_preflight_bypass",
   "path_cookie_attribute",
@@ -988,10 +1011,10 @@ function buildAccessAppPutBody(currentApp, host, displayName, expectedPolicy) {
   body.policies = [expectedPolicy];
   return body;
 }
-function verifyExpectedAllowPolicy(policiesAfter, rules, displayName) {
-  return Array.isArray(policiesAfter) && policiesAfter.length === 1 && isManagedAccessPolicy(policiesAfter[0], displayName) && accessRulesEqual(policiesAfter[0].include, rules);
+function verifyExpectedAllowPolicy(policiesAfter, rules, appPrefix) {
+  return Array.isArray(policiesAfter) && policiesAfter.length === 1 && isManagedAccessPolicy(policiesAfter[0], appPrefix) && accessRulesEqual(policiesAfter[0].include, rules);
 }
-async function verifyAndRecoverAllowPolicy(api, accountId, appId, expectedPolicy, rules, displayName) {
+async function verifyAndRecoverAllowPolicy(api, accountId, appId, expectedPolicy, rules, appPrefix) {
   const fatal = () => new CloudflareApiError(ACCESS_POLICY_VERIFICATION_FAILED, { code: "access-policy-verification-failed" });
   const listPolicies = async () => {
     try {
@@ -1002,7 +1025,7 @@ async function verifyAndRecoverAllowPolicy(api, accountId, appId, expectedPolicy
     }
   };
   let policiesAfter = await listPolicies();
-  if (verifyExpectedAllowPolicy(policiesAfter, rules, displayName)) return;
+  if (verifyExpectedAllowPolicy(policiesAfter, rules, appPrefix)) return;
   const recover = async (task) => {
     try {
       await task();
@@ -1019,7 +1042,7 @@ async function verifyAndRecoverAllowPolicy(api, accountId, appId, expectedPolicy
     throw fatal();
   }
   policiesAfter = await listPolicies();
-  if (!verifyExpectedAllowPolicy(policiesAfter, rules, displayName)) throw fatal();
+  if (!verifyExpectedAllowPolicy(policiesAfter, rules, appPrefix)) throw fatal();
 }
 async function readBackPublicOverrides(api, accountId, appId, host) {
   try {
@@ -1161,10 +1184,12 @@ async function provisionCloudflare({
       }
       const destinationCheck = checkSingleHostDestination(app, host);
       const policies = await api.listAccessPolicies(zone.accountId, app.id);
-      accessAppManaged = destinationCheck === "ok" && (recordedAccessAppId !== "" ? app.id === recordedAccessAppId : isManagedAccessAppSignature(app, host, displayName) && policies.length === 1 && isManagedAccessPolicy(policies[0], displayName));
+      const managedPrefix = resolveManagedAccessPrefix(app, host, policies, recordedAccessAppId);
+      const managedPolicy = managedPrefix !== void 0 && policies.length === 1 && isManagedAccessPolicy(policies[0], managedPrefix);
+      accessAppManaged = destinationCheck === "ok" && (recordedAccessAppId !== "" ? app.id === recordedAccessAppId : managedPolicy);
       if (policies.length === 1 && policies[0]?.decision === "allow" && isEmptyOrAbsentList(policies[0]?.exclude) && isEmptyOrAbsentList(policies[0]?.require) && accessRulesEqual(policies[0]?.include, rules)) {
         accessPoliciesUnchanged = true;
-      } else if (destinationCheck === "ok" && policies.length === 1 && isManagedAccessPolicy(policies[0], displayName)) {
+      } else if (destinationCheck === "ok" && managedPolicy) {
         await api.updateAccessPolicy(zone.accountId, app.id, policies[0].id, {
           name: policies[0].name,
           decision: "allow",
@@ -1178,7 +1203,7 @@ async function provisionCloudflare({
           { code: "access-policy-mismatch" }
         );
       }
-      if (accessAppManaged === true && policies.length === 1 && isManagedAccessPolicy(policies[0], displayName)) {
+      if (accessAppManaged === true && managedPolicy) {
         const expectedPolicy = {
           name: policies[0].name,
           decision: "allow",
@@ -1209,7 +1234,7 @@ async function provisionCloudflare({
             if (error instanceof CloudflareApiError && error.code === "aborted") throw error;
             putError = error;
           }
-          await verifyAndRecoverAllowPolicy(api, zone.accountId, app.id, expectedPolicy, rules, displayName);
+          await verifyAndRecoverAllowPolicy(api, zone.accountId, app.id, expectedPolicy, rules, managedPrefix);
           if (putError !== void 0) {
             accessPublicOverridesStatus = "failed";
             accessPublicOverridesError = errorText(putError);
@@ -1395,10 +1420,11 @@ async function cleanupCloudflare({
             let checked = true;
             if (recordedAccessAppId !== "") {
               owned = app.id === recordedAccessAppId;
-            } else if (typeof app.id === "string" && app.id !== "" && isManagedAccessAppSignature(app, host, displayName)) {
+            } else if (typeof app.id === "string" && app.id !== "" && isManagedAccessAppSignature(app, host)) {
               try {
                 const policies = await api.listAccessPolicies(zone.accountId, app.id);
-                owned = policies.length === 1 && isManagedAccessPolicy(policies[0], displayName);
+                const managedPrefix = resolveManagedAccessPrefix(app, host, policies, "");
+                owned = managedPrefix !== void 0 && policies.length === 1 && isManagedAccessPolicy(policies[0], managedPrefix);
               } catch (error) {
                 rethrowEarlyAbort(error);
                 checked = false;

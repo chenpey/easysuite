@@ -751,10 +751,34 @@ function checkSingleHostDestination(app, hostname) {
   return 'ok'
 }
 
-function isManagedAccessAppSignature(app, hostname, displayName) {
-  return app?.type === 'self_hosted'
-    && typeof app?.name === 'string'
-    && app.name === `${displayName} ${hostname}`
+const MANAGED_APP_PREFIX_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/
+
+function managedAccessAppPrefix(app, hostname) {
+  if (app?.type !== 'self_hosted' || typeof app?.name !== 'string') return undefined
+  const suffix = ` ${hostname}`
+  if (!app.name.endsWith(suffix)) return undefined
+  const prefix = app.name.slice(0, -suffix.length)
+  return MANAGED_APP_PREFIX_PATTERN.test(prefix) ? prefix : undefined
+}
+
+function managedAccessPolicyPrefix(policy) {
+  if (!isPlainObject(policy) || typeof policy.name !== 'string' || !policy.name.endsWith(' allow')) return undefined
+  const prefix = policy.name.slice(0, -' allow'.length)
+  return MANAGED_APP_PREFIX_PATTERN.test(prefix) ? prefix : undefined
+}
+
+function resolveManagedAccessPrefix(app, hostname, policies, recordedAccessAppId) {
+  const policyPrefix = policies.length === 1 ? managedAccessPolicyPrefix(policies[0]) : undefined
+  if (recordedAccessAppId !== '') {
+    return app?.id === recordedAccessAppId ? policyPrefix : undefined
+  }
+  const appPrefix = managedAccessAppPrefix(app, hostname)
+  if (appPrefix === undefined || policyPrefix === undefined || appPrefix !== policyPrefix) return undefined
+  return appPrefix
+}
+
+function isManagedAccessAppSignature(app, hostname) {
+  return managedAccessAppPrefix(app, hostname) !== undefined
     && checkSingleHostDestination(app, hostname) === 'ok'
 }
 
@@ -833,7 +857,7 @@ function isEmptyOrAbsentList(value) {
   return value === undefined || value === null || (Array.isArray(value) && value.length === 0)
 }
 
-function isManagedAccessPolicy(policy, displayName) {
+function isManagedAccessPolicy(policy, appPrefix) {
   if (!isPlainObject(policy)) return false
   for (const key of Reflect.ownKeys(policy)) {
     if (typeof key !== 'string' || !MANAGED_ACCESS_POLICY_KEYS.has(key)) return false
@@ -847,7 +871,7 @@ function isManagedAccessPolicy(policy, displayName) {
   if (policy.session_duration !== undefined && policy.session_duration !== null && policy.session_duration !== '') return false
   if (policy.decision !== 'allow') return false
   if (policy.reusable !== undefined && policy.reusable !== false) return false
-  if (policy.name !== `${displayName} allow`) return false
+  if (policy.name !== `${appPrefix} allow`) return false
   if (!isEmptyOrAbsentList(policy.require) || !isEmptyOrAbsentList(policy.exclude)) return false
   if (!Array.isArray(policy.include) || policy.include.length === 0) return false
   return policy.include.every(isRecognizableAccessRule)
@@ -860,7 +884,8 @@ function isManagedAccessPolicy(policy, displayName) {
 const ACCESS_APP_WRITABLE_FIELDS = [
   'name', 'domain', 'type', 'session_duration', 'app_launcher_visible', 'http_only_cookie_attribute',
   'same_site_cookie_attribute', 'auto_redirect_to_identity', 'allowed_idps', 'cors_headers', 'custom_deny_message',
-  'custom_deny_url', 'custom_non_identity_deny_url', 'custom_pages', 'enable_binding_cookie', 'logo_url',
+  'custom_deny_url', 'custom_non_identity_deny_url', 'custom_pages', 'enable_binding_cookie',
+  'eager_redirect_cookie_setting', 'logo_url',
   'options_preflight_bypass', 'path_cookie_attribute', 'service_auth_401_redirect', 'skip_interstitial', 'tags',
   'allow_authenticate_via_warp', 'allow_iframe', 'app_launcher_logo_url', 'bg_color', 'footer_links',
   'header_bg_color', 'landing_page_design', 'read_service_tokens_from_header', 'skip_app_launcher_login_page',
@@ -921,10 +946,10 @@ function buildAccessAppPutBody(currentApp, host, displayName, expectedPolicy) {
   return body
 }
 
-function verifyExpectedAllowPolicy(policiesAfter, rules, displayName) {
+function verifyExpectedAllowPolicy(policiesAfter, rules, appPrefix) {
   return Array.isArray(policiesAfter)
     && policiesAfter.length === 1
-    && isManagedAccessPolicy(policiesAfter[0], displayName)
+    && isManagedAccessPolicy(policiesAfter[0], appPrefix)
     && accessRulesEqual(policiesAfter[0].include, rules)
 }
 
@@ -932,7 +957,7 @@ function verifyExpectedAllowPolicy(policiesAfter, rules, displayName) {
  * Confirm the managed Allow policy survived an Access application write, and
  * recreate or repair it once when Cloudflare dropped or mangled it.
  */
-async function verifyAndRecoverAllowPolicy(api, accountId, appId, expectedPolicy, rules, displayName) {
+async function verifyAndRecoverAllowPolicy(api, accountId, appId, expectedPolicy, rules, appPrefix) {
   const fatal = () => new CloudflareApiError(ACCESS_POLICY_VERIFICATION_FAILED, { code: 'access-policy-verification-failed' })
   const listPolicies = async () => {
     try {
@@ -943,7 +968,7 @@ async function verifyAndRecoverAllowPolicy(api, accountId, appId, expectedPolicy
     }
   }
   let policiesAfter = await listPolicies()
-  if (verifyExpectedAllowPolicy(policiesAfter, rules, displayName)) return
+  if (verifyExpectedAllowPolicy(policiesAfter, rules, appPrefix)) return
   const recover = async (task) => {
     try {
       await task()
@@ -960,7 +985,7 @@ async function verifyAndRecoverAllowPolicy(api, accountId, appId, expectedPolicy
     throw fatal()
   }
   policiesAfter = await listPolicies()
-  if (!verifyExpectedAllowPolicy(policiesAfter, rules, displayName)) throw fatal()
+  if (!verifyExpectedAllowPolicy(policiesAfter, rules, appPrefix)) throw fatal()
 }
 
 /** Read the application back and report whether every PWA public path landed. */
@@ -1182,19 +1207,19 @@ export async function provisionCloudflare({
     }
     const destinationCheck = checkSingleHostDestination(app, host)
     const policies = await api.listAccessPolicies(zone.accountId, app.id)
+    const managedPrefix = resolveManagedAccessPrefix(app, host, policies, recordedAccessAppId)
+    const managedPolicy = managedPrefix !== undefined
+      && policies.length === 1
+      && isManagedAccessPolicy(policies[0], managedPrefix)
     accessAppManaged = destinationCheck === 'ok'
-      && (recordedAccessAppId !== ''
-        ? app.id === recordedAccessAppId
-        : isManagedAccessAppSignature(app, host, displayName)
-          && policies.length === 1
-          && isManagedAccessPolicy(policies[0], displayName))
+      && (recordedAccessAppId !== '' ? app.id === recordedAccessAppId : managedPolicy)
     if (policies.length === 1
       && policies[0]?.decision === 'allow'
       && isEmptyOrAbsentList(policies[0]?.exclude)
       && isEmptyOrAbsentList(policies[0]?.require)
       && accessRulesEqual(policies[0]?.include, rules)) {
       accessPoliciesUnchanged = true
-    } else if (destinationCheck === 'ok' && policies.length === 1 && isManagedAccessPolicy(policies[0], displayName)) {
+    } else if (destinationCheck === 'ok' && managedPolicy) {
       await api.updateAccessPolicy(zone.accountId, app.id, policies[0].id, {
         name: policies[0].name,
         decision: 'allow',
@@ -1208,7 +1233,7 @@ export async function provisionCloudflare({
         { code: 'access-policy-mismatch' },
       )
     }
-    if (accessAppManaged === true && policies.length === 1 && isManagedAccessPolicy(policies[0], displayName)) {
+    if (accessAppManaged === true && managedPolicy) {
       const expectedPolicy = {
         name: policies[0].name,
         decision: 'allow',
@@ -1239,7 +1264,7 @@ export async function provisionCloudflare({
           if (error instanceof CloudflareApiError && error.code === 'aborted') throw error
           putError = error
         }
-        await verifyAndRecoverAllowPolicy(api, zone.accountId, app.id, expectedPolicy, rules, displayName)
+        await verifyAndRecoverAllowPolicy(api, zone.accountId, app.id, expectedPolicy, rules, managedPrefix)
         if (putError !== undefined) {
           accessPublicOverridesStatus = 'failed'
           accessPublicOverridesError = errorText(putError)
@@ -1453,10 +1478,13 @@ export async function cleanupCloudflare({
           let checked = true
           if (recordedAccessAppId !== '') {
             owned = app.id === recordedAccessAppId
-          } else if (typeof app.id === 'string' && app.id !== '' && isManagedAccessAppSignature(app, host, displayName)) {
+          } else if (typeof app.id === 'string' && app.id !== '' && isManagedAccessAppSignature(app, host)) {
             try {
               const policies = await api.listAccessPolicies(zone.accountId, app.id)
-              owned = policies.length === 1 && isManagedAccessPolicy(policies[0], displayName)
+              const managedPrefix = resolveManagedAccessPrefix(app, host, policies, '')
+              owned = managedPrefix !== undefined
+                && policies.length === 1
+                && isManagedAccessPolicy(policies[0], managedPrefix)
             } catch (error) {
               rethrowEarlyAbort(error)
               checked = false

@@ -3043,6 +3043,8 @@ test('the push section loads after the CONFIG GET, stays usable on a Cloudflare 
   assert.match(String(pushHint(page, 'cfr-push-ios-guide')?.props.children), /iPhone \/ iPad.*添加到主屏幕/u)
   assert.match(page.dictionaries.en.pushAndroidHint, /Android.*Chrome/u)
   assert.match(page.dictionaries.en.pushIosGuide, /iPhone \/ iPad.*16\.4/u)
+  assert.match(String(pushHint(page, 'cfr-push-auth')?.props.children), /需在要接收通知的本机完成授权.*不能从电脑端或其他设备远程替代开启/u)
+  assert.match(page.dictionaries.en.pushAuthHint, /Authorization must be granted on the device that receives notifications.*cannot be enabled or authorized from your computer or another device/u)
 
   const failing = await mountSettings(serverState(), {
     useDictionary: true,
@@ -3080,6 +3082,7 @@ test('push section renders desktop, insecure-context, iOS non-standalone and uns
     window: { dshDesktop: true, PushManager: function PushManager() {}, isSecureContext: true },
   })
   assert.match(String(pushHint(desktop, 'cfr-push-desktop')?.props.children), /浏览器/u)
+  assert.ok(pushHint(desktop, 'cfr-push-auth'), 'authorization guidance stays visible on the desktop shell hint branch')
   assert.ok(pushHint(desktop, 'cfr-push-android'), 'platform guidance stays visible on the desktop shell hint branch')
   assert.ok(pushHint(desktop, 'cfr-push-ios-guide'))
   assert.equal(pushButton(desktop, 'cfr-push-enable'), undefined)

@@ -1,10 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { handleApi, saveConfig } from '../src/admin.js'
+import { baseUiConfig } from '../test-support/harness.mjs'
 const tick = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms))
-function uiConfig(overrides = {}) {
-  return { enabled: true, publicHostname: 'dsh.example.test', teamDomain: 'https://team.cloudflareaccess.com', audience: 'aud', allowedIdentities: ['alice@example.test'], clockSkewSeconds: 0, ...overrides }
-}
+const uiConfig = (overrides = {}) => baseUiConfig({ publicHostname: 'dsh.example.test', audience: 'aud', allowedIdentities: ['alice@example.test'], clockSkewSeconds: 0, ...overrides })
 function makeHarness(options = {}) {
   let stored = options.stored
   const envToken = options.envToken

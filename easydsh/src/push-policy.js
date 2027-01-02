@@ -81,28 +81,12 @@ const CONTEXT_CODES = new Set([
   'UNSUPPORTED_CONTENT',
 ])
 
-const KIND_TITLES = {
-  'task-completed': { zh: 'DSH · 任务已完成', en: 'DSH · Task completed' },
-  'decision-required': { zh: 'DSH · 需要你的决策', en: 'DSH · Decision needed' },
-  'task-interrupted': { zh: 'DSH · 任务已中断', en: 'DSH · Task interrupted' },
-  'task-stuck': { zh: 'DSH · 任务疑似卡住', en: 'DSH · Task appears stuck' },
-  test: { zh: 'DSH · 测试通知', en: 'DSH · Test notification' },
-}
-
-const KIND_SHORT = {
-  'task-completed': 'done',
-  'decision-required': 'dec',
-  'task-interrupted': 'int',
-  'task-stuck': 'stk',
-  test: 'test',
-}
-
-const KIND_DELIVERY = {
-  'task-completed': { ttl: 86_400, urgency: 'normal' },
-  'decision-required': { ttl: 14_400, urgency: 'high' },
-  'task-interrupted': { ttl: 21_600, urgency: 'high' },
-  'task-stuck': { ttl: 14_400, urgency: 'high' },
-  test: { ttl: 60, urgency: 'high' },
+const KIND_META = {
+  'task-completed': { title: { zh: 'DSH · 任务已完成', en: 'DSH · Task completed' }, short: 'done', ttl: 86_400, urgency: 'normal' },
+  'decision-required': { title: { zh: 'DSH · 需要你的决策', en: 'DSH · Decision needed' }, short: 'dec', ttl: 14_400, urgency: 'high' },
+  'task-interrupted': { title: { zh: 'DSH · 任务已中断', en: 'DSH · Task interrupted' }, short: 'int', ttl: 21_600, urgency: 'high' },
+  'task-stuck': { title: { zh: 'DSH · 任务疑似卡住', en: 'DSH · Task appears stuck' }, short: 'stk', ttl: 14_400, urgency: 'high' },
+  test: { title: { zh: 'DSH · 测试通知', en: 'DSH · Test notification' }, short: 'test', ttl: 60, urgency: 'high' },
 }
 
 const INTERRUPTED_TEXT = {
@@ -219,45 +203,29 @@ function bodyFor({ kind, locale, title, category, reasonCode, decision }) {
     const type = isRecord(decision) ? decision.type : ''
     if (type === 'approval') {
       const toolName = sanitizeText(decision.toolName, 80)
-      const text = en
-        ? `Tool approval needed${toolName === '' ? '' : `: ${toolName}`}`
-        : `工具审批${toolName === '' ? '' : `：${toolName}`}`
-      return en ? `${quotedTitle}${text}` : `${quotedTitle}${text}`
+      const label = en ? 'Tool approval needed' : '工具审批'
+      return `${quotedTitle}${label}${toolName === '' ? '' : `${en ? ': ' : '：'}${toolName}`}`
     }
-    if (type === 'question') {
+    if (type === 'question' || type === 'plan-review') {
       const detail = sanitizeText(decision.header || decision.question, 80)
-      const text = en ? `Question${detail === '' ? '' : `: ${detail}`}` : `需要回答${detail === '' ? '' : `：${detail}`}`
-      return en ? `${quotedTitle}${text}` : `${quotedTitle}${text}`
-    }
-    if (type === 'plan-review') {
-      const detail = sanitizeText(decision.header || decision.question, 80)
-      const text = en ? `Plan review${detail === '' ? '' : `: ${detail}`}` : `计划待确认${detail === '' ? '' : `：${detail}`}`
-      return en ? `${quotedTitle}${text}` : `${quotedTitle}${text}`
+      const label = type === 'question' ? (en ? 'Question' : '需要回答') : (en ? 'Plan review' : '计划待确认')
+      return `${quotedTitle}${label}${detail === '' ? '' : `${en ? ': ' : '：'}${detail}`}`
     }
     if (type === 'goal-paused') {
-      const text = en
-        ? 'The model paused the goal and is waiting for your decision'
-        : '模型已暂停目标，等待你决定是否继续'
-      return en ? `${quotedTitle}${text}` : `${quotedTitle}${text}`
+      return `${quotedTitle}${en ? 'The model paused the goal and is waiting for your decision' : '模型已暂停目标，等待你决定是否继续'}`
     }
-    const text = en ? 'The task is paused and waiting for you' : '任务暂停，等待你的处理'
-    return en ? `${quotedTitle}${text}` : `${quotedTitle}${text}`
+    return `${quotedTitle}${en ? 'The task is paused and waiting for you' : '任务暂停，等待你的处理'}`
   }
   if (kind === 'task-interrupted') {
     const entry = INTERRUPTED_TEXT[category] ?? INTERRUPTED_TEXT.other
-    const text = en ? entry.en : entry.zh
-    return en ? `${quotedTitle}${text}` : `${quotedTitle}${text}`
+    return `${quotedTitle}${en ? entry.en : entry.zh}`
   }
   if (kind === 'task-stuck') {
-    if (category === 'goal-blocked') {
-      const entry = GOAL_BLOCKED_TEXT[reasonCode] ?? GOAL_BLOCKED_TEXT.default
-      const text = en ? entry.en : entry.zh
-      return en ? `${quotedTitle}${text}` : `${quotedTitle}${text}`
-    }
-    const text = en
-      ? 'The model route keeps retrying; consider switching models'
-      : '模型路由持续重试，建议考虑切换模型'
-    return en ? `${quotedTitle}${text}` : `${quotedTitle}${text}`
+    const entry = category === 'goal-blocked' ? (GOAL_BLOCKED_TEXT[reasonCode] ?? GOAL_BLOCKED_TEXT.default) : null
+    const text = entry !== null
+      ? (en ? entry.en : entry.zh)
+      : (en ? 'The model route keeps retrying; consider switching models' : '模型路由持续重试，建议考虑切换模型')
+    return `${quotedTitle}${text}`
   }
   if (kind === 'test') {
     return en
@@ -292,14 +260,12 @@ export function renderNotification({
   now = Date.now(),
 }) {
   const lang = locale === 'en' ? 'en' : 'zh'
-  const safeKind = Object.hasOwn(KIND_TITLES, kind) ? kind : 'task-interrupted'
+  const safeKind = Object.hasOwn(KIND_META, kind) ? kind : 'task-interrupted'
+  const meta = KIND_META[safeKind]
   const titleText = sanitizeText(sessionTitle, 36)
-  const title = KIND_TITLES[safeKind][lang]
+  const title = meta.title[lang]
   const body = clipText(bodyFor({ kind: safeKind, locale: lang, title: titleText, category, reasonCode, decision }), 160)
-  const h12 = sessionHash(sessionId)
-  const short = KIND_SHORT[safeKind]
-  const tag = `ed-${short}-${h12}`
-  const delivery = KIND_DELIVERY[safeKind]
+  const tag = `ed-${meta.short}-${sessionHash(sessionId)}`
   const payload = {
     v: 1,
     id: notificationId(dedupeKey || `${safeKind}:${sessionId}:${now}`),
@@ -312,8 +278,8 @@ export function renderNotification({
   }
   return {
     payload,
-    ttl: delivery.ttl,
-    urgency: delivery.urgency,
+    ttl: meta.ttl,
+    urgency: meta.urgency,
     ...(safeKind === 'test' ? {} : { topic: tag }),
   }
 }
@@ -339,7 +305,6 @@ function createState(sid) {
     lastTurn: 0,
     lastTurnEnd: null,
     completionTimer: null,
-    goalCompleted: false,
     goalSeen: false,
     goalsServiceSeen: false,
     subagentSeen: false,
@@ -350,8 +315,7 @@ function createState(sid) {
     approvalCallIds: new Map(),
     retryWindow: null,
     errorTurn: null,
-    dedupe: new Set(),
-    dedupeOrder: [],
+    dedupe: new Map(),
   }
 }
 
@@ -396,13 +360,21 @@ export function createPushPolicy({
     return state
   }
 
+  function stateForAgent(agent, create = true) {
+    if (!isTopLevelSession(agent?.session)) return undefined
+    const sid = agentIdOf(agent)
+    if (sid === '') return undefined
+    if (!create) return sessions.get(sid)
+    const state = ensureState(sid)
+    state.session = agent.session
+    return state
+  }
+
   function rememberDedupe(state, key) {
     if (state.dedupe.has(key)) return false
-    state.dedupe.add(key)
-    state.dedupeOrder.push(key)
-    while (state.dedupeOrder.length > MAX_DEDUPE_ENTRIES_PER_SESSION) {
-      const oldest = state.dedupeOrder.shift()
-      state.dedupe.delete(oldest)
+    state.dedupe.set(key, true)
+    while (state.dedupe.size > MAX_DEDUPE_ENTRIES_PER_SESSION) {
+      state.dedupe.delete(state.dedupe.keys().next().value)
     }
     return true
   }
@@ -455,35 +427,41 @@ export function createPushPolicy({
     return true
   }
 
-  function clearCompletion(state) {
-    if (state.completionTimer !== null) {
-      clearTimeoutFn(state.completionTimer)
-      state.completionTimer = null
+  function clearTimer(owner, field = 'timer') {
+    if (owner[field] !== null) {
+      clearTimeoutFn(owner[field])
+      owner[field] = null
+    }
+  }
+
+  function clearStateTimers(state) {
+    clearTimer(state, 'completionTimer')
+    for (const entry of state.pauses) clearTimer(entry)
+    for (const entry of state.pendingDecisions.values()) clearTimer(entry)
+  }
+
+  function cancelPending(dispatchKey) {
+    try {
+      sender?.cancelPending?.(dispatchKey)
+    } catch {
+      // Cancellation is best-effort.
     }
   }
 
   function scheduleCompletion(state, { purpose = 'completed', turn, epoch = state.epoch, delay = COMPLETION_DEBOUNCE_MS } = {}) {
-    clearCompletion(state)
+    clearTimer(state, 'completionTimer')
     state.completionTimer = setTimeoutFn(() => {
       state.completionTimer = null
       void verifyTaskCompleted(state, { epoch, turn, purpose })
     }, delay)
   }
 
-  function rescheduleForPurpose(state, epoch, turn, purpose) {
-    scheduleCompletion(state, { purpose, turn, epoch })
-  }
-
   function markRunning(state) {
     state.seenRunning = true
     state.epoch += 1
     state.lastTurnEnd = null
-    clearCompletion(state)
-    try {
-      sender?.cancelPending?.(`task-completed:${state.sid}`)
-    } catch {
-      // Cancellation is best-effort.
-    }
+    clearTimer(state, 'completionTimer')
+    cancelPending(`task-completed:${state.sid}`)
   }
 
   async function probeMaintenance(agent) {
@@ -540,7 +518,7 @@ export function createPushPolicy({
     if (disposed || state.epoch !== epoch) return 'stale'
     if (maintenance === 'unknown') return 'unknown'
     if (maintenance === 'busy') {
-      rescheduleForPurpose(state, epoch, turn, purpose)
+      scheduleCompletion(state, { purpose, turn, epoch })
       return 'deferred'
     }
     for (const scope of [undefined, sid]) {
@@ -603,7 +581,7 @@ export function createPushPolicy({
       if (typeof joined !== 'boolean') return 'unknown'
       if (joined === true) {
         // Active tree work joined: current state is not decidable yet; defer.
-        rescheduleForPurpose(state, epoch, turn, purpose)
+        scheduleCompletion(state, { purpose, turn, epoch })
         return 'deferred'
       }
     }
@@ -635,7 +613,7 @@ export function createPushPolicy({
     const sid = state.sid
     if (kind === 'completed') return
     if (kind === 'error') {
-      clearCompletion(state)
+      clearTimer(state, 'completionTimer')
       state.retryWindow = null
       state.errorTurn = turn
       const { category } = classifyLlmFailure(reason.error)
@@ -644,24 +622,24 @@ export function createPushPolicy({
       return
     }
     if (kind === 'max-tokens') {
-      clearCompletion(state)
+      clearTimer(state, 'completionTimer')
       const dedupeKey = `task-interrupted:${sid}:turn:${turn}:max-tokens`
       emitNotification(state, { kind: 'task-interrupted', dedupeKey, dispatchKey: dedupeKey, category: 'max-tokens' })
       return
     }
     if (kind === 'blocked') {
-      clearCompletion(state)
+      clearTimer(state, 'completionTimer')
       scheduleCompletion(state, { purpose: 'blocked', turn, epoch: state.epoch })
       return
     }
     if (kind === 'aborted') {
       const cause = isRecord(reason.reason) ? reason.reason.kind : undefined
       if (cause === 'disposed' || cause === 'parent' || cause === 'hook') {
-        clearCompletion(state)
+        clearTimer(state, 'completionTimer')
         const dedupeKey = `task-interrupted:${sid}:turn:${turn}:aborted:${cause}`
         emitNotification(state, { kind: 'task-interrupted', dedupeKey, dispatchKey: dedupeKey, category: 'aborted' })
       } else if (cause === 'user' || cause === 'legacy') {
-        clearCompletion(state)
+        clearTimer(state, 'completionTimer')
         state.retryWindow = null
       }
     }
@@ -717,37 +695,23 @@ export function createPushPolicy({
     return state.pauses.length === 0 ? undefined : state.pauses[state.pauses.length - 1]
   }
 
-  function upgradePause(state, pauseEntry) {
-    if (pauseEntry.timer !== null) {
-      clearTimeoutFn(pauseEntry.timer)
-      pauseEntry.timer = null
-    }
+  function upgradePause(pauseEntry) {
+    clearTimer(pauseEntry)
     pauseEntry.upgraded = true
-    try {
-      sender?.cancelPending?.(pauseEntry.dispatchKey)
-    } catch {
-      // Cancellation is best-effort.
-    }
+    cancelPending(pauseEntry.dispatchKey)
   }
 
   function cancelDecisionEntry(state, key, entry) {
-    if (entry.timer !== null) {
-      clearTimeoutFn(entry.timer)
-      entry.timer = null
-    }
+    clearTimer(entry)
     entry.cancelled = true
     state.pendingDecisions.delete(key)
-    try {
-      sender?.cancelPending?.(entry.dispatchKey)
-    } catch {
-      // Cancellation is best-effort.
-    }
+    cancelPending(entry.dispatchKey)
   }
 
   function scheduleDecision(state, dedupeKey, entry, decision) {
     const previous = state.pendingDecisions.get(dedupeKey)
     if (previous !== undefined) {
-      if (previous.timer !== null) clearTimeoutFn(previous.timer)
+      clearTimer(previous)
       previous.cancelled = true
     }
     state.pendingDecisions.set(dedupeKey, entry)
@@ -781,12 +745,9 @@ export function createPushPolicy({
 
   function handleApprovalRequest(req) {
     if (!isRecord(req)) return
-    const agent = req.agent
-    if (!isTopLevelSession(agent?.session)) return
-    const sid = agentIdOf(agent)
-    if (sid === '') return
-    const state = ensureState(sid)
-    state.session = agent.session
+    const state = stateForAgent(req.agent)
+    if (state === undefined) return
+    const sid = state.sid
     const callId = typeof req.callId === 'string' && req.callId !== '' ? req.callId : undefined
     const pauseEntry = latestPause(state)
     const pauseId = pauseEntry?.pauseId
@@ -795,7 +756,7 @@ export function createPushPolicy({
     let dispatchKey = dedupeKey
     if (pauseEntry !== undefined) {
       dispatchKey = pauseEntry.dispatchKey
-      upgradePause(state, pauseEntry)
+      upgradePause(pauseEntry)
     }
     const entry = { timer: null, dispatchKey, pauseId, callId, kind: 'approval', cancelled: false }
     scheduleDecision(state, dedupeKey, entry, {
@@ -814,17 +775,9 @@ export function createPushPolicy({
       ? 'plan-review'
       : intent?.kind === 'approval' ? 'approval' : 'question'
     const agent = req.agent
-    let sid = 'global'
-    let state
-    if (agent !== undefined && agent !== null) {
-      if (!isTopLevelSession(agent?.session)) return
-      sid = agentIdOf(agent)
-      if (sid === '') return
-      state = ensureState(sid)
-      state.session = agent.session
-    } else {
-      state = ensureState('global')
-    }
+    const state = agent !== undefined && agent !== null ? stateForAgent(agent) : ensureState('global')
+    if (state === undefined) return
+    const sid = state.sid
     const waitCallId = isRecord(req.wait) && typeof req.wait.callId === 'string' && req.wait.callId !== ''
       ? req.wait.callId
       : undefined
@@ -839,7 +792,7 @@ export function createPushPolicy({
     let dispatchKey = dedupeKey
     if (pauseEntry !== undefined) {
       dispatchKey = pauseEntry.dispatchKey
-      upgradePause(state, pauseEntry)
+      upgradePause(pauseEntry)
     }
     const entry = {
       timer: null,
@@ -870,195 +823,153 @@ export function createPushPolicy({
 
   // ---- event handlers (never throw into DSH dispatch) ----
 
+  function guard(label, fn) {
+    return (...args) => {
+      try {
+        fn(...args)
+      } catch (error) {
+        logger?.warn?.(label, { code: error?.code ?? 'unknown' })
+      }
+    }
+  }
+
   function onAgentStatus(payload) {
-    try {
-      const { agent, status } = isRecord(payload) ? payload : {}
-      if (!isTopLevelSession(agent?.session)) return
-      const sid = agentIdOf(agent)
-      if (sid === '') return
-      const state = ensureState(sid)
-      state.session = agent.session
-      state.lastStatus = status
-      if (status === 'running') {
-        markRunning(state)
-        return
-      }
-      if (status === 'idle'
-        && state.seenRunning === true
-        && state.lastTurnEnd?.kind === 'completed'
-        && state.pauses.length === 0
-        && state.activeSubagents.size === 0) {
-        scheduleCompletion(state, {
-          purpose: 'completed',
-          turn: state.lastTurnEnd.turn,
-          epoch: state.epoch,
-        })
-      }
-    } catch (error) {
-      logger?.warn?.('easydsh: 处理 agent/status 失败', { code: error?.code ?? 'unknown' })
+    const { agent, status } = isRecord(payload) ? payload : {}
+    const state = stateForAgent(agent)
+    if (state === undefined) return
+    state.lastStatus = status
+    if (status === 'running') {
+      markRunning(state)
+      return
+    }
+    if (status === 'idle'
+      && state.seenRunning === true
+      && state.lastTurnEnd?.kind === 'completed'
+      && state.pauses.length === 0
+      && state.activeSubagents.size === 0) {
+      scheduleCompletion(state, {
+        purpose: 'completed',
+        turn: state.lastTurnEnd.turn,
+        epoch: state.epoch,
+      })
     }
   }
 
   function onAgentError(payload) {
-    try {
-      const { agent, turn, error } = isRecord(payload) ? payload : {}
-      if (!isTopLevelSession(agent?.session)) return
-      const sid = agentIdOf(agent)
-      if (sid === '') return
-      const state = ensureState(sid)
-      state.session = agent.session
-      const errTurn = Number.isInteger(turn) ? turn : state.lastTurn
-      queueMicrotask(() => {
-        try {
-          if (disposed) return
-          if (state.errorTurn === errTurn) return
-          state.errorTurn = errTurn
-          const { category } = classifyLlmFailure(error)
-          const dedupeKey = `task-interrupted:${sid}:turn:${errTurn}:error`
-          emitNotification(state, { kind: 'task-interrupted', dedupeKey, dispatchKey: dedupeKey, category })
-        } catch (microError) {
-          logger?.warn?.('easydsh: 处理 agent/error 失败', { code: microError?.code ?? 'unknown' })
-        }
-      })
-    } catch (error) {
-      logger?.warn?.('easydsh: 处理 agent/error 失败', { code: error?.code ?? 'unknown' })
-    }
+    const { agent, turn, error } = isRecord(payload) ? payload : {}
+    const state = stateForAgent(agent)
+    if (state === undefined) return
+    const sid = state.sid
+    const errTurn = Number.isInteger(turn) ? turn : state.lastTurn
+    queueMicrotask(() => {
+      try {
+        if (disposed) return
+        if (state.errorTurn === errTurn) return
+        state.errorTurn = errTurn
+        const { category } = classifyLlmFailure(error)
+        const dedupeKey = `task-interrupted:${sid}:turn:${errTurn}:error`
+        emitNotification(state, { kind: 'task-interrupted', dedupeKey, dispatchKey: dedupeKey, category })
+      } catch (microError) {
+        logger?.warn?.('easydsh: 处理 agent/error 失败', { code: microError?.code ?? 'unknown' })
+      }
+    })
   }
 
   function onAgentPaused(payload) {
-    try {
-      const { agent, id } = isRecord(payload) ? payload : {}
-      if (!isTopLevelSession(agent?.session)) return
-      const sid = agentIdOf(agent)
-      if (sid === '') return
-      const state = ensureState(sid)
-      state.session = agent.session
-      const pauseId = typeof id === 'string' ? id : String(id ?? '')
-      const dispatchKey = `decision:${sid}:pause:${pauseId}`
-      const entry = { pauseId, dispatchKey, timer: null, upgraded: false, resumed: false }
-      state.pauses.push(entry)
-      entry.timer = setTimeoutFn(() => {
-        entry.timer = null
-        if (disposed || entry.resumed || entry.upgraded) return
-        emitNotification(state, {
-          kind: 'decision-required',
-          dedupeKey: `decision:${sid}:pause:${pauseId}`,
-          dispatchKey,
-          decision: { type: 'pause' },
-        })
-      }, DECISION_GRACE_MS)
-    } catch (error) {
-      logger?.warn?.('easydsh: 处理 agent/paused 失败', { code: error?.code ?? 'unknown' })
-    }
+    const { agent, id } = isRecord(payload) ? payload : {}
+    const state = stateForAgent(agent)
+    if (state === undefined) return
+    const sid = state.sid
+    const pauseId = typeof id === 'string' ? id : String(id ?? '')
+    const dispatchKey = `decision:${sid}:pause:${pauseId}`
+    const entry = { pauseId, dispatchKey, timer: null, upgraded: false, resumed: false }
+    state.pauses.push(entry)
+    entry.timer = setTimeoutFn(() => {
+      entry.timer = null
+      if (disposed || entry.resumed || entry.upgraded) return
+      emitNotification(state, {
+        kind: 'decision-required',
+        dedupeKey: `decision:${sid}:pause:${pauseId}`,
+        dispatchKey,
+        decision: { type: 'pause' },
+      })
+    }, DECISION_GRACE_MS)
   }
 
   function onAgentResumed(payload) {
-    try {
-      const { agent, id } = isRecord(payload) ? payload : {}
-      if (!isTopLevelSession(agent?.session)) return
-      const sid = agentIdOf(agent)
-      const state = sessions.get(sid)
-      if (state === undefined) return
-      const pauseId = typeof id === 'string' ? id : String(id ?? '')
-      const index = state.pauses.findIndex((entry) => entry.pauseId === pauseId)
-      let dispatchKey = `decision:${sid}:pause:${pauseId}`
-      if (index >= 0) {
-        const [entry] = state.pauses.splice(index, 1)
-        entry.resumed = true
-        if (entry.timer !== null) {
-          clearTimeoutFn(entry.timer)
-          entry.timer = null
-        }
-        dispatchKey = entry.dispatchKey
-      }
-      for (const [key, entry] of [...state.pendingDecisions]) {
-        if (entry.pauseId === pauseId) cancelDecisionEntry(state, key, entry)
-      }
-      try {
-        sender?.cancelPending?.(dispatchKey)
-      } catch {
-        // Cancellation is best-effort.
-      }
-    } catch (error) {
-      logger?.warn?.('easydsh: 处理 agent/resumed 失败', { code: error?.code ?? 'unknown' })
+    const { agent, id } = isRecord(payload) ? payload : {}
+    const state = stateForAgent(agent, false)
+    if (state === undefined) return
+    const sid = state.sid
+    const pauseId = typeof id === 'string' ? id : String(id ?? '')
+    const index = state.pauses.findIndex((entry) => entry.pauseId === pauseId)
+    let dispatchKey = `decision:${sid}:pause:${pauseId}`
+    if (index >= 0) {
+      const [entry] = state.pauses.splice(index, 1)
+      entry.resumed = true
+      clearTimer(entry)
+      dispatchKey = entry.dispatchKey
     }
+    for (const [key, entry] of [...state.pendingDecisions]) {
+      if (entry.pauseId === pauseId) cancelDecisionEntry(state, key, entry)
+    }
+    cancelPending(dispatchKey)
   }
 
   function onAgentDisposed(payload) {
-    try {
-      const { agent } = isRecord(payload) ? payload : {}
-      if (!isTopLevelSession(agent?.session)) return
-      const sid = agentIdOf(agent)
-      const state = sessions.get(sid)
-      if (state === undefined) return
-      clearCompletion(state)
-      for (const entry of state.pauses) {
-        if (entry.timer !== null) clearTimeoutFn(entry.timer)
-      }
-      for (const entry of state.pendingDecisions.values()) {
-        if (entry.timer !== null) clearTimeoutFn(entry.timer)
-      }
-      state.pauses = []
-      state.pendingDecisions.clear()
-      state.retryWindow = null
-      try {
-        sender?.cancelPending?.(`task-completed:${sid}`)
-      } catch {
-        // Cancellation is best-effort.
-      }
-      sessions.delete(sid)
-      for (const [child, root] of [...subagentRoots]) {
-        if (root === sid) subagentRoots.delete(child)
-      }
-    } catch (error) {
-      logger?.warn?.('easydsh: 处理 agent/disposed 失败', { code: error?.code ?? 'unknown' })
+    const { agent } = isRecord(payload) ? payload : {}
+    const state = stateForAgent(agent, false)
+    if (state === undefined) return
+    const sid = state.sid
+    clearStateTimers(state)
+    state.pauses = []
+    state.pendingDecisions.clear()
+    state.retryWindow = null
+    cancelPending(`task-completed:${sid}`)
+    sessions.delete(sid)
+    for (const [child, root] of [...subagentRoots]) {
+      if (root === sid) subagentRoots.delete(child)
     }
   }
 
   function onSessionEvent(session, event) {
-    try {
-      if (!isTopLevelSession(session) || !isRecord(event) || typeof event.type !== 'string') return
-      const sid = session?.id
-      if (typeof sid !== 'string' || sid === '') return
-      const state = ensureState(sid)
-      state.session = session
-      const data = isRecord(event.data) ? event.data : {}
-      switch (event.type) {
-        case 'turn/start':
-          markRunning(state)
-          state.retryWindow = null
-          state.goalCompleted = false
-          if (typeof data.turn === 'number') state.lastTurn = data.turn
-          return
-        case 'step/start':
-          markRunning(state)
-          return
-        case 'turn/end':
-          handleTurnEnd(state, data)
-          return
-        case 'job/settled':
-          handleJobSettled(state)
-          return
-        case 'llm/retry':
-          handleLlmRetry(state, data)
-          return
-        case 'approval/asked':
-          if (typeof data.id === 'string' && typeof data.callId === 'string') {
-            state.approvalCallIds.set(data.id, data.callId)
-          }
-          return
-        case 'approval/decided':
-          handleApprovalDecided(state, data)
-          return
-        case 'goal/change':
-          state.goalSeen = true
-          if (data.operation === 'complete') state.goalCompleted = true
-          return
-        default:
-          return
-      }
-    } catch (error) {
-      logger?.warn?.('easydsh: 处理 session/event 失败', { code: error?.code ?? 'unknown' })
+    if (!isTopLevelSession(session) || !isRecord(event) || typeof event.type !== 'string') return
+    const sid = session?.id
+    if (typeof sid !== 'string' || sid === '') return
+    const state = ensureState(sid)
+    state.session = session
+    const data = isRecord(event.data) ? event.data : {}
+    switch (event.type) {
+      case 'turn/start':
+        markRunning(state)
+        state.retryWindow = null
+        if (typeof data.turn === 'number') state.lastTurn = data.turn
+        return
+      case 'step/start':
+        markRunning(state)
+        return
+      case 'turn/end':
+        handleTurnEnd(state, data)
+        return
+      case 'job/settled':
+        handleJobSettled(state)
+        return
+      case 'llm/retry':
+        handleLlmRetry(state, data)
+        return
+      case 'approval/asked':
+        if (typeof data.id === 'string' && typeof data.callId === 'string') {
+          state.approvalCallIds.set(data.id, data.callId)
+        }
+        return
+      case 'approval/decided':
+        handleApprovalDecided(state, data)
+        return
+      case 'goal/change':
+        state.goalSeen = true
+        return
+      default:
+        return
     }
   }
 
@@ -1081,91 +992,73 @@ export function createPushPolicy({
   }
 
   function onGoalChanged(payload) {
-    try {
-      const { agent, change } = isRecord(payload) ? payload : {}
-      if (!isTopLevelSession(agent?.session)) return
-      const sid = agentIdOf(agent)
-      if (sid === '') return
-      const state = ensureState(sid)
-      state.session = agent.session
-      state.goalSeen = true
-      if (!isRecord(change)) return
-      const operation = change.operation
-      const goal = isRecord(change.goal) ? change.goal : undefined
-      if (operation === 'complete') {
-        state.goalCompleted = true
-        return
+    const { agent, change } = isRecord(payload) ? payload : {}
+    const state = stateForAgent(agent)
+    if (state === undefined) return
+    const sid = state.sid
+    state.goalSeen = true
+    if (!isRecord(change)) return
+    const operation = change.operation
+    const goal = isRecord(change.goal) ? change.goal : undefined
+    if (operation === 'complete' || operation === 'clear' || goal === undefined) return
+    if (operation === 'block') {
+      const reasonCode = typeof goal.blockedReason?.code === 'string' ? goal.blockedReason.code : ''
+      const dedupeKey = `goal-blocked:${sid}:${goal.id}:${goal.revision}`
+      emitNotification(state, {
+        kind: 'task-stuck',
+        dedupeKey,
+        dispatchKey: dedupeKey,
+        category: 'goal-blocked',
+        reasonCode,
+      })
+      return
+    }
+    if (operation === 'pause') {
+      let initiator
+      try {
+        initiator = readService('agents')?.currentInitiator?.()
+      } catch {
+        initiator = undefined
       }
-      if (operation === 'clear' || goal === undefined) return
-      if (operation === 'block') {
-        const reasonCode = typeof goal.blockedReason?.code === 'string' ? goal.blockedReason.code : ''
-        const dedupeKey = `goal-blocked:${sid}:${goal.id}:${goal.revision}`
-        emitNotification(state, {
-          kind: 'task-stuck',
-          dedupeKey,
-          dispatchKey: dedupeKey,
-          category: 'goal-blocked',
-          reasonCode,
-        })
-        return
-      }
-      if (operation === 'pause') {
-        let initiator
-        try {
-          initiator = readService('agents')?.currentInitiator?.()
-        } catch {
-          initiator = undefined
-        }
-        if (initiator !== agent) return
-        const dedupeKey = `goal-paused:${sid}:${goal.id}:${goal.revision}`
-        emitNotification(state, {
-          kind: 'decision-required',
-          dedupeKey,
-          dispatchKey: dedupeKey,
-          decision: { type: 'goal-paused' },
-        })
-      }
-    } catch (error) {
-      logger?.warn?.('easydsh: 处理 goal/changed 失败', { code: error?.code ?? 'unknown' })
+      if (initiator !== agent) return
+      const dedupeKey = `goal-paused:${sid}:${goal.id}:${goal.revision}`
+      emitNotification(state, {
+        kind: 'decision-required',
+        dedupeKey,
+        dispatchKey: dedupeKey,
+        decision: { type: 'goal-paused' },
+      })
     }
   }
 
   function onSubagentStart(info) {
-    try {
-      if (!isRecord(info)) return
-      const parent = typeof info.parentSessionId === 'string' ? info.parentSessionId : ''
-      const runId = typeof info.runId === 'string' ? info.runId : ''
-      const childId = typeof info.id === 'string' ? info.id : ''
-      if (parent === '' || runId === '') return
-      const root = subagentRoots.get(parent) ?? parent
-      if (childId !== '') subagentRoots.set(childId, root)
-      let state = sessions.get(root)
-      if (state === undefined && root === parent) state = ensureState(root)
-      if (state === undefined) return
-      state.subagentSeen = true
-      state.activeSubagents.add(runId)
-      clearCompletion(state)
-    } catch (error) {
-      logger?.warn?.('easydsh: 处理 subagent/start 失败', { code: error?.code ?? 'unknown' })
-    }
+    if (!isRecord(info)) return
+    const parent = typeof info.parentSessionId === 'string' ? info.parentSessionId : ''
+    const runId = typeof info.runId === 'string' ? info.runId : ''
+    const childId = typeof info.id === 'string' ? info.id : ''
+    if (parent === '' || runId === '') return
+    const root = subagentRoots.get(parent) ?? parent
+    if (childId !== '') subagentRoots.set(childId, root)
+    let state = sessions.get(root)
+    if (state === undefined && root === parent) state = ensureState(root)
+    if (state === undefined) return
+    state.subagentSeen = true
+    state.activeSubagents.add(runId)
+    clearTimer(state, 'completionTimer')
   }
 
   function onSubagentEnd(info) {
-    try {
-      if (!isRecord(info)) return
-      const parent = typeof info.parentSessionId === 'string' ? info.parentSessionId : ''
-      const runId = typeof info.runId === 'string' ? info.runId : ''
-      const childId = typeof info.id === 'string' ? info.id : ''
-      const root = subagentRoots.get(parent) ?? parent
-      const state = sessions.get(root)
-      if (state !== undefined) {
-        state.subagentSeen = true
-        if (runId !== '') state.activeSubagents.delete(runId)
-      }
-      if (childId !== '') subagentRoots.delete(childId)
-    } catch (error) {
-      logger?.warn?.('easydsh: 处理 subagent/end 失败', { code: error?.code ?? 'unknown' })
+    if (!isRecord(info)) return
+    const parent = typeof info.parentSessionId === 'string' ? info.parentSessionId : ''
+    const runId = typeof info.runId === 'string' ? info.runId : ''
+    const childId = typeof info.id === 'string' ? info.id : ''
+    const root = subagentRoots.get(parent) ?? parent
+    const state = sessions.get(root)
+    if (state !== undefined) {
+      state.subagentSeen = true
+      if (runId !== '') state.activeSubagents.delete(runId)
     }
+    if (childId !== '') subagentRoots.delete(childId)
   }
 
   function register(name, handler, options) {
@@ -1178,17 +1071,17 @@ export function createPushPolicy({
     }
   }
 
-  register('agent/status', onAgentStatus)
-  register('agent/error', onAgentError)
-  register('agent/paused', onAgentPaused)
-  register('agent/resumed', onAgentResumed)
-  register('agent/disposed', onAgentDisposed)
-  register('session/event', onSessionEvent)
+  register('agent/status', guard('easydsh: 处理 agent/status 失败', onAgentStatus))
+  register('agent/error', guard('easydsh: 处理 agent/error 失败', onAgentError))
+  register('agent/paused', guard('easydsh: 处理 agent/paused 失败', onAgentPaused))
+  register('agent/resumed', guard('easydsh: 处理 agent/resumed 失败', onAgentResumed))
+  register('agent/disposed', guard('easydsh: 处理 agent/disposed 失败', onAgentDisposed))
+  register('session/event', guard('easydsh: 处理 session/event 失败', onSessionEvent))
   register('approval/request', onApprovalRequest, { prepend: true })
   register('user-questions/request', onUserQuestionsRequest, { prepend: true })
-  register('goal/changed', onGoalChanged)
-  register('subagent/start', onSubagentStart)
-  register('subagent/end', onSubagentEnd)
+  register('goal/changed', guard('easydsh: 处理 goal/changed 失败', onGoalChanged))
+  register('subagent/start', guard('easydsh: 处理 subagent/start 失败', onSubagentStart))
+  register('subagent/end', guard('easydsh: 处理 subagent/end 失败', onSubagentEnd))
 
   function canConfirmCompletion() {
     try {
@@ -1211,15 +1104,7 @@ export function createPushPolicy({
         // Disposal is best-effort.
       }
     }
-    for (const state of sessions.values()) {
-      clearCompletion(state)
-      for (const entry of state.pauses) {
-        if (entry.timer !== null) clearTimeoutFn(entry.timer)
-      }
-      for (const entry of state.pendingDecisions.values()) {
-        if (entry.timer !== null) clearTimeoutFn(entry.timer)
-      }
-    }
+    for (const state of sessions.values()) clearStateTimers(state)
     sessions.clear()
     subagentRoots.clear()
   }

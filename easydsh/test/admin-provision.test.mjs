@@ -4,6 +4,7 @@ import { registerHooks } from 'node:module'
 import { cleanupFromUi, handleApi, provisionFromUi, saveConfig } from '../src/admin.js'
 import { CLOUDFLARE_API_TOKEN_REF, TUNNEL_TOKEN_REF } from '../src/config.js'
 import { PWA_PUBLIC_OVERRIDE_PATHS } from '../src/cloudflare.js'
+import { createCloudflareFakeApi } from '../test-support/cloudflare-fake-api.mjs'
 const HOST = 'dsh.example.com'
 const pwaOverrides = () => PWA_PUBLIC_OVERRIDE_PATHS.map((path_pattern) => ({ behavior: 'public', path_pattern }))
 function uiConfig(overrides = {}) {
@@ -42,53 +43,19 @@ function makeHarness() {
   return { ctx, mainEntry, connectionEntry, credentials }
 }
 function makeFetch(onRequest) {
-  const zone = { id: 'zone-1', name: 'example.com', status: 'active', account: { id: 'acct-1' } }
-  let accessApp = { id: 'app-1', aud: 'aud-1', domain: HOST, name: `EasyDSH ${HOST}`, type: 'self_hosted', destinations: [{ type: 'public', uri: HOST, overrides: pwaOverrides() }] }
-  let accessPolicies = [{ id: 'policy-1', name: 'EasyDSH allow', decision: 'allow', precedence: 1, include: [{ email: { email: 'owner@example.com' } }], exclude: [], require: [] }]
-  return async (url, init = {}) => {
-    const parsed = new URL(url)
-    const pathname = parsed.pathname.replace(/^\/client\/v4/, '')
-    const method = init.method ?? 'GET'
-    const body = typeof init.body === 'string' ? JSON.parse(init.body) : undefined
-    if (typeof onRequest === 'function') onRequest(method, pathname, parsed, body, init)
-    const send = (result, status = 200) => ({ ok: status >= 200 && status < 300, status, async json() { return { success: true, result } } })
-    if (method === 'GET' && pathname === '/user/tokens/verify') return send({ status: 'active' })
-    if (method === 'GET' && pathname === '/user') return send({ email: 'owner@example.com' })
-    if (method === 'GET' && pathname === '/zones') return send(parsed.searchParams.get('name') === null || parsed.searchParams.get('name') === 'example.com' ? [zone] : [])
-    if (method === 'GET' && pathname === '/accounts/acct-1/access/organizations') return send({ auth_domain: 'team.cloudflareaccess.com' })
-    if (method === 'GET' && pathname === '/accounts/acct-1/access/apps') return send([])
-    if (method === 'POST' && pathname === '/accounts/acct-1/access/apps') {
-      accessApp = {
-        id: 'app-1', aud: 'aud-1', domain: body.domain, name: body.name, type: body.type,
-        ...(body.destinations === undefined ? {} : { destinations: body.destinations }),
-      }
-      accessPolicies = (body.policies ?? []).map((policy, index) => ({ id: `policy-${index + 1}`, ...policy }))
-      return send(accessApp, 201)
-    }
-    if (method === 'GET' && pathname === '/accounts/acct-1/access/apps/app-1/policies') return send(accessPolicies)
-    if (method === 'POST' && pathname === '/accounts/acct-1/access/apps/app-1/policies') {
-      accessPolicies = [{ id: 'policy-restored', ...body }]
-      return send(accessPolicies[0], 201)
-    }
-    const policyIdMatch = /^\/accounts\/acct-1\/access\/apps\/app-1\/policies\/([^/]+)$/.exec(pathname)
-    if (method === 'PUT' && policyIdMatch !== null) {
-      accessPolicies = accessPolicies.map((policy) => (policy.id === decodeURIComponent(policyIdMatch[1]) ? { ...policy, ...body } : policy))
-      return send(accessPolicies[0] ?? {})
-    }
-    if (method === 'GET' && pathname === '/accounts/acct-1/access/apps/app-1') return send(accessApp)
-    if (method === 'PUT' && pathname === '/accounts/acct-1/access/apps/app-1') {
-      accessApp = { ...accessApp, ...body }
-      return send(accessApp)
-    }
-    if (method === 'GET' && pathname === '/accounts/acct-1/cfd_tunnel') return send([])
-    if (method === 'POST' && pathname === '/accounts/acct-1/cfd_tunnel') return send({ id: 'tunnel-1', name: body.name }, 201)
-    if (method === 'GET' && pathname === '/accounts/acct-1/cfd_tunnel/tunnel-1/token') return send('tunnel-token-1')
-    if (method === 'GET' && pathname === '/accounts/acct-1/cfd_tunnel/tunnel-1/configurations') return send({ config: null })
-    if (method === 'PUT' && pathname === '/accounts/acct-1/cfd_tunnel/tunnel-1/configurations') return send({})
-    if (method === 'GET' && pathname === '/zones/zone-1/dns_records') return send([])
-    if (method === 'POST' && pathname === '/zones/zone-1/dns_records') return send({ id: 'dns-1' }, 201)
-    throw new Error(`unexpected request: ${method} ${pathname}${parsed.search}`)
-  }
+  return createCloudflareFakeApi({
+    createdAppId: 'app-1',
+    createdAppAud: 'aud-1',
+    appsById: {
+      'app-1': { id: 'app-1', aud: 'aud-1', domain: HOST, name: `EasyDSH ${HOST}`, type: 'self_hosted', destinations: [{ type: 'public', uri: HOST, overrides: pwaOverrides() }] },
+    },
+    policiesByApp: {
+      'app-1': [{ id: 'policy-1', name: 'EasyDSH allow', decision: 'allow', precedence: 1, include: [{ email: { email: 'owner@example.com' } }], exclude: [], require: [] }],
+    },
+    onRequest: typeof onRequest === 'function'
+      ? (call) => { onRequest(call.method, call.pathname, new URL(call.url), call.body, { headers: call.headers }) }
+      : undefined,
+  }).fetchImpl
 }
 function instrumentCredentials(h) {
   const calls = { describe: 0, resolve: 0, set: 0, unset: 0 }
@@ -146,40 +113,24 @@ function saveEnabledConfig(h, overrides = {}) {
   h.mainEntry.fiber.effectiveConfig = { ...config }
 }
 function makeCleanupFetch({ dnsListStatus = 200, tunnelListStatus = 200, accessApps = [{ id: 'app-1', domain: HOST, type: 'self_hosted' }], accessPolicies = {}, tunnels, dnsRecords } = {}) {
-  const calls = []
-  const respond = (result, status = 200) => ({
-    ok: status >= 200 && status < 300,
-    status,
-    async json() {
-      if (status >= 400) return { success: false, errors: [{ code: status, message: 'boom' }] }
-      return { success: true, result }
-    },
-  })
-  const fetchImpl = async (url, init = {}) => {
-    const parsed = new URL(url)
-    const method = init.method ?? 'GET'
-    const pathname = parsed.pathname.replace(/^\/client\/v4/, '')
-    const body = typeof init.body === 'string' ? JSON.parse(init.body) : undefined
-    calls.push({ method, pathname, body, headers: init.headers })
-    if (method === 'GET' && pathname === '/zones') return respond(parsed.searchParams.get('name') === 'example.com' ? [{ id: 'zone-1', name: 'example.com', status: 'active', account: { id: 'acct-1' } }] : [])
-    if (method === 'GET' && pathname === '/accounts/acct-1/cfd_tunnel') return tunnelListStatus === 200 ? respond(tunnels ?? [{ id: 'tunnel-1', name: 'easydsh', config_src: 'cloudflare' }]) : respond(undefined, tunnelListStatus)
-    if (method === 'GET' && pathname === '/accounts/acct-1/cfd_tunnel/tunnel-1/configurations') return respond({ config: { ingress: [
+  const overrides = {}
+  if (tunnelListStatus !== 200) overrides['GET /accounts/acct-1/cfd_tunnel'] = { status: tunnelListStatus }
+  if (dnsListStatus !== 200) overrides['GET /zones/zone-1/dns_records'] = { status: dnsListStatus }
+  const { fetchImpl, calls } = createCloudflareFakeApi({
+    accessApps,
+    policiesByApp: accessPolicies,
+    tunnels: tunnels ?? [{ id: 'tunnel-1', name: 'easydsh', config_src: 'cloudflare' }],
+    tunnelConfig: { ingress: [
       { hostname: 'other.example.com', service: 'http://127.0.0.1:9999' },
       { hostname: HOST, service: 'http://127.0.0.1:4780' },
       { service: 'http_status:404' },
-    ] } })
-    if (method === 'PUT' && pathname === '/accounts/acct-1/cfd_tunnel/tunnel-1/configurations') return respond({})
-    if (method === 'GET' && pathname === '/zones/zone-1/dns_records') return dnsListStatus === 200 ? respond(dnsRecords ?? [
+    ] },
+    dnsRecords: dnsRecords ?? [
       { id: 'dns-1', type: 'CNAME', name: HOST, content: 'tunnel-1.cfargotunnel.com' },
       { id: 'dns-2', type: 'CNAME', name: HOST, content: 'other-tunnel.cfargotunnel.com' },
-    ]) : respond(undefined, dnsListStatus)
-    if (method === 'DELETE' && pathname === '/zones/zone-1/dns_records/dns-1') return respond({ id: 'dns-1' })
-    if (method === 'GET' && pathname === '/accounts/acct-1/access/apps') return respond(accessApps)
-    const policyMatch = /^\/accounts\/acct-1\/access\/apps\/([^/]+)\/policies$/.exec(pathname)
-    if (method === 'GET' && policyMatch !== null) return respond(accessPolicies[decodeURIComponent(policyMatch[1])] ?? [])
-    if (method === 'DELETE' && pathname.startsWith('/accounts/acct-1/access/apps/')) return respond({ id: pathname.split('/').pop() })
-    throw new Error(`unexpected request: ${method} ${pathname}${parsed.search}`)
-  }
+    ],
+    overrides,
+  })
   return { fetchImpl, calls }
 }
 

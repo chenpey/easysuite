@@ -3,18 +3,9 @@ import assert from 'node:assert/strict'
 import { normalizeConfig, normalizePublicHostname } from '../src/config.js'
 import { Config } from '../src/index.js'
 import { accessIncludeRules } from '../src/cloudflare.js'
+import { baseUiConfig } from '../test-support/harness.mjs'
 
-function base(overrides = {}) {
-  return {
-    enabled: true,
-    publicHostname: 'dsh.example.com',
-    teamDomain: 'https://team.cloudflareaccess.com',
-    audience: 'aud-1',
-    allowedIdentities: ['you@example.com'],
-    clockSkewSeconds: 30,
-    ...overrides,
-  }
-}
+const base = baseUiConfig
 
 test('disabled config is inert even with other invalid fields', () => {
   assert.equal(normalizeConfig({ enabled: false, publicHostname: 'http://bad' }), undefined)

@@ -25,14 +25,12 @@ import {
   profileDirFromModuleFile,
   resolveProfileDir,
 } from '../scripts/lifecycle-core.mjs'
-function apiResponse() {
-  return {
-    headersSent: false,
-    destroyed: false,
-    writeHead(status, headers) { this.status = status; this.headers = headers },
-    end(text) { this.body = text },
-  }
-}
+import {
+  createFakeCredentials,
+  createFakeResponse,
+  createJsonRequest,
+  ownerPeer,
+} from '../test-support/harness.mjs'
 function iterableRequest(headers, chunks) {
   let produced = 0
   return {
@@ -46,7 +44,7 @@ function iterableRequest(headers, chunks) {
 
 test('only an owner Peer may manage the settings API', async () => {
   assert.equal(isOwnerPeer({ principal: { kind: 'owner' } }), true); assert.equal(isOwnerPeer({ principal: { kind: 'share-viewer' } }), false); assert.equal(isOwnerPeer(undefined), false)
-  const res = apiResponse()
+  const res = createFakeResponse()
   await handleApi(undefined, { url: '/easydsh/api/config', method: 'GET', headers: {} }, res, { principal: { kind: 'share-viewer' } })
   assert.equal(res.status, 403); assert.equal(JSON.parse(res.body).code, 'owner-only')
 })
@@ -133,12 +131,12 @@ test('the config API caps the JSON body for declared, chunked and synchronously 
     { 'content-type': 'application/json', 'content-length': String(64 * 1024 + 1) },
     [8 * 1024, 8 * 1024, 8 * 1024],
   )
-  const declaredRes = apiResponse()
-  await handleApi(undefined, declared, declaredRes, { principal: { kind: 'owner' } })
+  const declaredRes = createFakeResponse()
+  await handleApi(undefined, declared, declaredRes, ownerPeer)
   assert.equal(declaredRes.status, 413); assert.equal(JSON.parse(declaredRes.body).code, 'body-too-large'); assert.equal(declaredRes.headers.connection, 'close'); assert.equal(declared.produced, 0)
   const chunked = iterableRequest( { 'content-type': 'application/json' }, Array.from({ length: 128 }, () => 8 * 1024), )
-  const chunkedRes = apiResponse()
-  await handleApi(undefined, chunked, chunkedRes, { principal: { kind: 'owner' } })
+  const chunkedRes = createFakeResponse()
+  await handleApi(undefined, chunked, chunkedRes, ownerPeer)
   assert.equal(chunkedRes.status, 413); assert.equal(JSON.parse(chunkedRes.body).code, 'body-too-large'); assert.equal(chunkedRes.headers.connection, 'close'); assert.ok(chunked.produced <= 64 * 1024 + 8 * 1024, `read ${chunked.produced} bytes`)
   const syncReq = iterableRequest( { 'content-type': 'application/json', 'content-length': String(64 * 1024 + 1) }, [1024], )
   let destroys = 0
@@ -152,7 +150,7 @@ test('the config API caps the JSON body for declared, chunked and synchronously 
     writeHead(status, headers) { this.status = status ; this.headers = headers ; this.headersSent = true },
     end(text) { this.body = text ; this.writableFinished = true ; for (const handler of finishHandlers.splice(0)) handler() },
   }
-  await handleApi(undefined, syncReq, syncRes, { principal: { kind: 'owner' } })
+  await handleApi(undefined, syncReq, syncRes, ownerPeer)
   assert.equal(syncRes.status, 413); assert.ok(destroys > 0, 'finish-triggered request destruction must be registered before res.end()')
 })
 
@@ -162,17 +160,9 @@ test('token state distinguishes stored, environment and missing values', async (
   assert.deepEqual(await getTokenState(credentials({ configured: false })), { tokenConfigured: false, tokenSource: null }); await assert.rejects(getTokenState({ async describe() { throw new Error('offline') } }), /DSH Credentials/)
 })
 
-const OWNER_PEER = { principal: { kind: 'owner' } }
 const HOST_ERROR_DETAIL = 'RAW-HOST-DETAIL /Users/alice/.dsh/sessions/session-root.jsonl'
 function sessionDeleteRequest({ method = 'POST', headers = { 'content-type': 'application/json' }, body } = {}) {
-  const text = body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body)
-  const chunks = text === undefined ? [] : [Buffer.from(text)]
-  return {
-    url: '/easydsh/api/sessions/delete',
-    method,
-    headers,
-    async *[Symbol.asyncIterator]() { for (const chunk of chunks) yield chunk },
-  }
+  return createJsonRequest('/easydsh/api/sessions/delete', { method, headers, body })
 }
 function sessionDeleteContext({ registry, hasRegistry = true } = {}) {
   const warnings = []
@@ -211,8 +201,8 @@ test('the session delete API deletes through workspaceRegistry for local and rem
     const calls = []
     const registry = { async deleteSession(sessionId) { calls.push(sessionId); return ['session-root', 'session-child'] } }
     const { ctx, warnings } = sessionDeleteContext({ registry })
-    const res = apiResponse()
-    await handleApi(ctx, sessionDeleteRequest({ headers, body: { sessionId: 'session-root' } }), res, OWNER_PEER)
+    const res = createFakeResponse()
+    await handleApi(ctx, sessionDeleteRequest({ headers, body: { sessionId: 'session-root' } }), res, ownerPeer)
     assert.equal(res.status, 200, JSON.stringify(headers))
     assert.deepEqual(JSON.parse(res.body), { ok: true, sessionId: 'session-root', deletedSessionIds: ['session-root', 'session-child'] })
     assert.deepEqual(calls, ['session-root'])
@@ -242,8 +232,8 @@ test('the session delete API rejects non-owners, wrong methods and malformed bod
     const calls = []
     const registry = { async deleteSession(sessionId) { calls.push(sessionId); return ['session-1'] } }
     const { ctx } = sessionDeleteContext({ registry })
-    const res = apiResponse()
-    const peer = Object.hasOwn(scenario, 'peer') ? scenario.peer : OWNER_PEER
+    const res = createFakeResponse()
+    const peer = Object.hasOwn(scenario, 'peer') ? scenario.peer : ownerPeer
     await handleApi(ctx, scenario.request, res, peer)
     assert.equal(res.status, scenario.status, scenario.label)
     const payload = JSON.parse(res.body)
@@ -271,8 +261,8 @@ test('the session delete API maps workspace and host failures to fixed status co
   ]
   for (const scenario of scenarios) {
     const { ctx, warnings, calls } = scenario.setup()
-    const res = apiResponse()
-    await handleApi(ctx, sessionDeleteRequest({ body: { sessionId: 'session-root' } }), res, OWNER_PEER)
+    const res = createFakeResponse()
+    await handleApi(ctx, sessionDeleteRequest({ body: { sessionId: 'session-root' } }), res, ownerPeer)
     assert.equal(res.status, scenario.status, scenario.label)
     const payload = JSON.parse(res.body)
     assert.equal(payload.ok, false, scenario.label)
@@ -350,24 +340,10 @@ function makeAdminCtx({ logger, entries, credentials, agents, jobs, waterfall } 
       entries: () => entries ?? [{ options: { id: 'easydsh' }, config: { enabled: false } }],
       editRow: async () => {},
     },
-    credentials: credentials ?? {
-      describe: async () => ({ configured: false }),
-      resolve: async () => undefined,
-      set: async () => {},
-      unset: async () => {},
-    },
+    credentials: credentials ?? createFakeCredentials().api,
     webServer: { getOrigin: () => 'http://127.0.0.1:3080' },
   }
   return { ctx, warnings }
-}
-
-function emitterResponse() {
-  const res = new EventEmitter()
-  res.headersSent = false
-  res.destroyed = false
-  res.writeHead = (status, headers) => { res.status = status; res.headers = headers }
-  res.end = (text) => { res.body = text; res.headersSent = true }
-  return res
 }
 
 test('removed legacy maintenance/restart/package-updates routes return 404', async () => {
@@ -377,8 +353,8 @@ test('removed legacy maintenance/restart/package-updates routes return 404', asy
     ['POST', '/easydsh/api/restart'],
     ['GET', '/easydsh/api/package-updates'],
   ]) {
-    const res = apiResponse()
-    await handleApi(ctx, { method, url, headers: {} }, res, { principal: { kind: 'owner' } })
+    const res = createFakeResponse()
+    await handleApi(ctx, { method, url, headers: {} }, res, ownerPeer)
     assert.equal(res.status, 404, `${method} ${url}`)
     assert.equal(JSON.parse(res.body).code, 'not-found')
   }
@@ -386,8 +362,8 @@ test('removed legacy maintenance/restart/package-updates routes return 404', asy
 
 test('GET /easydsh/api/config carries no boot id, reload state or legacy restart fields', async () => {
   const { ctx } = makeAdminCtx()
-  const res = apiResponse()
-  await handleApi(ctx, { method: 'GET', url: '/easydsh/api/config', headers: {} }, res, { principal: { kind: 'owner' } })
+  const res = createFakeResponse()
+  await handleApi(ctx, { method: 'GET', url: '/easydsh/api/config', headers: {} }, res, ownerPeer)
   assert.equal(res.status, 200)
   const payload = JSON.parse(res.body)
   assert.equal(payload.ok, true)
@@ -402,11 +378,11 @@ test('GET /easydsh/api/config carries no boot id, reload state or legacy restart
 test('POST /easydsh/api/update updates the plugin and answers 200 with the version pair', async () => {
   const profileDir = await makeProfile({ version: '0.13.2' })
   const { ctx } = makeAdminCtx()
-  const res = emitterResponse()
+  const res = createFakeResponse({ emitter: true })
   const state = { inFlight: false }
   const runCalls = []
 
-  await handleApi(ctx, { method: 'POST', url: '/easydsh/api/update', headers: {} }, res, { principal: { kind: 'owner' } }, {
+  await handleApi(ctx, { method: 'POST', url: '/easydsh/api/update', headers: {} }, res, ownerPeer, {
     state,
     profileDir,
     pnpm: RUNTIME_PNPM,
@@ -433,10 +409,10 @@ test('POST /easydsh/api/update updates the plugin and answers 200 with the versi
 test('POST /easydsh/api/update returns 200 up-to-date when the version is unchanged', async () => {
   const profileDir = await makeProfile({ version: '0.13.2' })
   const { ctx } = makeAdminCtx()
-  const res = emitterResponse()
+  const res = createFakeResponse({ emitter: true })
   const state = { inFlight: false }
 
-  await handleApi(ctx, { method: 'POST', url: '/easydsh/api/update', headers: {} }, res, { principal: { kind: 'owner' } }, {
+  await handleApi(ctx, { method: 'POST', url: '/easydsh/api/update', headers: {} }, res, ownerPeer, {
     state,
     profileDir,
     pnpm: RUNTIME_PNPM,
@@ -459,20 +435,20 @@ test('POST /easydsh/api/update validates owner, method, profileDir, pnpm, and up
   const { ctx } = makeAdminCtx()
 
   // Non-owner -> 403
-  const forbidden = apiResponse()
+  const forbidden = createFakeResponse()
   await handleApi(ctx, { method: 'POST', url: '/easydsh/api/update', headers: {} }, forbidden, { principal: { kind: 'share-viewer' } })
   assert.equal(forbidden.status, 403)
   assert.equal(JSON.parse(forbidden.body).code, 'owner-only')
 
   // Wrong method -> 405 Allow: GET, POST
-  const wrongMethod = apiResponse()
-  await handleApi(ctx, { method: 'DELETE', url: '/easydsh/api/update', headers: {} }, wrongMethod, { principal: { kind: 'owner' } })
+  const wrongMethod = createFakeResponse()
+  await handleApi(ctx, { method: 'DELETE', url: '/easydsh/api/update', headers: {} }, wrongMethod, ownerPeer)
   assert.equal(wrongMethod.status, 405)
   assert.equal(wrongMethod.headers.allow, 'GET, POST')
 
   // Missing profileDir -> 503
-  const noProfile = apiResponse()
-  await handleApi(ctx, { method: 'POST', url: '/easydsh/api/update', headers: {} }, noProfile, { principal: { kind: 'owner' } }, {
+  const noProfile = createFakeResponse()
+  await handleApi(ctx, { method: 'POST', url: '/easydsh/api/update', headers: {} }, noProfile, ownerPeer, {
     state: { inFlight: false },
     profileDir: null,
     pnpm: RUNTIME_PNPM,
@@ -481,8 +457,8 @@ test('POST /easydsh/api/update validates owner, method, profileDir, pnpm, and up
   assert.equal(JSON.parse(noProfile.body).code, 'update-unavailable')
 
   // Missing pnpm -> 503
-  const noPnpm = apiResponse()
-  await handleApi(ctx, { method: 'POST', url: '/easydsh/api/update', headers: {} }, noPnpm, { principal: { kind: 'owner' } }, {
+  const noPnpm = createFakeResponse()
+  await handleApi(ctx, { method: 'POST', url: '/easydsh/api/update', headers: {} }, noPnpm, ownerPeer, {
     state: { inFlight: false },
     profileDir,
     pnpm: null,
@@ -492,8 +468,8 @@ test('POST /easydsh/api/update validates owner, method, profileDir, pnpm, and up
 
   // pnpm update failure -> 502 and lock released
   const failState = { inFlight: false }
-  const failed = apiResponse()
-  await handleApi(ctx, { method: 'POST', url: '/easydsh/api/update', headers: {} }, failed, { principal: { kind: 'owner' } }, {
+  const failed = createFakeResponse()
+  await handleApi(ctx, { method: 'POST', url: '/easydsh/api/update', headers: {} }, failed, ownerPeer, {
     state: failState,
     profileDir,
     pnpm: RUNTIME_PNPM,
@@ -590,11 +566,11 @@ test('profileDirFromModuleFile and resolveProfileDir locate the DSH profile root
 test('POST /easydsh/api/update works end-to-end with default runPnpmUpdateAsync and fake spawn (F1 + F3 env sanitization)', async () => {
   const profileDir = await makeProfile({ version: '0.13.2' })
   const { ctx } = makeAdminCtx()
-  const res = emitterResponse()
+  const res = createFakeResponse({ emitter: true })
   const state = { inFlight: false }
   const spawned = []
 
-  await handleApi(ctx, { method: 'POST', url: '/easydsh/api/update', headers: {} }, res, { principal: { kind: 'owner' } }, {
+  await handleApi(ctx, { method: 'POST', url: '/easydsh/api/update', headers: {} }, res, ownerPeer, {
     state,
     profileDir,
     pnpm: RUNTIME_PNPM,
@@ -648,9 +624,9 @@ test('runPnpmUpdateAsync failure preserves stderr detail in 502 and timeout hold
   const { ctx } = makeAdminCtx()
 
   // Non-zero exit preserves stderr detail
-  const failRes = apiResponse()
+  const failRes = createFakeResponse()
   const failState = { inFlight: false }
-  await handleApi(ctx, { method: 'POST', url: '/easydsh/api/update', headers: {} }, failRes, { principal: { kind: 'owner' } }, {
+  await handleApi(ctx, { method: 'POST', url: '/easydsh/api/update', headers: {} }, failRes, ownerPeer, {
     state: failState,
     profileDir,
     pnpm: RUNTIME_PNPM,
@@ -728,8 +704,8 @@ test('defaultUpdateState lives on globalThis Symbol as a single-flight flag only
   })
   assert.equal(defaultUpdateState.inFlight, false)
 
-  const configRes = apiResponse()
-  await handleApi(ctx, { method: 'GET', url: '/easydsh/api/config', headers: {} }, configRes, { principal: { kind: 'owner' } })
+  const configRes = createFakeResponse()
+  await handleApi(ctx, { method: 'GET', url: '/easydsh/api/config', headers: {} }, configRes, ownerPeer)
   assert.equal(configRes.status, 200)
   const payload = JSON.parse(configRes.body)
   assert.equal('bootId' in payload, false)
@@ -740,11 +716,11 @@ test('defaultUpdateState lives on globalThis Symbol as a single-flight flag only
 test('the production registration serves GET /config without update-state fields after an update', async () => {
   const profileDir = await makeProfile({ version: '0.13.2' })
   const { ctx } = makeAdminCtx()
-  const res = emitterResponse()
+  const res = createFakeResponse({ emitter: true })
 
   // POST /easydsh/api/update without any state injection: the handler must use
   // the shared defaultUpdateState, exactly like the running plugin does.
-  await handleApi(ctx, { method: 'POST', url: '/easydsh/api/update', headers: {} }, res, { principal: { kind: 'owner' } }, {
+  await handleApi(ctx, { method: 'POST', url: '/easydsh/api/update', headers: {} }, res, ownerPeer, {
     profileDir,
     pnpm: RUNTIME_PNPM,
     runUpdate: async () => ({ ok: true, before: '0.13.2', after: '0.13.3' }),
@@ -771,8 +747,8 @@ test('the production registration serves GET /config without update-state fields
     },
   })
   assert.equal(typeof handler, 'function')
-  const configRes = apiResponse()
-  await handler({ method: 'GET', url: '/easydsh/api/config', headers: {} }, configRes, { principal: { kind: 'owner' } })
+  const configRes = createFakeResponse()
+  await handler({ method: 'GET', url: '/easydsh/api/config', headers: {} }, configRes, ownerPeer)
   assert.equal(configRes.status, 200)
   const payload = JSON.parse(configRes.body)
   assert.equal('bootId' in payload, false)

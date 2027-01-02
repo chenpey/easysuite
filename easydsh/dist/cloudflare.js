@@ -1,5 +1,8 @@
 /* easydsh | MITNC-1.1 */
 
+// src/cloudflare.js
+import { setTimeout as sleep } from "node:timers/promises";
+
 // src/jwt.js
 var MAX_TOKEN_LENGTH = 8 * 1024;
 var MAX_JWKS_BYTES = 64 * 1024;
@@ -106,7 +109,6 @@ var DEFAULT_TIMEOUT_MS = 15e3;
 var PROVISION_TIMEOUT_MS = 3e5;
 var CLEANUP_TIMEOUT_MS = 18e4;
 var INGRESS_SYNC_TIMEOUT_MS = 18e4;
-var DISPLAY_NAME = "EasyDSH";
 var SHARED_TUNNEL_NAME = "easydsh";
 var PAGE_SIZE = 100;
 var MAX_PAGES = 20;
@@ -297,7 +299,7 @@ function createCloudflareClient({
           const retryAfter = rawRetryAfter === "" ? Number.NaN : Number(rawRetryAfter);
           const waitMs = Number.isFinite(retryAfter) && retryAfter >= 0 ? Math.min(retryAfter * 1e3, 5e3) : 150 * 2 ** (attempt - 1);
           try {
-            await waitForRetry(waitMs, signal);
+            await sleep(waitMs, void 0, { signal });
           } catch {
             throw abortedError();
           }
@@ -335,17 +337,22 @@ function createCloudflareClient({
     }
     return email;
   }
+  async function collectPages(basePath) {
+    const separator = basePath.includes("?") ? "&" : "?";
+    const collected = [];
+    for (let page = 1; page <= MAX_PAGES; page += 1) {
+      const payload = await request("GET", `${basePath}${separator}per_page=${PAGE_SIZE}&page=${page}`);
+      const items = Array.isArray(payload.result) ? payload.result : [];
+      collected.push(...items);
+      if (!hasNextPage(payload, items.length, page)) break;
+    }
+    return collected;
+  }
   async function resolveZone(hostname) {
     const labels = hostname.split(".");
     for (let index = 0; index < labels.length - 1; index += 1) {
       const candidate = labels.slice(index).join(".");
-      const zones = [];
-      for (let page = 1; page <= MAX_PAGES; page += 1) {
-        const payload = await request("GET", `/zones?name=${encodeURIComponent(candidate)}&per_page=${PAGE_SIZE}&page=${page}`);
-        const items = Array.isArray(payload.result) ? payload.result : [];
-        zones.push(...items);
-        if (!hasNextPage(payload, items.length, page)) break;
-      }
+      const zones = await collectPages(`/zones?name=${encodeURIComponent(candidate)}`);
       const matches = zones.filter((item) => typeof item?.name === "string" && item.name.toLowerCase().replace(/\.$/, "") === candidate);
       if (matches.length === 0) continue;
       const active = matches.filter((item) => item.status === void 0 || item.status === "active");
@@ -374,16 +381,8 @@ function createCloudflareClient({
     );
   }
   async function listZones() {
-    const zones = [];
-    for (let page = 1; page <= MAX_PAGES; page += 1) {
-      const payload = await request("GET", `/zones?status=active&per_page=${PAGE_SIZE}&page=${page}`);
-      const items = Array.isArray(payload.result) ? payload.result : [];
-      for (const zone of items) {
-        if (typeof zone?.name === "string" && zone.name !== "") zones.push(zone);
-      }
-      if (!hasNextPage(payload, items.length, page)) break;
-    }
-    return zones;
+    const zones = await collectPages("/zones?status=active");
+    return zones.filter((zone) => typeof zone?.name === "string" && zone.name !== "");
   }
   async function getOrganization(accountId) {
     const payload = await request("GET", `/accounts/${encodeURIComponent(accountId)}/access/organizations`);
@@ -396,46 +395,20 @@ function createCloudflareClient({
     }
     return normalizeIssuer(authDomain);
   }
-  async function findAccessApplication(accountId, hostname) {
-    for (let page = 1; page <= MAX_PAGES; page += 1) {
-      const payload = await request(
-        "GET",
-        `/accounts/${encodeURIComponent(accountId)}/access/apps?domain=${encodeURIComponent(hostname)}&per_page=${PAGE_SIZE}&page=${page}`
-      );
-      const apps = Array.isArray(payload.result) ? payload.result : [];
-      const found = apps.find((app) => coversHostname(app, hostname));
-      if (found !== void 0) {
-        if (found.type !== "self_hosted") {
-          throw new CloudflareApiError(
-            `\u5DF2\u627E\u5230 Access \u5E94\u7528 ${hostname}\uFF0C\u4F46\u5176\u7C7B\u578B\u4E3A ${String(found.type ?? "\u672A\u77E5")}\uFF0C\u4E0D\u662F self_hosted\u3002\u8BF7\u5728 Cloudflare \u63A7\u5236\u53F0\u79FB\u9664\u6216\u6539\u540D\u8BE5\u5E94\u7528\u540E\u91CD\u8BD5\u3002`,
-            { code: "access-app-type-mismatch" }
-          );
-        }
-        return found;
-      }
-      if (!hasNextPage(payload, apps.length, page)) return void 0;
-    }
-    return void 0;
-  }
   async function listAccessApplications(accountId, hostname) {
+    const apps = await collectPages(
+      `/accounts/${encodeURIComponent(accountId)}/access/apps?domain=${encodeURIComponent(hostname)}`
+    );
     const found = [];
     const seen = /* @__PURE__ */ new Set();
-    for (let page = 1; page <= MAX_PAGES; page += 1) {
-      const payload = await request(
-        "GET",
-        `/accounts/${encodeURIComponent(accountId)}/access/apps?domain=${encodeURIComponent(hostname)}&per_page=${PAGE_SIZE}&page=${page}`
-      );
-      const apps = Array.isArray(payload.result) ? payload.result : [];
-      for (const app of apps) {
-        if (!targetsHostname(app, hostname)) continue;
-        const key = typeof app?.id === "string" ? `id:${app.id}` : void 0;
-        if (key !== void 0) {
-          if (seen.has(key)) continue;
-          seen.add(key);
-        }
-        found.push(app);
+    for (const app of apps) {
+      if (!targetsHostname(app, hostname)) continue;
+      const key = typeof app?.id === "string" ? `id:${app.id}` : void 0;
+      if (key !== void 0) {
+        if (seen.has(key)) continue;
+        seen.add(key);
       }
-      if (!hasNextPage(payload, apps.length, page)) break;
+      found.push(app);
     }
     return found;
   }
@@ -496,17 +469,9 @@ function createCloudflareClient({
     return payload.result;
   }
   async function listAccessPolicies(accountId, appId) {
-    const policies = [];
-    for (let page = 1; page <= MAX_PAGES; page += 1) {
-      const payload = await request(
-        "GET",
-        `/accounts/${encodeURIComponent(accountId)}/access/apps/${encodeURIComponent(appId)}/policies?per_page=${PAGE_SIZE}&page=${page}`
-      );
-      const items = Array.isArray(payload.result) ? payload.result : [];
-      policies.push(...items);
-      if (!hasNextPage(payload, items.length, page)) break;
-    }
-    return policies;
+    return collectPages(
+      `/accounts/${encodeURIComponent(accountId)}/access/apps/${encodeURIComponent(appId)}/policies`
+    );
   }
   async function updateAccessPolicy(accountId, appId, policyId, body) {
     const payload = await request(
@@ -578,17 +543,9 @@ function createCloudflareClient({
     );
   }
   async function listDnsRecords(zoneId, hostname) {
-    const records = [];
-    for (let page = 1; page <= MAX_PAGES; page += 1) {
-      const payload = await request(
-        "GET",
-        `/zones/${encodeURIComponent(zoneId)}/dns_records?name=${encodeURIComponent(hostname)}&per_page=${PAGE_SIZE}&page=${page}`
-      );
-      const items = Array.isArray(payload.result) ? payload.result : [];
-      records.push(...items);
-      if (!hasNextPage(payload, items.length, page)) break;
-    }
-    return records;
+    return collectPages(
+      `/zones/${encodeURIComponent(zoneId)}/dns_records?name=${encodeURIComponent(hostname)}`
+    );
   }
   async function createDnsRecord(zoneId, hostname, target) {
     const payload = await request("POST", `/zones/${encodeURIComponent(zoneId)}/dns_records`, {
@@ -621,7 +578,6 @@ function createCloudflareClient({
     resolveZone,
     listZones,
     getOrganization,
-    findAccessApplication,
     listAccessApplications,
     getAccessApplication,
     createAccessApplication,
@@ -640,24 +596,6 @@ function createCloudflareClient({
     patchDnsRecord,
     deleteDnsRecord
   };
-}
-function waitForRetry(ms, signal) {
-  if (signal === void 0) return new Promise((resolve) => setTimeout(resolve, ms));
-  return new Promise((resolve, reject) => {
-    if (signal.aborted) {
-      reject(signal.reason);
-      return;
-    }
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(signal.reason);
-    };
-    const timer = setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
 }
 function normalizeHostnameCandidate(value) {
   const trimmed = typeof value === "string" ? value.trim().toLowerCase() : "";
@@ -911,15 +849,19 @@ var ACCESS_APP_WRITABLE_FIELDS = [
 ];
 var PWA_OVERRIDES_READBACK_MISSING = "\u8BFB\u56DE\u6821\u9A8C\u672A\u53D1\u73B0\u5168\u90E8 PWA \u516C\u5F00\u8DEF\u5F84\u8986\u76D6";
 var ACCESS_POLICY_VERIFICATION_FAILED = "\u65E0\u6CD5\u5728\u66F4\u65B0 Access \u5E94\u7528\u540E\u6821\u9A8C Allow \u7B56\u7565\uFF0C\u8BF7\u7ACB\u5373\u5728 Cloudflare Zero Trust \u63A7\u5236\u53F0\u6838\u5BF9\u8BE5\u5E94\u7528\u7684\u8BBF\u95EE\u7B56\u7565\u3002";
+function presentPublicOverridePaths(overrides) {
+  const present = /* @__PURE__ */ new Set();
+  for (const entry of overrides) {
+    if (entry?.behavior === "public" && typeof entry?.path_pattern === "string") present.add(entry.path_pattern);
+  }
+  return present;
+}
 function buildPwaPublicOverrides() {
   return PWA_PUBLIC_OVERRIDE_PATHS.map((path_pattern) => ({ behavior: "public", path_pattern }));
 }
 function mergePublicOverrides(existingOverrides) {
-  const present = /* @__PURE__ */ new Set();
-  for (const entry of existingOverrides) {
-    if (entry?.behavior === "public" && typeof entry?.path_pattern === "string") present.add(entry.path_pattern);
-  }
-  const missing = PWA_PUBLIC_OVERRIDE_PATHS.filter((path) => !present.has(path)).map((path_pattern) => ({ behavior: "public", path_pattern }));
+  const present = presentPublicOverridePaths(existingOverrides);
+  const missing = buildPwaPublicOverrides().filter((entry) => !present.has(entry.path_pattern));
   return [...existingOverrides, ...missing];
 }
 function hasAllPwaPublicOverrides(app, hostname) {
@@ -927,10 +869,7 @@ function hasAllPwaPublicOverrides(app, hostname) {
   if (!Array.isArray(app.destinations) || app.destinations.length !== 1) return false;
   const overrides = app.destinations[0]?.overrides;
   if (!Array.isArray(overrides)) return false;
-  const present = /* @__PURE__ */ new Set();
-  for (const entry of overrides) {
-    if (entry?.behavior === "public" && typeof entry?.path_pattern === "string") present.add(entry.path_pattern);
-  }
+  const present = presentPublicOverridePaths(overrides);
   return PWA_PUBLIC_OVERRIDE_PATHS.every((path) => present.has(path));
 }
 function buildAccessAppPutBody(currentApp, host, displayName, expectedPolicy) {
@@ -1001,18 +940,29 @@ async function resolveSharedTunnel(api, accountId) {
   const tunnel = await api.findTunnel(accountId, SHARED_TUNNEL_NAME);
   return tunnel === void 0 ? void 0 : { name: SHARED_TUNNEL_NAME, tunnel };
 }
-function withPublishedApplication(current, hostname, service) {
+function hasIngressPath(rule) {
+  return typeof rule?.path === "string" && rule.path !== "";
+}
+function isIngressHostRule(rule, target) {
+  return typeof rule?.hostname === "string" && rule.hostname.trim().toLowerCase().replace(/\.$/, "") === target && !hasIngressPath(rule);
+}
+function partitionIngress(current, hostname) {
   const config = current !== null && typeof current === "object" && !Array.isArray(current) ? current : {};
   const ingress = Array.isArray(config.ingress) ? config.ingress : [];
   const target = hostname.trim().toLowerCase().replace(/\.$/, "");
-  const ruleHostname = (rule2) => typeof rule2?.hostname === "string" ? rule2.hostname.trim().toLowerCase().replace(/\.$/, "") : "";
-  const hasPath = (rule2) => typeof rule2?.path === "string" && rule2.path !== "";
-  const isTargetRule = (rule2) => ruleHostname(rule2) === target && !hasPath(rule2);
-  const isCatchAll = (rule2) => (rule2?.hostname === void 0 || rule2?.hostname === null || rule2?.hostname === "") && !hasPath(rule2);
-  const previous = ingress.find(isTargetRule);
-  const rest = ingress.filter((rule2) => !isTargetRule(rule2) && !isCatchAll(rule2));
+  const isTargetRule = (rule) => isIngressHostRule(rule, target);
+  const isCatchAll = (rule) => (rule?.hostname === void 0 || rule?.hostname === null || rule?.hostname === "") && !hasIngressPath(rule);
   const catchAlls = ingress.filter(isCatchAll);
-  const catchAll = catchAlls.length > 0 ? catchAlls[catchAlls.length - 1] : { service: "http_status:404" };
+  return {
+    config,
+    target,
+    previous: ingress.find(isTargetRule),
+    rest: ingress.filter((rule) => !isTargetRule(rule) && !isCatchAll(rule)),
+    catchAll: catchAlls.length > 0 ? catchAlls[catchAlls.length - 1] : { service: "http_status:404" }
+  };
+}
+function withPublishedApplication(current, hostname, service) {
+  const { config, target, previous, rest, catchAll } = partitionIngress(current, hostname);
   const rule = {
     ...previous !== null && typeof previous === "object" ? previous : {},
     hostname: target,
@@ -1024,16 +974,7 @@ function withPublishedApplication(current, hostname, service) {
   return { ...config, ingress: [...ordered, catchAll] };
 }
 function removePublishedApplication(current, hostname) {
-  const config = current !== null && typeof current === "object" && !Array.isArray(current) ? current : {};
-  const ingress = Array.isArray(config.ingress) ? config.ingress : [];
-  const target = hostname.trim().toLowerCase().replace(/\.$/, "");
-  const ruleHostname = (rule) => typeof rule?.hostname === "string" ? rule.hostname.trim().toLowerCase().replace(/\.$/, "") : "";
-  const hasPath = (rule) => typeof rule?.path === "string" && rule.path !== "";
-  const isTargetRule = (rule) => ruleHostname(rule) === target && !hasPath(rule);
-  const isCatchAll = (rule) => (rule?.hostname === void 0 || rule?.hostname === null || rule?.hostname === "") && !hasPath(rule);
-  const rest = ingress.filter((rule) => !isTargetRule(rule) && !isCatchAll(rule));
-  const catchAlls = ingress.filter(isCatchAll);
-  const catchAll = catchAlls.length > 0 ? catchAlls[catchAlls.length - 1] : { service: "http_status:404" };
+  const { config, rest, catchAll } = partitionIngress(current, hostname);
   return { ...config, ingress: [...rest, catchAll] };
 }
 async function syncCloudflareIngress({
@@ -1064,7 +1005,7 @@ async function syncCloudflareIngress({
       budget,
       buildNext: (current) => {
         const ingress = Array.isArray(current?.ingress) ? current.ingress : [];
-        const published = ingress.find((rule) => typeof rule?.hostname === "string" && rule.hostname.trim().toLowerCase().replace(/\.$/, "") === host && !(typeof rule?.path === "string" && rule.path !== ""));
+        const published = ingress.find((rule) => isIngressHostRule(rule, host));
         if (published?.service === service) return void 0;
         return withPublishedApplication(current, host, service);
       }
@@ -1278,7 +1219,6 @@ async function cleanupCloudflare({
   token,
   hostname,
   managedAccessAppId = "",
-  displayName = "EasyDSH",
   fetchImpl = globalThis.fetch,
   apiBase = DEFAULT_CLOUDFLARE_API_BASE,
   timeoutMs = DEFAULT_TIMEOUT_MS,
@@ -1333,8 +1273,7 @@ async function cleanupCloudflare({
           budget,
           buildNext: (current) => {
             const ingress = Array.isArray(current?.ingress) ? current.ingress : [];
-            const hasTarget = ingress.some((rule) => typeof rule?.hostname === "string" && rule.hostname.trim().toLowerCase().replace(/\.$/, "") === host && !(typeof rule?.path === "string" && rule.path !== ""));
-            if (!hasTarget) return void 0;
+            if (!ingress.some((rule) => isIngressHostRule(rule, host))) return void 0;
             return removePublishedApplication(current, host);
           },
           onBeforeWrite: () => {
@@ -1453,7 +1392,6 @@ export {
   ACCESS_OVERRIDES_API_VERSION,
   CloudflareApiError,
   DEFAULT_CLOUDFLARE_API_BASE,
-  DISPLAY_NAME,
   INGRESS_SYNC_TIMEOUT_MS,
   PWA_PUBLIC_OVERRIDE_PATHS,
   SHARED_TUNNEL_NAME,

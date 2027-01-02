@@ -1,7 +1,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createECDH, randomBytes } from 'node:crypto'
-import { createServer } from 'node:http'
+import {
+  createFakeClock,
+  createFakeCredentials,
+  createFakeResponse,
+  createJsonRequest,
+  ownerPeer,
+  startLocalServer,
+} from '../test-support/harness.mjs'
 import {
   MAX_DELIVERY_ATTEMPTS,
   MAX_CONCURRENT_DELIVERIES,
@@ -37,7 +44,6 @@ import { SW_HEADERS, SW_PATH, SW_SCRIPT, handleServiceWorkerRequest } from '../s
 import { apply, handleApi } from '../src/admin.js'
 
 const CONTENT_ENCODING = 'aes128gcm'
-const OWNER = { principal: { kind: 'owner' } }
 
 function makeKeys() {
   const ecdh = createECDH('prime256v1')
@@ -63,48 +69,6 @@ function makeSubscription(endpoint, overrides = {}) {
   }
 }
 
-function createFakeCredentials({ refs = {}, records = new Map(), withRecordApi = true, failReadRecord = false } = {}) {
-  const refMap = new Map(Object.entries(refs))
-  const recordMap = new Map(records)
-  const setCalls = []
-  const recordWrites = []
-  const api = {
-    async resolve(ref) {
-      const value = refMap.get(ref)
-      return value === undefined ? undefined : { value, source: 'file' }
-    },
-    async describe(ref) {
-      const value = refMap.get(ref)
-      return value === undefined ? { configured: false, writable: true } : { configured: true, source: 'file', writable: true }
-    },
-    async set(ref, value) {
-      setCalls.push([ref, value])
-      refMap.set(ref, value)
-    },
-    async unset(ref) {
-      refMap.delete(ref)
-    },
-  }
-  if (withRecordApi) {
-    api.readRecord = async (key) => {
-      if (failReadRecord) throw new Error('disk read failed')
-      return recordMap.get(key)
-    }
-    api.modifyRecord = async (key, mutate) => {
-      recordWrites.push(key)
-      const current = recordMap.get(key)
-      const next = await mutate(current)
-      if (next === undefined) return current
-      recordMap.set(key, next)
-      return next
-    }
-    api.deleteRecord = async (key) => {
-      recordMap.delete(key)
-    }
-  }
-  return { api, refs: refMap, records: recordMap, setCalls, recordWrites }
-}
-
 function subscriptionRecord(subscriptions) {
   return { kind: 'grant', payload: { version: 1, subscriptions } }
 }
@@ -117,14 +81,11 @@ function jsonResponse(status, headers = {}) {
 }
 
 async function withPushServer(handler, run) {
-  const server = createServer(handler)
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
-  const origin = `http://127.0.0.1:${server.address().port}`
+  const { origin, close } = await startLocalServer(handler)
   try {
     await run(origin)
   } finally {
-    server.closeAllConnections?.()
-    await new Promise((resolve) => server.close(resolve))
+    await close()
   }
 }
 
@@ -658,33 +619,6 @@ test('push-store recovers from a corrupt record, propagates I/O failures and val
 })
 
 // ---- cases 4 & 5: push-policy state machine ----------------------------------
-
-function createFakeClock(start = 1_000_000) {
-  let current = start
-  let seq = 0
-  const timers = new Map()
-  return {
-    now: () => current,
-    setTimeout: (fn, ms) => {
-      seq += 1
-      timers.set(seq, { fn, at: current + Math.max(0, ms) })
-      return seq
-    },
-    clearTimeout: (id) => { timers.delete(id) },
-    async advance(ms) {
-      current += ms
-      for (;;) {
-        const due = [...timers.entries()].filter(([, timer]) => timer.at <= current).sort((a, b) => a[1].at - b[1].at)
-        if (due.length === 0) break
-        const [id, timer] = due[0]
-        timers.delete(id)
-        timer.fn()
-        await new Promise((resolve) => setImmediate(resolve))
-      }
-    },
-    pendingDelays: () => [...timers.values()].map((timer) => timer.at - current),
-  }
-}
 
 function createFakeEventBus() {
   const listeners = new Map()
@@ -1416,35 +1350,6 @@ test('classifyLlmFailure and renderNotification enforce the sanitized payload co
 
 // ---- case 6: Service Worker route + admin push API ---------------------------
 
-function rawResponse() {
-  return {
-    headersSent: false,
-    destroyed: false,
-    writeHead(status, headers) { this.status = status; this.headers = headers },
-    end(body) { this.body = body },
-  }
-}
-
-function apiResponse() {
-  return rawResponse()
-}
-
-function jsonRequest(url, { method = 'GET', body, headers = {} } = {}) {
-  const text = body === undefined ? undefined : (typeof body === 'string' ? body : JSON.stringify(body))
-  const chunks = text === undefined ? [] : [Buffer.from(text)]
-  return {
-    url,
-    method,
-    headers: {
-      ...(text === undefined ? {} : { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(text)) }),
-      ...headers,
-    },
-    async *[Symbol.asyncIterator]() {
-      for (const chunk of chunks) yield chunk
-    },
-  }
-}
-
 function createAdminHarness({
   enabled = true,
   publicHostname = 'dsh.example.com',
@@ -1477,9 +1382,9 @@ function createAdminHarness({
   return { ctx, routes, effects, warnings, entries, bus, credentials, services: mergedServices }
 }
 
-async function callApi(ctx, path, options = {}, peer = OWNER) {
-  const res = apiResponse()
-  const request = jsonRequest(`/easydsh/api${path}`, options)
+async function callApi(ctx, path, options = {}, peer = ownerPeer) {
+  const res = createFakeResponse()
+  const request = createJsonRequest(`/easydsh/api${path}`, options)
   await handleApi(ctx, request, res, peer, options.apiOptions ?? {})
   let data = null
   try {
@@ -1491,7 +1396,7 @@ async function callApi(ctx, path, options = {}, peer = OWNER) {
 }
 
 test('push-sw serves the root Service Worker with exact headers and methods', () => {
-  const get = rawResponse()
+  const get = createFakeResponse()
   handleServiceWorkerRequest({ method: 'GET' }, get)
   assert.equal(get.status, 200)
   assert.equal(get.headers['content-type'], 'application/javascript; charset=utf-8')
@@ -1501,12 +1406,12 @@ test('push-sw serves the root Service Worker with exact headers and methods', ()
   assert.equal(String(get.body), SW_SCRIPT)
   assert.equal(get.headers['content-length'], String(Buffer.byteLength(SW_SCRIPT)))
 
-  const head = rawResponse()
+  const head = createFakeResponse()
   handleServiceWorkerRequest({ method: 'HEAD' }, head)
   assert.equal(head.status, 200)
   assert.equal(head.body, undefined)
 
-  const post = rawResponse()
+  const post = createFakeResponse()
   handleServiceWorkerRequest({ method: 'POST' }, post)
   assert.equal(post.status, 405)
   assert.equal(post.headers.allow, 'GET, HEAD')
@@ -1537,7 +1442,7 @@ test('admin apply registers the anonymous exact /sw.js route before the /easydsh
   assert.equal(harness.routes[1].auth, 'required')
   assert.equal(typeof harness.routes[1].handler, 'function')
 
-  const swRes = rawResponse()
+  const swRes = createFakeResponse()
   harness.routes[0].handler({ method: 'GET' }, swRes)
   assert.equal(swRes.status, 200)
   assert.equal(String(swRes.body), SW_SCRIPT)

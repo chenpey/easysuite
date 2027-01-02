@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { generateKeyPairSync } from 'node:crypto'
 import http from 'node:http'
 import { apply } from '../src/index.js'
+import { createCloudflareFakeApi } from '../test-support/cloudflare-fake-api.mjs'
 const HOST = 'dsh.example.com'
 const STALE_SERVICE = 'http://127.0.0.1:57640'
 const API_TOKEN = 'api-ingress-test-token'
@@ -18,24 +19,6 @@ function config(overrides = {}) {
     allowedIdentities: ['you@example.com'],
     clockSkewSeconds: 30,
     ...overrides,
-  }
-}
-function json(payload, status = 200) {
-  return {
-    ok: status >= 200 && status < 300,
-    status,
-    headers: new Headers(),
-    async json() { return payload },
-  }
-}
-function cloudflareRoute(url, init = {}) {
-  const method = init.method ?? 'GET'
-  const parsed = new URL(url)
-  return {
-    method,
-    pathname: parsed.pathname.replace(/^\/client\/v4/, ''),
-    query: parsed.searchParams,
-    body: typeof init.body === 'string' ? JSON.parse(init.body) : undefined,
   }
 }
 async function createApplyFixture({ apiToken = API_TOKEN, cloudflare, rejectApiTokenRead = false } = {}) {
@@ -117,38 +100,25 @@ async function waitForSpawn(fixture) {
 }
 test('token-mode activation syncs ingress to the current origin before spawning cloudflared', async () => {
   let putBody
-  const fixture = await createApplyFixture({
-    cloudflare: (url, init, f) => {
-      const { method, pathname, query, body } = cloudflareRoute(url, init)
-      if (method === 'GET' && pathname === '/zones' && query.get('name') === HOST) return json({ success: true, result: [] })
-      if (method === 'GET' && pathname === '/zones' && query.get('name') === 'example.com') {
-        return json({ success: true, result: [{ id: 'zone-1', name: 'example.com', status: 'active', account: { id: 'acct-1' } }] })
-      }
-      if (method === 'GET' && pathname === '/accounts/acct-1/cfd_tunnel') {
-        return json({ success: true, result: [{ id: 'tunnel-1', name: 'easydsh', config_src: 'cloudflare' }] })
-      }
-      if (method === 'GET' && pathname === '/accounts/acct-1/cfd_tunnel/tunnel-1/configurations') {
-        return json({
-          success: true,
-          result: {
-            config: {
-              'warp-routing': { enabled: true },
-              ingress: [
-                { hostname: 'other.example.com', service: 'http://127.0.0.1:9999' },
-                { hostname: HOST, service: STALE_SERVICE, originRequest: { keepAliveTimeout: 90 } },
-                { service: 'http_status:404' },
-              ],
-            },
-          },
-        })
-      }
-      if (method === 'PUT' && pathname === '/accounts/acct-1/cfd_tunnel/tunnel-1/configurations') {
-        putBody = body
-        f.events.push('ingress-put')
-        return json({ success: true, result: {} })
-      }
-      throw new Error(`unexpected Cloudflare API request: ${method} ${pathname}`)
+  const api = createCloudflareFakeApi({
+    tunnels: [{ id: 'tunnel-1', name: 'easydsh', config_src: 'cloudflare' }],
+    tunnelConfig: {
+      'warp-routing': { enabled: true },
+      ingress: [
+        { hostname: 'other.example.com', service: 'http://127.0.0.1:9999' },
+        { hostname: HOST, service: STALE_SERVICE, originRequest: { keepAliveTimeout: 90 } },
+        { service: 'http_status:404' },
+      ],
     },
+    onRequest(call) {
+      if (call.method === 'PUT' && call.pathname === '/accounts/acct-1/cfd_tunnel/tunnel-1/configurations') {
+        putBody = call.body
+        fixture.events.push('ingress-put')
+      }
+    },
+  })
+  const fixture = await createApplyFixture({
+    cloudflare: api.fetchImpl,
   })
   try {
     await apply(fixture.ctx, config())
@@ -168,34 +138,22 @@ test('token-mode activation syncs ingress to the current origin before spawning 
   }
 })
 test('token-mode activation warns and still starts cloudflared when API setup is unavailable', async () => {
-  const emptyZone = (url, init) => {
-    const { method, pathname, query } = cloudflareRoute(url, init)
-    if (method === 'GET' && pathname === '/zones' && query.get('name') === HOST) return json({ success: true, result: [] })
-    if (method === 'GET' && pathname === '/zones' && query.get('name') === 'example.com') {
-      return json({ success: true, result: [{ id: 'zone-1', name: 'example.com', status: 'active', account: { id: 'acct-1' } }] })
-    }
-    throw new Error(`unexpected Cloudflare API request: ${method} ${pathname}`)
-  }
   const cases = [
     {
       apiToken: null,
-      cloudflare: emptyZone,
+      cloudflare: createCloudflareFakeApi().fetchImpl,
       expected: '未配置 Cloudflare API Token',
     },
     {
-      cloudflare: (url, init) => {
-        const { method, pathname } = cloudflareRoute(url, init)
-        if (method === 'GET' && pathname === '/zones') return json({ success: false, errors: [{ code: 10000, message: 'Authentication error' }] }, 403)
-        throw new Error(`unexpected Cloudflare API request: ${method} ${pathname}`)
-      },
+      cloudflare: createCloudflareFakeApi({
+        overrides: {
+          'GET /zones': { status: 403, errors: [{ code: 10000, message: 'Authentication error' }] },
+        },
+      }).fetchImpl,
       expected: '自动同步 Tunnel ingress 失败',
     },
     {
-      cloudflare: (url, init) => {
-        const { method, pathname } = cloudflareRoute(url, init)
-        if (method === 'GET' && pathname === '/accounts/acct-1/cfd_tunnel') return json({ success: true, result: [] })
-        return emptyZone(url, init)
-      },
+      cloudflare: createCloudflareFakeApi({ tunnels: [] }).fetchImpl,
       expected: '未找到一键配置创建的 Tunnel',
     },
   ]

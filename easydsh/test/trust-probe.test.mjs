@@ -2,11 +2,10 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
 import { classifyProbeStatus, probeTrustedHost } from '../src/trust-probe.js'
+import { startLocalServer } from '../test-support/harness.mjs'
 async function withServer(handler, run) {
-  const server = http.createServer(handler)
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
-  const origin = `http://127.0.0.1:${server.address().port}`
-  try { await run(origin, server) } finally { await new Promise((resolve) => server.close(resolve)) }
+  const { server, origin, close } = await startLocalServer(handler)
+  try { await run(origin, server) } finally { await close() }
 }
 
 test('401 is trusted and 403 is untrusted; other statuses are unknown', async () => {

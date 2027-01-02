@@ -5,6 +5,7 @@
  */
 import http from 'node:http'
 import https from 'node:https'
+import { setTimeout as delay } from 'node:timers/promises'
 
 /**
  * @param status - HTTP status from a credential-free `Host: <publicHostname>` request.
@@ -85,19 +86,6 @@ function probeOnce(origin, hostname, timeoutMs, signal) {
   })
 }
 
-function wait(ms, signal) {
-  if (signal?.aborted) return Promise.resolve()
-  return new Promise((resolve) => {
-    const done = () => {
-      clearTimeout(timer)
-      signal?.removeEventListener('abort', done)
-      resolve()
-    }
-    const timer = setTimeout(done, ms)
-    signal?.addEventListener('abort', done, { once: true })
-  })
-}
-
 /**
  * Probe the local DSH listener until it gives a decisive answer or retries run out.
  * @param origin - `webServer.getOrigin()`.
@@ -112,7 +100,7 @@ export async function probeTrustedHost(origin, hostname, { timeoutMs = 2000, ret
     if (signal?.aborted) return { verdict: 'unknown', status }
     const verdict = classifyProbeStatus(status)
     if (verdict !== 'unknown') return { verdict, status }
-    if (attempt < retries) await wait(retryDelayMs, signal)
+    if (attempt < retries) await delay(retryDelayMs, undefined, { signal }).catch(() => {})
   }
   return { verdict: 'unknown', status }
 }

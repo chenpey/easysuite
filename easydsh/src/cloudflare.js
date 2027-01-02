@@ -6,6 +6,7 @@
  * policy, a Cloudflare Tunnel with a published application route, and its
  * CNAME. Secrets stay in memory here; callers own persistence and logging.
  */
+import { setTimeout as sleep } from 'node:timers/promises'
 import { normalizeIssuer } from './jwt.js'
 import { normalizePublicHostname } from './config.js'
 
@@ -16,7 +17,6 @@ const DEFAULT_TIMEOUT_MS = 15_000
 const PROVISION_TIMEOUT_MS = 300_000
 const CLEANUP_TIMEOUT_MS = 180_000
 export const INGRESS_SYNC_TIMEOUT_MS = 180_000
-export const DISPLAY_NAME = 'EasyDSH'
 export const SHARED_TUNNEL_NAME = 'easydsh'
 const PAGE_SIZE = 100
 const MAX_PAGES = 20 // shortcut: 2,000 entries per collection; revisit if accounts grow larger
@@ -240,7 +240,7 @@ export function createCloudflareClient({
             ? Math.min(retryAfter * 1000, 5000)
             : 150 * 2 ** (attempt - 1)
           try {
-            await waitForRetry(waitMs, signal)
+            await sleep(waitMs, undefined, { signal })
           } catch {
             throw abortedError()
           }
@@ -288,17 +288,23 @@ export function createCloudflareClient({
     return email
   }
 
+  async function collectPages(basePath) {
+    const separator = basePath.includes('?') ? '&' : '?'
+    const collected = []
+    for (let page = 1; page <= MAX_PAGES; page += 1) {
+      const payload = await request('GET', `${basePath}${separator}per_page=${PAGE_SIZE}&page=${page}`)
+      const items = Array.isArray(payload.result) ? payload.result : []
+      collected.push(...items)
+      if (!hasNextPage(payload, items.length, page)) break
+    }
+    return collected
+  }
+
   async function resolveZone(hostname) {
     const labels = hostname.split('.')
     for (let index = 0; index < labels.length - 1; index += 1) {
       const candidate = labels.slice(index).join('.')
-      const zones = []
-      for (let page = 1; page <= MAX_PAGES; page += 1) {
-        const payload = await request('GET', `/zones?name=${encodeURIComponent(candidate)}&per_page=${PAGE_SIZE}&page=${page}`)
-        const items = Array.isArray(payload.result) ? payload.result : []
-        zones.push(...items)
-        if (!hasNextPage(payload, items.length, page)) break
-      }
+      const zones = await collectPages(`/zones?name=${encodeURIComponent(candidate)}`)
       const matches = zones.filter((item) => typeof item?.name === 'string'
         && item.name.toLowerCase().replace(/\.$/, '') === candidate)
       if (matches.length === 0) continue
@@ -329,16 +335,8 @@ export function createCloudflareClient({
   }
 
   async function listZones() {
-    const zones = []
-    for (let page = 1; page <= MAX_PAGES; page += 1) {
-      const payload = await request('GET', `/zones?status=active&per_page=${PAGE_SIZE}&page=${page}`)
-      const items = Array.isArray(payload.result) ? payload.result : []
-      for (const zone of items) {
-        if (typeof zone?.name === 'string' && zone.name !== '') zones.push(zone)
-      }
-      if (!hasNextPage(payload, items.length, page)) break
-    }
-    return zones
+    const zones = await collectPages('/zones?status=active')
+    return zones.filter((zone) => typeof zone?.name === 'string' && zone.name !== '')
   }
 
   async function getOrganization(accountId) {
@@ -353,47 +351,20 @@ export function createCloudflareClient({
     return normalizeIssuer(authDomain)
   }
 
-  async function findAccessApplication(accountId, hostname) {
-    for (let page = 1; page <= MAX_PAGES; page += 1) {
-      const payload = await request(
-        'GET',
-        `/accounts/${encodeURIComponent(accountId)}/access/apps?domain=${encodeURIComponent(hostname)}&per_page=${PAGE_SIZE}&page=${page}`,
-      )
-      const apps = Array.isArray(payload.result) ? payload.result : []
-      const found = apps.find((app) => coversHostname(app, hostname))
-      if (found !== undefined) {
-        if (found.type !== 'self_hosted') {
-          throw new CloudflareApiError(
-            `已找到 Access 应用 ${hostname}，但其类型为 ${String(found.type ?? '未知')}，不是 self_hosted。请在 Cloudflare 控制台移除或改名该应用后重试。`,
-            { code: 'access-app-type-mismatch' },
-          )
-        }
-        return found
-      }
-      if (!hasNextPage(payload, apps.length, page)) return undefined
-    }
-    return undefined
-  }
-
   async function listAccessApplications(accountId, hostname) {
+    const apps = await collectPages(
+      `/accounts/${encodeURIComponent(accountId)}/access/apps?domain=${encodeURIComponent(hostname)}`,
+    )
     const found = []
     const seen = new Set()
-    for (let page = 1; page <= MAX_PAGES; page += 1) {
-      const payload = await request(
-        'GET',
-        `/accounts/${encodeURIComponent(accountId)}/access/apps?domain=${encodeURIComponent(hostname)}&per_page=${PAGE_SIZE}&page=${page}`,
-      )
-      const apps = Array.isArray(payload.result) ? payload.result : []
-      for (const app of apps) {
-        if (!targetsHostname(app, hostname)) continue
-        const key = typeof app?.id === 'string' ? `id:${app.id}` : undefined
-        if (key !== undefined) {
-          if (seen.has(key)) continue
-          seen.add(key)
-        }
-        found.push(app)
+    for (const app of apps) {
+      if (!targetsHostname(app, hostname)) continue
+      const key = typeof app?.id === 'string' ? `id:${app.id}` : undefined
+      if (key !== undefined) {
+        if (seen.has(key)) continue
+        seen.add(key)
       }
-      if (!hasNextPage(payload, apps.length, page)) break
+      found.push(app)
     }
     return found
   }
@@ -463,17 +434,9 @@ export function createCloudflareClient({
   }
 
   async function listAccessPolicies(accountId, appId) {
-    const policies = []
-    for (let page = 1; page <= MAX_PAGES; page += 1) {
-      const payload = await request(
-        'GET',
-        `/accounts/${encodeURIComponent(accountId)}/access/apps/${encodeURIComponent(appId)}/policies?per_page=${PAGE_SIZE}&page=${page}`,
-      )
-      const items = Array.isArray(payload.result) ? payload.result : []
-      policies.push(...items)
-      if (!hasNextPage(payload, items.length, page)) break
-    }
-    return policies
+    return collectPages(
+      `/accounts/${encodeURIComponent(accountId)}/access/apps/${encodeURIComponent(appId)}/policies`,
+    )
   }
 
   async function updateAccessPolicy(accountId, appId, policyId, body) {
@@ -552,17 +515,9 @@ export function createCloudflareClient({
   }
 
   async function listDnsRecords(zoneId, hostname) {
-    const records = []
-    for (let page = 1; page <= MAX_PAGES; page += 1) {
-      const payload = await request(
-        'GET',
-        `/zones/${encodeURIComponent(zoneId)}/dns_records?name=${encodeURIComponent(hostname)}&per_page=${PAGE_SIZE}&page=${page}`,
-      )
-      const items = Array.isArray(payload.result) ? payload.result : []
-      records.push(...items)
-      if (!hasNextPage(payload, items.length, page)) break
-    }
-    return records
+    return collectPages(
+      `/zones/${encodeURIComponent(zoneId)}/dns_records?name=${encodeURIComponent(hostname)}`,
+    )
   }
 
   async function createDnsRecord(zoneId, hostname, target) {
@@ -599,7 +554,6 @@ export function createCloudflareClient({
     resolveZone,
     listZones,
     getOrganization,
-    findAccessApplication,
     listAccessApplications,
     getAccessApplication,
     createAccessApplication,
@@ -618,25 +572,6 @@ export function createCloudflareClient({
     patchDnsRecord,
     deleteDnsRecord,
   }
-}
-
-function waitForRetry(ms, signal) {
-  if (signal === undefined) return new Promise((resolve) => setTimeout(resolve, ms))
-  return new Promise((resolve, reject) => {
-    if (signal.aborted) {
-      reject(signal.reason)
-      return
-    }
-    const onAbort = () => {
-      clearTimeout(timer)
-      reject(signal.reason)
-    }
-    const timer = setTimeout(() => {
-      signal.removeEventListener('abort', onAbort)
-      resolve()
-    }, ms)
-    signal.addEventListener('abort', onAbort, { once: true })
-  })
 }
 
 function normalizeHostnameCandidate(value) {
@@ -894,19 +829,22 @@ const PWA_OVERRIDES_READBACK_MISSING = '读回校验未发现全部 PWA 公开�
 const ACCESS_POLICY_VERIFICATION_FAILED =
   '无法在更新 Access 应用后校验 Allow 策略，请立即在 Cloudflare Zero Trust 控制台核对该应用的访问策略。'
 
+function presentPublicOverridePaths(overrides) {
+  const present = new Set()
+  for (const entry of overrides) {
+    if (entry?.behavior === 'public' && typeof entry?.path_pattern === 'string') present.add(entry.path_pattern)
+  }
+  return present
+}
+
 function buildPwaPublicOverrides() {
   return PWA_PUBLIC_OVERRIDE_PATHS.map((path_pattern) => ({ behavior: 'public', path_pattern }))
 }
 
 /** Keep every existing override entry in order and append only the missing PWA paths. */
 function mergePublicOverrides(existingOverrides) {
-  const present = new Set()
-  for (const entry of existingOverrides) {
-    if (entry?.behavior === 'public' && typeof entry?.path_pattern === 'string') present.add(entry.path_pattern)
-  }
-  const missing = PWA_PUBLIC_OVERRIDE_PATHS
-    .filter((path) => !present.has(path))
-    .map((path_pattern) => ({ behavior: 'public', path_pattern }))
+  const present = presentPublicOverridePaths(existingOverrides)
+  const missing = buildPwaPublicOverrides().filter((entry) => !present.has(entry.path_pattern))
   return [...existingOverrides, ...missing]
 }
 
@@ -915,10 +853,7 @@ function hasAllPwaPublicOverrides(app, hostname) {
   if (!Array.isArray(app.destinations) || app.destinations.length !== 1) return false
   const overrides = app.destinations[0]?.overrides
   if (!Array.isArray(overrides)) return false
-  const present = new Set()
-  for (const entry of overrides) {
-    if (entry?.behavior === 'public' && typeof entry?.path_pattern === 'string') present.add(entry.path_pattern)
-  }
+  const present = presentPublicOverridePaths(overrides)
   return PWA_PUBLIC_OVERRIDE_PATHS.every((path) => present.has(path))
 }
 
@@ -1010,23 +945,39 @@ async function resolveSharedTunnel(api, accountId) {
   return tunnel === undefined ? undefined : { name: SHARED_TUNNEL_NAME, tunnel }
 }
 
+function hasIngressPath(rule) {
+  return typeof rule?.path === 'string' && rule.path !== ''
+}
+
+function isIngressHostRule(rule, target) {
+  return typeof rule?.hostname === 'string'
+    && rule.hostname.trim().toLowerCase().replace(/\.$/, '') === target
+    && !hasIngressPath(rule)
+}
+
+function partitionIngress(current, hostname) {
+  const config = current !== null && typeof current === 'object' && !Array.isArray(current) ? current : {}
+  const ingress = Array.isArray(config.ingress) ? config.ingress : []
+  const target = hostname.trim().toLowerCase().replace(/\.$/, '')
+  const isTargetRule = (rule) => isIngressHostRule(rule, target)
+  const isCatchAll = (rule) => (rule?.hostname === undefined || rule?.hostname === null || rule?.hostname === '') && !hasIngressPath(rule)
+  const catchAlls = ingress.filter(isCatchAll)
+  return {
+    config,
+    target,
+    previous: ingress.find(isTargetRule),
+    rest: ingress.filter((rule) => !isTargetRule(rule) && !isCatchAll(rule)),
+    catchAll: catchAlls.length > 0 ? catchAlls[catchAlls.length - 1] : { service: 'http_status:404' },
+  }
+}
+
 /**
  * Merge one published-application rule into an existing tunnel configuration,
  * keeping other hostname rules, path rules and the catch-all rule.
  * @param current - current tunnel `config` value (or undefined).
  */
 export function withPublishedApplication(current, hostname, service) {
-  const config = current !== null && typeof current === 'object' && !Array.isArray(current) ? current : {}
-  const ingress = Array.isArray(config.ingress) ? config.ingress : []
-  const target = hostname.trim().toLowerCase().replace(/\.$/, '')
-  const ruleHostname = (rule) => (typeof rule?.hostname === 'string' ? rule.hostname.trim().toLowerCase().replace(/\.$/, '') : '')
-  const hasPath = (rule) => typeof rule?.path === 'string' && rule.path !== ''
-  const isTargetRule = (rule) => ruleHostname(rule) === target && !hasPath(rule)
-  const isCatchAll = (rule) => (rule?.hostname === undefined || rule?.hostname === null || rule?.hostname === '') && !hasPath(rule)
-  const previous = ingress.find(isTargetRule)
-  const rest = ingress.filter((rule) => !isTargetRule(rule) && !isCatchAll(rule))
-  const catchAlls = ingress.filter(isCatchAll)
-  const catchAll = catchAlls.length > 0 ? catchAlls[catchAlls.length - 1] : { service: 'http_status:404' }
+  const { config, target, previous, rest, catchAll } = partitionIngress(current, hostname)
   const rule = {
     ...(previous !== null && typeof previous === 'object' ? previous : {}),
     hostname: target,
@@ -1049,16 +1000,7 @@ export function withPublishedApplication(current, hostname, service) {
  * keeping every other hostname/path rule and the catch-all rule.
  */
 export function removePublishedApplication(current, hostname) {
-  const config = current !== null && typeof current === 'object' && !Array.isArray(current) ? current : {}
-  const ingress = Array.isArray(config.ingress) ? config.ingress : []
-  const target = hostname.trim().toLowerCase().replace(/\.$/, '')
-  const ruleHostname = (rule) => (typeof rule?.hostname === 'string' ? rule.hostname.trim().toLowerCase().replace(/\.$/, '') : '')
-  const hasPath = (rule) => typeof rule?.path === 'string' && rule.path !== ''
-  const isTargetRule = (rule) => ruleHostname(rule) === target && !hasPath(rule)
-  const isCatchAll = (rule) => (rule?.hostname === undefined || rule?.hostname === null || rule?.hostname === '') && !hasPath(rule)
-  const rest = ingress.filter((rule) => !isTargetRule(rule) && !isCatchAll(rule))
-  const catchAlls = ingress.filter(isCatchAll)
-  const catchAll = catchAlls.length > 0 ? catchAlls[catchAlls.length - 1] : { service: 'http_status:404' }
+  const { config, rest, catchAll } = partitionIngress(current, hostname)
   return { ...config, ingress: [...rest, catchAll] }
 }
 
@@ -1096,9 +1038,7 @@ export async function syncCloudflareIngress({
       budget,
       buildNext: (current) => {
         const ingress = Array.isArray(current?.ingress) ? current.ingress : []
-        const published = ingress.find((rule) => typeof rule?.hostname === 'string'
-          && rule.hostname.trim().toLowerCase().replace(/\.$/, '') === host
-          && !(typeof rule?.path === 'string' && rule.path !== ''))
+        const published = ingress.find((rule) => isIngressHostRule(rule, host))
         if (published?.service === service) return undefined
         return withPublishedApplication(current, host, service)
       },
@@ -1134,206 +1074,206 @@ export async function provisionCloudflare({
   const api = createCloudflareClient({ token: normalizedToken, fetchImpl, apiBase, timeoutMs, displayName, signal: budget.effectiveSignal })
   return withCloudflareQueue(async () => {
     await api.verifyToken()
-  const zone = await api.resolveZone(host)
-  const teamDomain = await api.getOrganization(zone.accountId)
+    const zone = await api.resolveZone(host)
+    const teamDomain = await api.getOrganization(zone.accountId)
 
-  const accessCandidates = await api.listAccessApplications(zone.accountId, host)
-  if (accessCandidates.length > 1) {
-    throw new CloudflareApiError(
-      `检测到多个 Access 应用同时指向主机名 ${host}（${accessCandidates.map((candidate) => String(candidate?.name ?? candidate?.id ?? '未知')).join('、')}）。请先在 Cloudflare 控制台确认并移除多余应用后重试；本次未修改任何 Cloudflare 资源。`,
-      { code: 'access-policy-mismatch' },
-    )
-  }
-  const existingApp = accessCandidates[0]
-  if (existingApp !== undefined && existingApp.type !== 'self_hosted') {
-    throw new CloudflareApiError(
-      `已找到 Access 应用 ${host}，但其类型为 ${String(existingApp.type ?? '未知')}，不是 self_hosted。请在 Cloudflare 控制台移除或改名该应用后重试。`,
-      { code: 'access-app-type-mismatch' },
-    )
-  }
-  const sharedTunnel = await resolveSharedTunnel(api, zone.accountId)
-  const existingTunnel = sharedTunnel?.tunnel
-  const tunnelName = sharedTunnel?.name ?? tunnelNameFor()
-
-  // Check the DNS name before writing anything. A new tunnel's CNAME target is
-  // not known yet, so any existing same-name record is a conflict unless it
-  // already points at the existing tunnel we are about to reuse.
-  const existingTarget = existingTunnel === undefined ? null : `${existingTunnel.id}.cfargotunnel.com`.toLowerCase()
-  const recordsBefore = sameNameRecords(await api.listDnsRecords(zone.zoneId, host), host)
-  assertDnsAvailable(host, recordsBefore, existingTarget)
-
-  let ownerEmail = ''
-  let app = existingApp
-  let rules = initialRules
-  if (rules.length === 0) {
-    ownerEmail = await api.currentUserEmail()
-    rules = [{ email: { email: ownerEmail } }]
-  }
-  let accessPoliciesUnchanged = false
-  let accessPoliciesUpdated = false
-  let accessAppManaged = false
-  let accessPublicOverridesStatus
-  let accessPublicOverridesError
-  const setOverridesStatus = (readback) => {
-    accessPublicOverridesStatus = readback.status
-    accessPublicOverridesError = readback.error
-  }
-  if (app === undefined) {
-    let fallbackError
-    try {
-      app = await api.createAccessApplication(zone.accountId, host, rules, { publicOverrides: true })
-    } catch (error) {
-      // Only a plan/API-version rejection of the overrides payload falls back to
-      // the traditional POST; permission, 5xx, timeout and network errors abort.
-      if (!(error instanceof CloudflareApiError) || (error.status !== 400 && error.status !== 422)) throw error
-      fallbackError = error
-      app = await api.createAccessApplication(zone.accountId, host, rules, { publicOverrides: false })
-    }
-    accessAppManaged = true
-    if (fallbackError === undefined) {
-      if (typeof app.id !== 'string' || app.id === '') {
-        throw new CloudflareApiError(`Cloudflare 创建 Access 应用 ${host} 后没有返回应用 ID。`, { code: 'invalid-response' })
-      }
-      const expectedPolicy = { name: `${displayName} allow`, decision: 'allow', include: rules, precedence: 1 }
-      await verifyAndRecoverAllowPolicy(api, zone.accountId, app.id, expectedPolicy, rules, displayName)
-      setOverridesStatus(await readBackPublicOverrides(api, zone.accountId, app.id, host))
-    } else {
-      accessPublicOverridesStatus = 'failed'
-      accessPublicOverridesError = errorText(fallbackError)
-    }
-  } else {
-    if (typeof app.id !== 'string' || app.id === '') {
-      throw new CloudflareApiError(`已找到 Access 应用 ${host}，但 Cloudflare 没有返回应用 ID。`, { code: 'invalid-response' })
-    }
-    const destinationCheck = checkSingleHostDestination(app, host)
-    const policies = await api.listAccessPolicies(zone.accountId, app.id)
-    const managedPrefix = resolveManagedAccessPrefix(app, host, policies, recordedAccessAppId)
-    const managedPolicy = managedPrefix !== undefined
-      && policies.length === 1
-      && isManagedAccessPolicy(policies[0], managedPrefix)
-    accessAppManaged = destinationCheck === 'ok'
-      && (recordedAccessAppId !== '' ? app.id === recordedAccessAppId : managedPolicy)
-    if (policies.length === 1
-      && policies[0]?.decision === 'allow'
-      && isEmptyOrAbsentList(policies[0]?.exclude)
-      && isEmptyOrAbsentList(policies[0]?.require)
-      && accessRulesEqual(policies[0]?.include, rules)) {
-      accessPoliciesUnchanged = true
-    } else if (destinationCheck === 'ok' && managedPolicy) {
-      await api.updateAccessPolicy(zone.accountId, app.id, policies[0].id, {
-        name: policies[0].name,
-        decision: 'allow',
-        include: rules,
-        ...(Number.isInteger(policies[0].precedence) ? { precedence: policies[0].precedence } : {}),
-      })
-      accessPoliciesUpdated = true
-    } else {
+    const accessCandidates = await api.listAccessApplications(zone.accountId, host)
+    if (accessCandidates.length > 1) {
       throw new CloudflareApiError(
-        `已找到 Access 应用 ${host}，但其访问策略与当前 allowedIdentities 不一致，或不是 EasyDSH 管理的简易单主机 Allow 策略${destinationCheck === 'ok' ? '' : `（destination 校验：${destinationCheck}）`}。请在 Cloudflare 控制台对齐策略，或清空本地 allowedIdentities 后重试；本次未修改 Tunnel/DNS。`,
+        `检测到多个 Access 应用同时指向主机名 ${host}（${accessCandidates.map((candidate) => String(candidate?.name ?? candidate?.id ?? '未知')).join('、')}）。请先在 Cloudflare 控制台确认并移除多余应用后重试；本次未修改任何 Cloudflare 资源。`,
         { code: 'access-policy-mismatch' },
       )
     }
-    if (accessAppManaged === true && managedPolicy) {
-      const expectedPolicy = {
-        name: policies[0].name,
-        decision: 'allow',
-        include: rules,
-        precedence: Number.isInteger(policies[0].precedence) ? policies[0].precedence : 1,
-      }
-      let currentApp
-      let readError
+    const existingApp = accessCandidates[0]
+    if (existingApp !== undefined && existingApp.type !== 'self_hosted') {
+      throw new CloudflareApiError(
+        `已找到 Access 应用 ${host}，但其类型为 ${String(existingApp.type ?? '未知')}，不是 self_hosted。请在 Cloudflare 控制台移除或改名该应用后重试。`,
+        { code: 'access-app-type-mismatch' },
+      )
+    }
+    const sharedTunnel = await resolveSharedTunnel(api, zone.accountId)
+    const existingTunnel = sharedTunnel?.tunnel
+    const tunnelName = sharedTunnel?.name ?? tunnelNameFor()
+
+    // Check the DNS name before writing anything. A new tunnel's CNAME target is
+    // not known yet, so any existing same-name record is a conflict unless it
+    // already points at the existing tunnel we are about to reuse.
+    const existingTarget = existingTunnel === undefined ? null : `${existingTunnel.id}.cfargotunnel.com`.toLowerCase()
+    const recordsBefore = sameNameRecords(await api.listDnsRecords(zone.zoneId, host), host)
+    assertDnsAvailable(host, recordsBefore, existingTarget)
+
+    let ownerEmail = ''
+    let app = existingApp
+    let rules = initialRules
+    if (rules.length === 0) {
+      ownerEmail = await api.currentUserEmail()
+      rules = [{ email: { email: ownerEmail } }]
+    }
+    let accessPoliciesUnchanged = false
+    let accessPoliciesUpdated = false
+    let accessAppManaged = false
+    let accessPublicOverridesStatus
+    let accessPublicOverridesError
+    const setOverridesStatus = (readback) => {
+      accessPublicOverridesStatus = readback.status
+      accessPublicOverridesError = readback.error
+    }
+    if (app === undefined) {
+      let fallbackError
       try {
-        currentApp = await api.getAccessApplication(zone.accountId, app.id)
+        app = await api.createAccessApplication(zone.accountId, host, rules, { publicOverrides: true })
       } catch (error) {
-        if (error instanceof CloudflareApiError && error.code === 'aborted') throw error
-        readError = error
+        // Only a plan/API-version rejection of the overrides payload falls back to
+        // the traditional POST; permission, 5xx, timeout and network errors abort.
+        if (!(error instanceof CloudflareApiError) || (error.status !== 400 && error.status !== 422)) throw error
+        fallbackError = error
+        app = await api.createAccessApplication(zone.accountId, host, rules, { publicOverrides: false })
       }
-      if (readError !== undefined) {
-        accessPublicOverridesStatus = 'failed'
-        accessPublicOverridesError = errorText(readError)
-      } else if (checkSingleHostDestination(currentApp, host) !== 'ok') {
-        accessPublicOverridesStatus = 'failed'
-        accessPublicOverridesError = PWA_OVERRIDES_READBACK_MISSING
-      } else if (hasAllPwaPublicOverrides(currentApp, host)) {
-        accessPublicOverridesStatus = 'unchanged'
+      accessAppManaged = true
+      if (fallbackError === undefined) {
+        if (typeof app.id !== 'string' || app.id === '') {
+          throw new CloudflareApiError(`Cloudflare 创建 Access 应用 ${host} 后没有返回应用 ID。`, { code: 'invalid-response' })
+        }
+        const expectedPolicy = { name: `${displayName} allow`, decision: 'allow', include: rules, precedence: 1 }
+        await verifyAndRecoverAllowPolicy(api, zone.accountId, app.id, expectedPolicy, rules, displayName)
+        setOverridesStatus(await readBackPublicOverrides(api, zone.accountId, app.id, host))
       } else {
-        let putError
-        try {
-          await api.updateAccessApplication(zone.accountId, app.id, buildAccessAppPutBody(currentApp, host, displayName, expectedPolicy))
-        } catch (error) {
-          if (error instanceof CloudflareApiError && error.code === 'aborted') throw error
-          putError = error
-        }
-        await verifyAndRecoverAllowPolicy(api, zone.accountId, app.id, expectedPolicy, rules, managedPrefix)
-        if (putError !== undefined) {
-          accessPublicOverridesStatus = 'failed'
-          accessPublicOverridesError = errorText(putError)
-        } else {
-          setOverridesStatus(await readBackPublicOverrides(api, zone.accountId, app.id, host))
-        }
+        accessPublicOverridesStatus = 'failed'
+        accessPublicOverridesError = errorText(fallbackError)
       }
     } else {
-      accessPublicOverridesStatus = 'skipped'
+      if (typeof app.id !== 'string' || app.id === '') {
+        throw new CloudflareApiError(`已找到 Access 应用 ${host}，但 Cloudflare 没有返回应用 ID。`, { code: 'invalid-response' })
+      }
+      const destinationCheck = checkSingleHostDestination(app, host)
+      const policies = await api.listAccessPolicies(zone.accountId, app.id)
+      const managedPrefix = resolveManagedAccessPrefix(app, host, policies, recordedAccessAppId)
+      const managedPolicy = managedPrefix !== undefined
+        && policies.length === 1
+        && isManagedAccessPolicy(policies[0], managedPrefix)
+      accessAppManaged = destinationCheck === 'ok'
+        && (recordedAccessAppId !== '' ? app.id === recordedAccessAppId : managedPolicy)
+      if (policies.length === 1
+        && policies[0]?.decision === 'allow'
+        && isEmptyOrAbsentList(policies[0]?.exclude)
+        && isEmptyOrAbsentList(policies[0]?.require)
+        && accessRulesEqual(policies[0]?.include, rules)) {
+        accessPoliciesUnchanged = true
+      } else if (destinationCheck === 'ok' && managedPolicy) {
+        await api.updateAccessPolicy(zone.accountId, app.id, policies[0].id, {
+          name: policies[0].name,
+          decision: 'allow',
+          include: rules,
+          ...(Number.isInteger(policies[0].precedence) ? { precedence: policies[0].precedence } : {}),
+        })
+        accessPoliciesUpdated = true
+      } else {
+        throw new CloudflareApiError(
+          `已找到 Access 应用 ${host}，但其访问策略与当前 allowedIdentities 不一致，或不是 EasyDSH 管理的简易单主机 Allow 策略${destinationCheck === 'ok' ? '' : `（destination 校验：${destinationCheck}）`}。请在 Cloudflare 控制台对齐策略，或清空本地 allowedIdentities 后重试；本次未修改 Tunnel/DNS。`,
+          { code: 'access-policy-mismatch' },
+        )
+      }
+      if (accessAppManaged === true && managedPolicy) {
+        const expectedPolicy = {
+          name: policies[0].name,
+          decision: 'allow',
+          include: rules,
+          precedence: Number.isInteger(policies[0].precedence) ? policies[0].precedence : 1,
+        }
+        let currentApp
+        let readError
+        try {
+          currentApp = await api.getAccessApplication(zone.accountId, app.id)
+        } catch (error) {
+          if (error instanceof CloudflareApiError && error.code === 'aborted') throw error
+          readError = error
+        }
+        if (readError !== undefined) {
+          accessPublicOverridesStatus = 'failed'
+          accessPublicOverridesError = errorText(readError)
+        } else if (checkSingleHostDestination(currentApp, host) !== 'ok') {
+          accessPublicOverridesStatus = 'failed'
+          accessPublicOverridesError = PWA_OVERRIDES_READBACK_MISSING
+        } else if (hasAllPwaPublicOverrides(currentApp, host)) {
+          accessPublicOverridesStatus = 'unchanged'
+        } else {
+          let putError
+          try {
+            await api.updateAccessApplication(zone.accountId, app.id, buildAccessAppPutBody(currentApp, host, displayName, expectedPolicy))
+          } catch (error) {
+            if (error instanceof CloudflareApiError && error.code === 'aborted') throw error
+            putError = error
+          }
+          await verifyAndRecoverAllowPolicy(api, zone.accountId, app.id, expectedPolicy, rules, managedPrefix)
+          if (putError !== undefined) {
+            accessPublicOverridesStatus = 'failed'
+            accessPublicOverridesError = errorText(putError)
+          } else {
+            setOverridesStatus(await readBackPublicOverrides(api, zone.accountId, app.id, host))
+          }
+        }
+      } else {
+        accessPublicOverridesStatus = 'skipped'
+      }
     }
-  }
-  if (typeof app.aud !== 'string' || app.aud === '') {
-    throw new CloudflareApiError(`已找到 Access 应用 ${host}，但 Cloudflare 没有返回 AUD。`, { code: 'invalid-response' })
-  }
-
-  let tunnel = existingTunnel
-  if (tunnel === undefined) {
-    tunnel = await api.createTunnel(zone.accountId, tunnelName)
-  }
-  const tunnelToken = await api.getTunnelToken(zone.accountId, tunnel.id)
-  const target = `${tunnel.id}.cfargotunnel.com`
-
-  await updateTunnelConfiguration({
-    api,
-    accountId: zone.accountId,
-    tunnelId: tunnel.id,
-    budget,
-    buildNext: (currentConfig) => withPublishedApplication(currentConfig, host, service),
-  })
-
-  // Re-read immediately before the DNS write so the ingress PUT does not sit
-  // inside the final check-to-write window.
-  const records = sameNameRecords(await api.listDnsRecords(zone.zoneId, host), host)
-  assertDnsAvailable(host, records, target.toLowerCase())
-
-  let createdDns = false
-  let updatedDns = false
-  if (records.length === 1) {
-    const record = records[0]
-    if (record.proxied !== true) {
-      await api.patchDnsRecord(zone.zoneId, record.id, { proxied: true })
-      updatedDns = true
+    if (typeof app.aud !== 'string' || app.aud === '') {
+      throw new CloudflareApiError(`已找到 Access 应用 ${host}，但 Cloudflare 没有返回 AUD。`, { code: 'invalid-response' })
     }
-  } else {
-    await api.createDnsRecord(zone.zoneId, host, target)
-    createdDns = true
-  }
 
-  return {
-    publicHostname: host,
-    teamDomain,
-    audience: app.aud,
-    accessAppManaged,
-    tunnelToken,
-    tunnelId: tunnel.id,
-    tunnelName,
-    accessAppId: app.id,
-    dnsTarget: target,
-    accessAppCreated: existingApp === undefined,
-    accessAppReused: existingApp !== undefined,
-    accessPoliciesUnchanged,
-    accessPoliciesUpdated,
-    accessPublicOverridesStatus,
-    accessPublicOverridesError,
-    tunnelCreated: existingTunnel === undefined,
-    dnsRecordCreated: createdDns,
-    dnsRecordUpdated: updatedDns,
-    ownerEmail: ownerEmail === '' ? undefined : ownerEmail,
-  }
+    let tunnel = existingTunnel
+    if (tunnel === undefined) {
+      tunnel = await api.createTunnel(zone.accountId, tunnelName)
+    }
+    const tunnelToken = await api.getTunnelToken(zone.accountId, tunnel.id)
+    const target = `${tunnel.id}.cfargotunnel.com`
+
+    await updateTunnelConfiguration({
+      api,
+      accountId: zone.accountId,
+      tunnelId: tunnel.id,
+      budget,
+      buildNext: (currentConfig) => withPublishedApplication(currentConfig, host, service),
+    })
+
+    // Re-read immediately before the DNS write so the ingress PUT does not sit
+    // inside the final check-to-write window.
+    const records = sameNameRecords(await api.listDnsRecords(zone.zoneId, host), host)
+    assertDnsAvailable(host, records, target.toLowerCase())
+
+    let createdDns = false
+    let updatedDns = false
+    if (records.length === 1) {
+      const record = records[0]
+      if (record.proxied !== true) {
+        await api.patchDnsRecord(zone.zoneId, record.id, { proxied: true })
+        updatedDns = true
+      }
+    } else {
+      await api.createDnsRecord(zone.zoneId, host, target)
+      createdDns = true
+    }
+
+    return {
+      publicHostname: host,
+      teamDomain,
+      audience: app.aud,
+      accessAppManaged,
+      tunnelToken,
+      tunnelId: tunnel.id,
+      tunnelName,
+      accessAppId: app.id,
+      dnsTarget: target,
+      accessAppCreated: existingApp === undefined,
+      accessAppReused: existingApp !== undefined,
+      accessPoliciesUnchanged,
+      accessPoliciesUpdated,
+      accessPublicOverridesStatus,
+      accessPublicOverridesError,
+      tunnelCreated: existingTunnel === undefined,
+      dnsRecordCreated: createdDns,
+      dnsRecordUpdated: updatedDns,
+      ownerEmail: ownerEmail === '' ? undefined : ownerEmail,
+    }
   })
 }
 
@@ -1352,7 +1292,6 @@ export async function cleanupCloudflare({
   token,
   hostname,
   managedAccessAppId = '',
-  displayName = 'EasyDSH',
   fetchImpl = globalThis.fetch,
   apiBase = DEFAULT_CLOUDFLARE_API_BASE,
   timeoutMs = DEFAULT_TIMEOUT_MS,
@@ -1381,138 +1320,135 @@ export async function cleanupCloudflare({
       }
     }
 
-  let zone
-  try {
-    zone = await api.resolveZone(host)
-  } catch (error) {
-    if (error instanceof CloudflareApiError && error.code === 'aborted') throw error
-    result.errors.push(`解析 Zone 失败：${errorText(error)}`)
-    throwIfPreMutationAborted()
-    return result
-  }
-
-  let tunnel
-  try {
-    tunnel = (await resolveSharedTunnel(api, zone.accountId))?.tunnel
-  } catch (error) {
-    if (error instanceof CloudflareApiError && error.code === 'aborted') throw error
-    result.errors.push(`查找共享 Tunnel 失败：${errorText(error)}`)
-    throwIfPreMutationAborted()
-    return result
-  }
-
-  if (tunnel !== undefined) {
+    let zone
     try {
-      const status = await updateTunnelConfiguration({
-        api,
-        accountId: zone.accountId,
-        tunnelId: tunnel.id,
-        budget,
-        buildNext: (current) => {
-          const ingress = Array.isArray(current?.ingress) ? current.ingress : []
-          const hasTarget = ingress.some((rule) => typeof rule?.hostname === 'string'
-            && rule.hostname.trim().toLowerCase().replace(/\.$/, '') === host
-            && !(typeof rule?.path === 'string' && rule.path !== ''))
-          if (!hasTarget) return undefined
-          return removePublishedApplication(current, host)
-        },
-        onBeforeWrite: () => { result.cloudMutationStarted = true },
-      })
-      result.ingressRemoved = status === 'updated'
+      zone = await api.resolveZone(host)
     } catch (error) {
-      rethrowEarlyAbort(error)
-      result.errors.push(`移除 ingress 规则失败：${errorText(error)}`)
+      if (error instanceof CloudflareApiError && error.code === 'aborted') throw error
+      result.errors.push(`解析 Zone 失败：${errorText(error)}`)
+      throwIfPreMutationAborted()
+      return result
     }
 
+    let tunnel
     try {
-      const target = `${tunnel.id}.cfargotunnel.com`.toLowerCase()
-      const records = sameNameRecords(await api.listDnsRecords(zone.zoneId, host), host)
-      const matching = records.filter((record) => record?.type === 'CNAME'
-        && typeof record?.content === 'string'
-        && record.content.toLowerCase().replace(/\.$/, '') === target)
-      for (const record of matching) {
-        try {
-          result.cloudMutationStarted = true
-          await api.deleteDnsRecord(zone.zoneId, record.id)
-          result.dnsRecordsDeleted += 1
-        } catch (error) {
-          if (isNotFound(error)) result.dnsRecordsDeleted += 1
-          else {
-            rethrowEarlyAbort(error)
-            result.errors.push(`删除 DNS 记录 ${record.name ?? host} 失败：${errorText(error)}`)
-          }
-        }
+      tunnel = (await resolveSharedTunnel(api, zone.accountId))?.tunnel
+    } catch (error) {
+      if (error instanceof CloudflareApiError && error.code === 'aborted') throw error
+      result.errors.push(`查找共享 Tunnel 失败：${errorText(error)}`)
+      throwIfPreMutationAborted()
+      return result
+    }
+
+    if (tunnel !== undefined) {
+      try {
+        const status = await updateTunnelConfiguration({
+          api,
+          accountId: zone.accountId,
+          tunnelId: tunnel.id,
+          budget,
+          buildNext: (current) => {
+            const ingress = Array.isArray(current?.ingress) ? current.ingress : []
+            if (!ingress.some((rule) => isIngressHostRule(rule, host))) return undefined
+            return removePublishedApplication(current, host)
+          },
+          onBeforeWrite: () => { result.cloudMutationStarted = true },
+        })
+        result.ingressRemoved = status === 'updated'
+      } catch (error) {
+        rethrowEarlyAbort(error)
+        result.errors.push(`移除 ingress 规则失败：${errorText(error)}`)
       }
-    } catch (error) {
-      rethrowEarlyAbort(error)
-      result.errors.push(`读取 DNS 记录失败：${errorText(error)}`)
-    }
-  } else {
-    try {
-      const records = sameNameRecords(await api.listDnsRecords(zone.zoneId, host), host)
-      if (records.length > 0) {
-        result.errors.push(`共享 Tunnel 不存在，但 DNS 记录 ${host} 仍存在 ${records.length} 条同名记录，无法确认移除DNS；请先在 Cloudflare 控制台核对后重试。`)
-      }
-    } catch (error) {
-      rethrowEarlyAbort(error)
-      result.errors.push(`共享 Tunnel 不存在，读取同名 DNS 记录失败，无法确认移除DNS：${errorText(error)}`)
-    }
-  }
 
-  try {
-    const apps = await api.listAccessApplications(zone.accountId, host)
-    if (apps.length > 1) {
-      result.accessAppSkipped = 'ambiguous-destinations'
-    } else if (apps.length === 1) {
-      const app = apps[0]
-      if (app?.type !== 'self_hosted') {
-        result.accessAppSkipped = 'not-managed'
-      } else {
-        // Only a single-host destination is ever deleted. Shared/multi-host/sub-path/
-        // malformed applications are skipped even when managedAccessAppId matches.
-        const destinationCheck = checkSingleHostDestination(app, host)
-        if (destinationCheck !== 'ok') {
-          result.accessAppSkipped = destinationCheck
-        } else {
-          let owned = false
-          let checked = true
-          if (recordedAccessAppId !== '') {
-            owned = app.id === recordedAccessAppId
-          } else if (typeof app.id === 'string' && app.id !== '' && isManagedAccessAppSignature(app, host)) {
-            try {
-              const policies = await api.listAccessPolicies(zone.accountId, app.id)
-              const managedPrefix = resolveManagedAccessPrefix(app, host, policies, '')
-              owned = managedPrefix !== undefined
-                && policies.length === 1
-                && isManagedAccessPolicy(policies[0], managedPrefix)
-            } catch (error) {
+      try {
+        const target = `${tunnel.id}.cfargotunnel.com`.toLowerCase()
+        const records = sameNameRecords(await api.listDnsRecords(zone.zoneId, host), host)
+        const matching = records.filter((record) => record?.type === 'CNAME'
+          && typeof record?.content === 'string'
+          && record.content.toLowerCase().replace(/\.$/, '') === target)
+        for (const record of matching) {
+          try {
+            result.cloudMutationStarted = true
+            await api.deleteDnsRecord(zone.zoneId, record.id)
+            result.dnsRecordsDeleted += 1
+          } catch (error) {
+            if (isNotFound(error)) result.dnsRecordsDeleted += 1
+            else {
               rethrowEarlyAbort(error)
-              checked = false
-              result.errors.push(`读取 Access 应用策略失败：${errorText(error)}`)
+              result.errors.push(`删除 DNS 记录 ${record.name ?? host} 失败：${errorText(error)}`)
             }
           }
-          if (!owned) {
-            result.accessAppSkipped = checked ? 'not-managed' : 'not-managed-or-ambiguous'
+        }
+      } catch (error) {
+        rethrowEarlyAbort(error)
+        result.errors.push(`读取 DNS 记录失败：${errorText(error)}`)
+      }
+    } else {
+      try {
+        const records = sameNameRecords(await api.listDnsRecords(zone.zoneId, host), host)
+        if (records.length > 0) {
+          result.errors.push(`共享 Tunnel 不存在，但 DNS 记录 ${host} 仍存在 ${records.length} 条同名记录，无法确认移除DNS；请先在 Cloudflare 控制台核对后重试。`)
+        }
+      } catch (error) {
+        rethrowEarlyAbort(error)
+        result.errors.push(`共享 Tunnel 不存在，读取同名 DNS 记录失败，无法确认移除DNS：${errorText(error)}`)
+      }
+    }
+
+    try {
+      const apps = await api.listAccessApplications(zone.accountId, host)
+      if (apps.length > 1) {
+        result.accessAppSkipped = 'ambiguous-destinations'
+      } else if (apps.length === 1) {
+        const app = apps[0]
+        if (app?.type !== 'self_hosted') {
+          result.accessAppSkipped = 'not-managed'
+        } else {
+          // Only a single-host destination is ever deleted. Shared/multi-host/sub-path/
+          // malformed applications are skipped even when managedAccessAppId matches.
+          const destinationCheck = checkSingleHostDestination(app, host)
+          if (destinationCheck !== 'ok') {
+            result.accessAppSkipped = destinationCheck
           } else {
-            try {
-              result.cloudMutationStarted = true
-              await api.deleteAccessApplication(zone.accountId, app.id)
-              result.accessAppDeleted = true
-            } catch (error) {
-              if (isNotFound(error)) result.accessAppDeleted = true
-              else result.errors.push(`删除 Access 应用失败：${errorText(error)}`)
+            let owned = false
+            let checked = true
+            if (recordedAccessAppId !== '') {
+              owned = app.id === recordedAccessAppId
+            } else if (typeof app.id === 'string' && app.id !== '' && isManagedAccessAppSignature(app, host)) {
+              try {
+                const policies = await api.listAccessPolicies(zone.accountId, app.id)
+                const managedPrefix = resolveManagedAccessPrefix(app, host, policies, '')
+                owned = managedPrefix !== undefined
+                  && policies.length === 1
+                  && isManagedAccessPolicy(policies[0], managedPrefix)
+              } catch (error) {
+                rethrowEarlyAbort(error)
+                checked = false
+                result.errors.push(`读取 Access 应用策略失败：${errorText(error)}`)
+              }
+            }
+            if (!owned) {
+              result.accessAppSkipped = checked ? 'not-managed' : 'not-managed-or-ambiguous'
+            } else {
+              try {
+                result.cloudMutationStarted = true
+                await api.deleteAccessApplication(zone.accountId, app.id)
+                result.accessAppDeleted = true
+              } catch (error) {
+                if (isNotFound(error)) result.accessAppDeleted = true
+                else result.errors.push(`删除 Access 应用失败：${errorText(error)}`)
+              }
             }
           }
         }
       }
+    } catch (error) {
+      rethrowEarlyAbort(error)
+      result.errors.push(`查找 Access 应用失败：${errorText(error)}`)
     }
-  } catch (error) {
-    rethrowEarlyAbort(error)
-    result.errors.push(`查找 Access 应用失败：${errorText(error)}`)
-  }
 
-  throwIfPreMutationAborted()
-  return result
+    throwIfPreMutationAborted()
+    return result
   })
 }
 

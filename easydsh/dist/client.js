@@ -440,6 +440,56 @@ ${UPDATE_CSS}
       return typeof window.confirm === 'function' && window.confirm(message) === true
     }
 
+    async function readJson(res) {
+      try {
+        return await res.json()
+      } catch {
+        return null
+      }
+    }
+
+    function getJson(url, signal) {
+      return fetch(url, { method: 'GET', credentials: 'same-origin', cache: 'no-store', headers: { accept: 'application/json' }, signal })
+    }
+
+    function postJson(url, body, signal) {
+      const init = {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: body === undefined
+          ? { accept: 'application/json' }
+          : { 'content-type': 'application/json', accept: 'application/json' },
+      }
+      if (body !== undefined) init.body = JSON.stringify(body)
+      if (signal !== undefined) init.signal = signal
+      return fetch(url, init)
+    }
+
+    function assertPushOk(res, data) {
+      if (!res.ok || !isRecord(data) || data.ok !== true) {
+        throw new Error(isRecord(data) && typeof data.error === 'string' ? data.error : `HTTP ${res.status}`)
+      }
+    }
+
+    function cancelPair(controllerRef, timerRef) {
+      const controller = controllerRef.current
+      controllerRef.current = null
+      if (controller !== null && typeof controller.abort === 'function') controller.abort()
+      const timer = timerRef.current
+      timerRef.current = null
+      if (timer !== null) window.clearTimeout(timer)
+    }
+
+    function renderNotice(entry) {
+      if (!entry) return null
+      const isError = entry.kind === 'error'
+      return h('p', {
+        className: `cfr-notice ${isError ? 'cfr-notice-error' : 'cfr-notice-ok'}`,
+        role: isError ? 'alert' : 'status',
+        'aria-live': isError ? 'assertive' : 'polite',
+      }, entry.text)
+    }
+
     // ---- Web Push browser helpers (every browser global is feature-detected) ----
 
     const B64URL_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
@@ -578,19 +628,8 @@ ${UPDATE_CSS}
     }
 
     async function fetchPushStatus(signal) {
-      const res = await fetch(PUSH_STATUS_API, {
-        method: 'GET',
-        credentials: 'same-origin',
-        cache: 'no-store',
-        headers: { accept: 'application/json' },
-        signal,
-      })
-      let data = null
-      try {
-        data = await res.json()
-      } catch {
-        data = null
-      }
+      const res = await getJson(PUSH_STATUS_API, signal)
+      const data = await readJson(res)
       return { data, status: res.status, ok: res.ok === true }
     }
 
@@ -643,18 +682,8 @@ ${UPDATE_CSS}
             const json = typeof subscription.toJSON === 'function'
               ? subscription.toJSON()
               : { endpoint, keys: {} }
-            const res = await fetch(PUSH_SUBSCRIBE_API, {
-              method: 'POST',
-              credentials: 'same-origin',
-              headers: { 'content-type': 'application/json', accept: 'application/json' },
-              body: JSON.stringify({ subscription: json, locale: detectPushLocale() }),
-            })
-            let data = null
-            try {
-              data = await res.json()
-            } catch {
-              data = null
-            }
+            const res = await postJson(PUSH_SUBSCRIBE_API, { subscription: json, locale: detectPushLocale() })
+            const data = await readJson(res)
             if (res.ok && isRecord(data) && data.ok === true) {
               storageSet(PUSH_LAST_ENDPOINT_KEY, endpoint)
               storageRemove(PUSH_LOST_KEY)
@@ -676,31 +705,16 @@ ${UPDATE_CSS}
     }
 
     async function fetchConfig(signal) {
-      const res = await fetch(API, {
-        method: 'GET',
-        credentials: 'same-origin',
-        cache: 'no-store',
-        headers: { accept: 'application/json' },
-        signal,
-      })
-      let data = null
-      try {
-        data = await res.json()
-      } catch {
-        data = null
-      }
+      const res = await getJson(API, signal)
+      const data = await readJson(res)
       return { data, status: res.status }
     }
 
     function Field(props) {
       return h('div', { className: 'cfr-field' },
-        props.label === undefined
-          ? null
-          : props.htmlFor !== undefined
-            ? h('label', { className: 'cfr-label', htmlFor: props.htmlFor }, props.label)
-            : h('span', { className: 'cfr-label' }, props.label),
+        h('label', { className: 'cfr-label', htmlFor: props.htmlFor }, props.label),
         props.children,
-        props.hint === undefined ? null : h('p', { className: 'cfr-hint', id: props.hintId }, props.hint),
+        h('p', { className: 'cfr-hint', id: props.hintId }, props.hint),
       )
     }
 
@@ -743,21 +757,9 @@ ${UPDATE_CSS}
     // update reminder must never surface as an error banner.
     async function fetchUpdateFrame(url, signal) {
       try {
-        const res = await fetch(url, {
-          method: 'GET',
-          credentials: 'same-origin',
-          cache: 'no-store',
-          headers: { accept: 'application/json' },
-          signal,
-        })
+        const res = await getJson(url, signal)
         if (res?.ok !== true) return null
-        let data = null
-        try {
-          data = await res.json()
-        } catch {
-          data = null
-        }
-        return updateFrameFrom(data)
+        return updateFrameFrom(await readJson(res))
       } catch {
         return null
       }
@@ -895,20 +897,9 @@ ${UPDATE_CSS}
         const controller = new AbortController()
         listController.current = controller
         try {
-          const res = await fetch(PLUGINS_API, {
-            method: 'GET',
-            credentials: 'same-origin',
-            cache: 'no-store',
-            headers: { accept: 'application/json' },
-            signal: controller.signal,
-          })
+          const res = await getJson(PLUGINS_API, controller.signal)
           if (listSeq.current !== seq || res?.ok !== true) return
-          let data = null
-          try {
-            data = await res.json()
-          } catch {
-            data = null
-          }
+          const data = await readJson(res)
           if (listSeq.current !== seq) return
           const next = ownedPluginsFrom(data)
           if (next === null) return
@@ -980,34 +971,19 @@ ${UPDATE_CSS}
 
       const invalidateGet = useCallback(() => {
         activeTicket.current = 0
-        const controller = getController.current
-        getController.current = null
-        if (controller !== null && typeof controller.abort === 'function') controller.abort()
-        const timer = getTimer.current
-        getTimer.current = null
-        if (timer !== null) window.clearTimeout(timer)
+        cancelPair(getController, getTimer)
       }, [])
 
       const cancelUpdate = useCallback(() => {
         activeUpdate.current = 0
-        const controller = updateController.current
-        updateController.current = null
-        if (controller !== null && typeof controller.abort === 'function') controller.abort()
-        const timer = updateTimer.current
-        updateTimer.current = null
-        if (timer !== null) window.clearTimeout(timer)
+        cancelPair(updateController, updateTimer)
         setUpdatePhase('')
         setRowUpdate(null)
       }, [])
 
       const cancelWrites = useCallback(() => {
         activeWrite.current = 0
-        const controller = writeController.current
-        writeController.current = null
-        if (controller !== null && typeof controller.abort === 'function') controller.abort()
-        const timer = writeTimer.current
-        writeTimer.current = null
-        if (timer !== null) window.clearTimeout(timer)
+        cancelPair(writeController, writeTimer)
         cancelUpdate()
         actionLock.current = false
         setDisabling(false)
@@ -1087,14 +1063,12 @@ ${UPDATE_CSS}
       }
 
       const applyServer = useCallback((data) => {
-        if (!validServerData(data)) return false
         setServer(data)
         const allowedIdentities = [...data.config.allowedIdentities]
         setForm({ ...data.config, allowedIdentities })
         setIdentitiesText(allowedIdentities.join('\n'))
         setClockSkewText(String(data.config.clockSkewSeconds ?? 30))
         setPhase('ready')
-        return true
       }, [])
 
       const loadPushStatus = useCallback(async () => {
@@ -1202,7 +1176,7 @@ ${UPDATE_CSS}
         try {
           const { data } = await fetchConfig(signal)
           if (!isCurrentGet(ticket)) return
-          if (writeSeqGuard !== undefined && !isCurrentWrite(writeSeqGuard)) return
+          if (!isCurrentWrite(writeSeqGuard)) return
           if (!validServerData(data)) return
           // Keep typed token inputs: a partial write may have rolled them back.
           applyServer(data)
@@ -1242,13 +1216,7 @@ ${UPDATE_CSS}
       const patchForm = (field, value) => {
         setForm((prev) => ({ ...prev, [field]: value }))
       }
-      const noticeNode = notice === null
-        ? null
-        : h('p', {
-          className: `cfr-notice ${notice.kind === 'error' ? 'cfr-notice-error' : 'cfr-notice-ok'}`,
-          role: notice.kind === 'error' ? 'alert' : 'status',
-          'aria-live': notice.kind === 'error' ? 'assertive' : 'polite',
-        }, notice.text)
+      const noticeNode = renderNotice(notice)
 
       const submit = async (body, { setBusy, successText }) => {
         if (actionLock.current) return
@@ -1256,19 +1224,8 @@ ${UPDATE_CSS}
         const { seq, signal } = write
         setNotice(null)
         try {
-          const res = await fetch(API, {
-            method: 'POST',
-            credentials: 'same-origin',
-            headers: { 'content-type': 'application/json', accept: 'application/json' },
-            body: JSON.stringify(body),
-            signal,
-          })
-          let data = null
-          try {
-            data = await res.json()
-          } catch {
-            data = null
-          }
+          const res = await postJson(API, body, signal)
+          const data = await readJson(res)
           if (!isCurrentWrite(seq)) return
           if (data === null || data.ok !== true) {
             const message = data !== null && data !== undefined && typeof data.error === 'string' ? data.error : `${t('saveFailed')} (HTTP ${res.status})`
@@ -1307,22 +1264,11 @@ ${UPDATE_CSS}
         const { seq, signal } = write
         setNotice(null)
         try {
-          const res = await fetch(PROVISION_API, {
-            method: 'POST',
-            credentials: 'same-origin',
-            headers: { 'content-type': 'application/json', accept: 'application/json' },
-            body: JSON.stringify({
-              config: configFromForm(form, identitiesText, clockSkewText),
-              apiToken: apiTokenInput.trim(),
-            }),
-            signal,
-          })
-          let data = null
-          try {
-            data = await res.json()
-          } catch {
-            data = null
-          }
+          const res = await postJson(PROVISION_API, {
+            config: configFromForm(form, identitiesText, clockSkewText),
+            apiToken: apiTokenInput.trim(),
+          }, signal)
+          const data = await readJson(res)
           if (!isCurrentWrite(seq)) return
           if (data === null || data.ok !== true) {
             const hasError = data !== null && data !== undefined && typeof data.error === 'string' && data.error.trim() !== ''
@@ -1396,23 +1342,12 @@ ${UPDATE_CSS}
         const { seq, signal } = write
         setNotice(null)
         try {
-          const res = await fetch(CLEANUP_API, {
-            method: 'POST',
-            credentials: 'same-origin',
-            headers: { 'content-type': 'application/json', accept: 'application/json' },
-            body: JSON.stringify({
-              deleteCloudflareResources: true,
-              hostname: target,
-              apiToken: apiTokenInput.trim(),
-            }),
-            signal,
-          })
-          let data = null
-          try {
-            data = await res.json()
-          } catch {
-            data = null
-          }
+          const res = await postJson(CLEANUP_API, {
+            deleteCloudflareResources: true,
+            hostname: target,
+            apiToken: apiTokenInput.trim(),
+          }, signal)
+          const data = await readJson(res)
           if (!isCurrentWrite(seq)) return
           if (data === null || data.ok !== true) {
             const hasError = data !== null && data !== undefined && typeof data.error === 'string' && data.error.trim() !== ''
@@ -1471,12 +1406,7 @@ ${UPDATE_CSS}
         setUpdateResult(null)
         const isCurrent = () => activeUpdate.current === seq && onPage.current === true
         const release = () => {
-          const activeController = updateController.current
-          updateController.current = null
-          if (activeController !== null && typeof activeController.abort === 'function') activeController.abort()
-          const timer = updateTimer.current
-          updateTimer.current = null
-          if (timer !== null) window.clearTimeout(timer)
+          cancelPair(updateController, updateTimer)
           if (activeUpdate.current === seq) activeUpdate.current = 0
           actionLock.current = false
           if (onPage.current === true) setUpdatePhase('')
@@ -1492,18 +1422,9 @@ ${UPDATE_CSS}
         let submitStatus = 0
         let submitData = null
         try {
-          const res = await fetch(UPDATE_API, {
-            method: 'POST',
-            credentials: 'same-origin',
-            headers: { accept: 'application/json' },
-            signal: controller.signal,
-          })
+          const res = await postJson(UPDATE_API, undefined, controller.signal)
           submitStatus = res.status
-          try {
-            submitData = await res.json()
-          } catch {
-            submitData = null
-          }
+          submitData = await readJson(res)
         } catch (error) {
           window.clearTimeout(submitTimer)
           if (updateTimer.current === submitTimer) updateTimer.current = null
@@ -1588,12 +1509,7 @@ ${UPDATE_CSS}
         setRowNotice(pkg.name, { kind: 'ok', text: t('updatingPlugin') })
         const isCurrent = () => activeUpdate.current === seq && onPage.current === true
         const release = () => {
-          const activeController = updateController.current
-          updateController.current = null
-          if (activeController !== null && typeof activeController.abort === 'function') activeController.abort()
-          const timer = updateTimer.current
-          updateTimer.current = null
-          if (timer !== null) window.clearTimeout(timer)
+          cancelPair(updateController, updateTimer)
           if (activeUpdate.current === seq) activeUpdate.current = 0
           actionLock.current = false
           if (onPage.current === true) setRowUpdate(null)
@@ -1609,19 +1525,9 @@ ${UPDATE_CSS}
         let submitStatus = 0
         let submitData = null
         try {
-          const res = await fetch(UPDATE_API, {
-            method: 'POST',
-            credentials: 'same-origin',
-            headers: { 'content-type': 'application/json', accept: 'application/json' },
-            body: JSON.stringify({ name: pkg.name }),
-            signal: controller.signal,
-          })
+          const res = await postJson(UPDATE_API, { name: pkg.name }, controller.signal)
           submitStatus = res.status
-          try {
-            submitData = await res.json()
-          } catch {
-            submitData = null
-          }
+          submitData = await readJson(res)
         } catch (error) {
           window.clearTimeout(submitTimer)
           if (updateTimer.current === submitTimer) updateTimer.current = null
@@ -1659,16 +1565,6 @@ ${UPDATE_CSS}
         setRowNotice(pkg.name, { kind: 'error', text: `${t('pluginUpdateFailed')} (HTTP ${submitStatus})` })
       }
 
-      const pluginRowNotice = (name) => {
-        const rowNotice = rowNotices[name]
-        if (rowNotice === undefined) return null
-        return h('p', {
-          className: `cfr-notice ${rowNotice.kind === 'error' ? 'cfr-notice-error' : 'cfr-notice-ok'}`,
-          role: rowNotice.kind === 'error' ? 'alert' : 'status',
-          'aria-live': rowNotice.kind === 'error' ? 'assertive' : 'polite',
-        }, rowNotice.text)
-      }
-
       const pluginRow = (pkg) => {
         const rowPhase = rowUpdate !== null && rowUpdate.name === pkg.name ? rowUpdate.phase : ''
         const actionLabel = rowPhase === 'updating'
@@ -1689,18 +1585,17 @@ ${UPDATE_CSS}
               onClick: () => { void updateOwnedPlugin(pkg) },
             }, actionLabel),
           ),
-          pluginRowNotice(pkg.name),
+          renderNotice(rowNotices[pkg.name]),
         )
       }
 
       // ---- Push notifications section handlers ----
 
-      const pushUnreadyText = (reason) => {
-        if (reason === 'remote-disabled') return t('pushRemoteDisabled')
-        if (reason === 'storage-unsupported') return t('pushStorageUnsupported')
-        if (reason === 'vapid-invalid') return t('pushVapidInvalid')
-        if (reason === 'vapid-unavailable') return t('pushVapidUnavailable')
-        return t('pushRemoteDisabled')
+      const PUSH_UNREADY_KEYS = {
+        'remote-disabled': 'pushRemoteDisabled',
+        'storage-unsupported': 'pushStorageUnsupported',
+        'vapid-invalid': 'pushVapidInvalid',
+        'vapid-unavailable': 'pushVapidUnavailable',
       }
 
       const enablePush = async () => {
@@ -1744,22 +1639,9 @@ ${UPDATE_CSS}
           const json = typeof subscription.toJSON === 'function'
             ? subscription.toJSON()
             : { endpoint: subscription.endpoint, keys: {} }
-          const res = await fetch(PUSH_SUBSCRIBE_API, {
-            method: 'POST',
-            credentials: 'same-origin',
-            headers: { 'content-type': 'application/json', accept: 'application/json' },
-            body: JSON.stringify({ subscription: json, locale: detectPushLocale() }),
-          })
-          let data = null
-          try {
-            data = await res.json()
-          } catch {
-            data = null
-          }
-          if (!res.ok || !isRecord(data) || data.ok !== true) {
-            const message = isRecord(data) && typeof data.error === 'string' ? data.error : `HTTP ${res.status}`
-            throw new Error(message)
-          }
+          const res = await postJson(PUSH_SUBSCRIBE_API, { subscription: json, locale: detectPushLocale() })
+          const data = await readJson(res)
+          assertPushOk(res, data)
           const endpoint = typeof json.endpoint === 'string' ? json.endpoint : (subscription.endpoint ?? '')
           if (endpoint !== '') storageSet(PUSH_LAST_ENDPOINT_KEY, endpoint)
           storageRemove(PUSH_LOST_KEY)
@@ -1799,22 +1681,9 @@ ${UPDATE_CSS}
             await loadPushStatus()
             return
           }
-          const res = await fetch(PUSH_UNSUBSCRIBE_API, {
-            method: 'POST',
-            credentials: 'same-origin',
-            headers: { 'content-type': 'application/json', accept: 'application/json' },
-            body: JSON.stringify({ endpoint }),
-          })
-          let data = null
-          try {
-            data = await res.json()
-          } catch {
-            data = null
-          }
-          if (!res.ok || !isRecord(data) || data.ok !== true) {
-            const message = isRecord(data) && typeof data.error === 'string' ? data.error : `HTTP ${res.status}`
-            throw new Error(message)
-          }
+          const res = await postJson(PUSH_UNSUBSCRIBE_API, { endpoint })
+          const data = await readJson(res)
+          assertPushOk(res, data)
           storageRemove(PUSH_LAST_ENDPOINT_KEY)
           storageRemove(PUSH_LOST_KEY)
           setPushLocalSubscribed(false)
@@ -1832,18 +1701,8 @@ ${UPDATE_CSS}
         setPushBusy('testing')
         setPushNotice(null)
         try {
-          const res = await fetch(PUSH_TEST_API, {
-            method: 'POST',
-            credentials: 'same-origin',
-            headers: { 'content-type': 'application/json', accept: 'application/json' },
-            body: '{}',
-          })
-          let data = null
-          try {
-            data = await res.json()
-          } catch {
-            data = null
-          }
+          const res = await postJson(PUSH_TEST_API, {})
+          const data = await readJson(res)
           const code = isRecord(data) && typeof data.code === 'string' ? data.code : ''
           if (res.status === 429 || code === 'rate-limited') {
             setPushNotice({ kind: 'error', text: t('pushRateLimited') })
@@ -1853,10 +1712,7 @@ ${UPDATE_CSS}
             setPushNotice({ kind: 'error', text: t('pushTestNone') })
             return
           }
-          if (!res.ok || !isRecord(data) || data.ok !== true) {
-            const message = isRecord(data) && typeof data.error === 'string' ? data.error : `HTTP ${res.status}`
-            throw new Error(message)
-          }
+          assertPushOk(res, data)
           const delivered = typeof data.delivered === 'number' ? data.delivered : 0
           const pruned = typeof data.pruned === 'number' ? data.pruned : 0
           const failed = typeof data.failed === 'number' ? data.failed : 0
@@ -1877,22 +1733,9 @@ ${UPDATE_CSS}
         setPushBusy(`removing:${id}`)
         setPushNotice(null)
         try {
-          const res = await fetch(PUSH_UNSUBSCRIBE_API, {
-            method: 'POST',
-            credentials: 'same-origin',
-            headers: { 'content-type': 'application/json', accept: 'application/json' },
-            body: JSON.stringify({ id }),
-          })
-          let data = null
-          try {
-            data = await res.json()
-          } catch {
-            data = null
-          }
-          if (!res.ok || !isRecord(data) || data.ok !== true) {
-            const message = isRecord(data) && typeof data.error === 'string' ? data.error : `HTTP ${res.status}`
-            throw new Error(message)
-          }
+          const res = await postJson(PUSH_UNSUBSCRIBE_API, { id })
+          const data = await readJson(res)
+          assertPushOk(res, data)
           // Removing this device's own server entry also tears down the local
           // subscription and its markers; removing another device only refreshes.
           if (typeof navigator !== 'undefined' && navigator.serviceWorker !== undefined
@@ -1958,7 +1801,7 @@ ${UPDATE_CSS}
             }, t('retry')),
           ))
         } else if (pushStatus.ready !== true) {
-          children.push(hint('cfr-push-unready', pushUnreadyText(pushStatus.reason)))
+          children.push(hint('cfr-push-unready', t(Object.hasOwn(PUSH_UNREADY_KEYS, pushStatus.reason) ? PUSH_UNREADY_KEYS[pushStatus.reason] : 'pushRemoteDisabled')))
         } else {
           const permission = typeof Notification !== 'undefined' ? Notification.permission : 'default'
           if (permission === 'denied') {
@@ -2014,11 +1857,7 @@ ${UPDATE_CSS}
           ))
         }
         if (pushNotice !== null) {
-          children.push(h('p', {
-            className: `cfr-notice ${pushNotice.kind === 'error' ? 'cfr-notice-error' : 'cfr-notice-ok'}`,
-            role: pushNotice.kind === 'error' ? 'alert' : 'status',
-            'aria-live': pushNotice.kind === 'error' ? 'assertive' : 'polite',
-          }, pushNotice.text))
+          children.push(renderNotice(pushNotice))
         }
         return children
       }
@@ -2178,12 +2017,11 @@ ${UPDATE_CSS}
 
     function composerShellOf(ctx, sessionId) {
       if (typeof sessionId !== 'string' || sessionId === '') return undefined
-      const read = (name) => (typeof ctx?.get === 'function' ? ctx.get(name) : ctx?.[name])
-      const sessions = read('sessions')
+      const sessions = readService(ctx, 'sessions')
       const actx = typeof sessions?.scope === 'function' ? sessions.scope(sessionId) : undefined
       if (!actx) return undefined
       const conversation = typeof actx.get === 'function' ? actx.get('conversation') : undefined
-      const input = conversation?.input ?? read('conversation')?.input
+      const input = conversation?.input ?? readService(ctx, 'conversation')?.input
       return typeof input?.for === 'function' ? input.for(actx) : undefined
     }
 
@@ -2298,19 +2136,8 @@ ${UPDATE_CSS}
           if (typeof controller.abort === 'function') controller.abort()
         }, WRITE_TIMEOUT_DELETE_SESSION_MS)
         try {
-          const res = await fetch(DELETE_SESSION_API, {
-            method: 'POST',
-            credentials: 'same-origin',
-            headers: { 'content-type': 'application/json', accept: 'application/json' },
-            body: JSON.stringify({ sessionId }),
-            signal: controller.signal,
-          })
-          let data = null
-          try {
-            data = await res.json()
-          } catch {
-            data = null
-          }
+          const res = await postJson(DELETE_SESSION_API, { sessionId }, controller.signal)
+          const data = await readJson(res)
           if (!res.ok || data === null || data.ok !== true) {
             if (timedOut) {
               menuCtx.contextMenus.notify(t('deleteSessionRequestTimeout'), false)

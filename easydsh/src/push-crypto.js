@@ -11,7 +11,7 @@
  * the encryption path below trusts normalized buffers and does not repeat
  * shape checks.
  */
-import { createCipheriv, createECDH, createHash, createPrivateKey, hkdfSync, randomBytes, sign } from 'node:crypto'
+import { createCipheriv, createECDH, createPrivateKey, hkdfSync, randomBytes, sign } from 'node:crypto'
 
 /** Plaintext cap for one push record: 4096 body - 86 header - 1 delimiter - 16 tag. */
 export const MAX_PLAINTEXT_BYTES = 3993
@@ -319,9 +319,4 @@ export class VapidTokenCache {
       if (key.startsWith(`${origin}\n`)) this.entries.delete(key)
     }
   }
-}
-
-/** SHA-256 hex helper shared by the notification id/tag derivation. */
-export function sha256Hex(value) {
-  return createHash('sha256').update(String(value)).digest('hex')
 }

@@ -163,6 +163,7 @@ function normalizeConfig(raw) {
 }
 
 // src/cloudflare.js
+import { setTimeout as sleep } from "node:timers/promises";
 var DEFAULT_CLOUDFLARE_API_BASE = "https://api.cloudflare.com/client/v4";
 var DEFAULT_TIMEOUT_MS = 15e3;
 var PROVISION_TIMEOUT_MS = 3e5;
@@ -357,7 +358,7 @@ function createCloudflareClient({
           const retryAfter = rawRetryAfter === "" ? Number.NaN : Number(rawRetryAfter);
           const waitMs = Number.isFinite(retryAfter) && retryAfter >= 0 ? Math.min(retryAfter * 1e3, 5e3) : 150 * 2 ** (attempt - 1);
           try {
-            await waitForRetry(waitMs, signal);
+            await sleep(waitMs, void 0, { signal });
           } catch {
             throw abortedError();
           }
@@ -395,17 +396,22 @@ function createCloudflareClient({
     }
     return email;
   }
+  async function collectPages(basePath) {
+    const separator = basePath.includes("?") ? "&" : "?";
+    const collected = [];
+    for (let page = 1; page <= MAX_PAGES; page += 1) {
+      const payload = await request("GET", `${basePath}${separator}per_page=${PAGE_SIZE}&page=${page}`);
+      const items = Array.isArray(payload.result) ? payload.result : [];
+      collected.push(...items);
+      if (!hasNextPage(payload, items.length, page)) break;
+    }
+    return collected;
+  }
   async function resolveZone(hostname) {
     const labels = hostname.split(".");
     for (let index = 0; index < labels.length - 1; index += 1) {
       const candidate = labels.slice(index).join(".");
-      const zones = [];
-      for (let page = 1; page <= MAX_PAGES; page += 1) {
-        const payload = await request("GET", `/zones?name=${encodeURIComponent(candidate)}&per_page=${PAGE_SIZE}&page=${page}`);
-        const items = Array.isArray(payload.result) ? payload.result : [];
-        zones.push(...items);
-        if (!hasNextPage(payload, items.length, page)) break;
-      }
+      const zones = await collectPages(`/zones?name=${encodeURIComponent(candidate)}`);
       const matches = zones.filter((item) => typeof item?.name === "string" && item.name.toLowerCase().replace(/\.$/, "") === candidate);
       if (matches.length === 0) continue;
       const active = matches.filter((item) => item.status === void 0 || item.status === "active");
@@ -434,16 +440,8 @@ function createCloudflareClient({
     );
   }
   async function listZones() {
-    const zones = [];
-    for (let page = 1; page <= MAX_PAGES; page += 1) {
-      const payload = await request("GET", `/zones?status=active&per_page=${PAGE_SIZE}&page=${page}`);
-      const items = Array.isArray(payload.result) ? payload.result : [];
-      for (const zone of items) {
-        if (typeof zone?.name === "string" && zone.name !== "") zones.push(zone);
-      }
-      if (!hasNextPage(payload, items.length, page)) break;
-    }
-    return zones;
+    const zones = await collectPages("/zones?status=active");
+    return zones.filter((zone) => typeof zone?.name === "string" && zone.name !== "");
   }
   async function getOrganization(accountId) {
     const payload = await request("GET", `/accounts/${encodeURIComponent(accountId)}/access/organizations`);
@@ -456,46 +454,20 @@ function createCloudflareClient({
     }
     return normalizeIssuer(authDomain);
   }
-  async function findAccessApplication(accountId, hostname) {
-    for (let page = 1; page <= MAX_PAGES; page += 1) {
-      const payload = await request(
-        "GET",
-        `/accounts/${encodeURIComponent(accountId)}/access/apps?domain=${encodeURIComponent(hostname)}&per_page=${PAGE_SIZE}&page=${page}`
-      );
-      const apps = Array.isArray(payload.result) ? payload.result : [];
-      const found = apps.find((app) => coversHostname(app, hostname));
-      if (found !== void 0) {
-        if (found.type !== "self_hosted") {
-          throw new CloudflareApiError(
-            `\u5DF2\u627E\u5230 Access \u5E94\u7528 ${hostname}\uFF0C\u4F46\u5176\u7C7B\u578B\u4E3A ${String(found.type ?? "\u672A\u77E5")}\uFF0C\u4E0D\u662F self_hosted\u3002\u8BF7\u5728 Cloudflare \u63A7\u5236\u53F0\u79FB\u9664\u6216\u6539\u540D\u8BE5\u5E94\u7528\u540E\u91CD\u8BD5\u3002`,
-            { code: "access-app-type-mismatch" }
-          );
-        }
-        return found;
-      }
-      if (!hasNextPage(payload, apps.length, page)) return void 0;
-    }
-    return void 0;
-  }
   async function listAccessApplications(accountId, hostname) {
+    const apps = await collectPages(
+      `/accounts/${encodeURIComponent(accountId)}/access/apps?domain=${encodeURIComponent(hostname)}`
+    );
     const found = [];
     const seen = /* @__PURE__ */ new Set();
-    for (let page = 1; page <= MAX_PAGES; page += 1) {
-      const payload = await request(
-        "GET",
-        `/accounts/${encodeURIComponent(accountId)}/access/apps?domain=${encodeURIComponent(hostname)}&per_page=${PAGE_SIZE}&page=${page}`
-      );
-      const apps = Array.isArray(payload.result) ? payload.result : [];
-      for (const app of apps) {
-        if (!targetsHostname(app, hostname)) continue;
-        const key = typeof app?.id === "string" ? `id:${app.id}` : void 0;
-        if (key !== void 0) {
-          if (seen.has(key)) continue;
-          seen.add(key);
-        }
-        found.push(app);
+    for (const app of apps) {
+      if (!targetsHostname(app, hostname)) continue;
+      const key = typeof app?.id === "string" ? `id:${app.id}` : void 0;
+      if (key !== void 0) {
+        if (seen.has(key)) continue;
+        seen.add(key);
       }
-      if (!hasNextPage(payload, apps.length, page)) break;
+      found.push(app);
     }
     return found;
   }
@@ -556,17 +528,9 @@ function createCloudflareClient({
     return payload.result;
   }
   async function listAccessPolicies(accountId, appId) {
-    const policies = [];
-    for (let page = 1; page <= MAX_PAGES; page += 1) {
-      const payload = await request(
-        "GET",
-        `/accounts/${encodeURIComponent(accountId)}/access/apps/${encodeURIComponent(appId)}/policies?per_page=${PAGE_SIZE}&page=${page}`
-      );
-      const items = Array.isArray(payload.result) ? payload.result : [];
-      policies.push(...items);
-      if (!hasNextPage(payload, items.length, page)) break;
-    }
-    return policies;
+    return collectPages(
+      `/accounts/${encodeURIComponent(accountId)}/access/apps/${encodeURIComponent(appId)}/policies`
+    );
   }
   async function updateAccessPolicy(accountId, appId, policyId, body) {
     const payload = await request(
@@ -638,17 +602,9 @@ function createCloudflareClient({
     );
   }
   async function listDnsRecords(zoneId, hostname) {
-    const records = [];
-    for (let page = 1; page <= MAX_PAGES; page += 1) {
-      const payload = await request(
-        "GET",
-        `/zones/${encodeURIComponent(zoneId)}/dns_records?name=${encodeURIComponent(hostname)}&per_page=${PAGE_SIZE}&page=${page}`
-      );
-      const items = Array.isArray(payload.result) ? payload.result : [];
-      records.push(...items);
-      if (!hasNextPage(payload, items.length, page)) break;
-    }
-    return records;
+    return collectPages(
+      `/zones/${encodeURIComponent(zoneId)}/dns_records?name=${encodeURIComponent(hostname)}`
+    );
   }
   async function createDnsRecord(zoneId, hostname, target) {
     const payload = await request("POST", `/zones/${encodeURIComponent(zoneId)}/dns_records`, {
@@ -681,7 +637,6 @@ function createCloudflareClient({
     resolveZone,
     listZones,
     getOrganization,
-    findAccessApplication,
     listAccessApplications,
     getAccessApplication,
     createAccessApplication,
@@ -700,24 +655,6 @@ function createCloudflareClient({
     patchDnsRecord,
     deleteDnsRecord
   };
-}
-function waitForRetry(ms, signal) {
-  if (signal === void 0) return new Promise((resolve) => setTimeout(resolve, ms));
-  return new Promise((resolve, reject) => {
-    if (signal.aborted) {
-      reject(signal.reason);
-      return;
-    }
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(signal.reason);
-    };
-    const timer = setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
 }
 function normalizeHostnameCandidate(value) {
   const trimmed = typeof value === "string" ? value.trim().toLowerCase() : "";
@@ -971,15 +908,19 @@ var ACCESS_APP_WRITABLE_FIELDS = [
 ];
 var PWA_OVERRIDES_READBACK_MISSING = "\u8BFB\u56DE\u6821\u9A8C\u672A\u53D1\u73B0\u5168\u90E8 PWA \u516C\u5F00\u8DEF\u5F84\u8986\u76D6";
 var ACCESS_POLICY_VERIFICATION_FAILED = "\u65E0\u6CD5\u5728\u66F4\u65B0 Access \u5E94\u7528\u540E\u6821\u9A8C Allow \u7B56\u7565\uFF0C\u8BF7\u7ACB\u5373\u5728 Cloudflare Zero Trust \u63A7\u5236\u53F0\u6838\u5BF9\u8BE5\u5E94\u7528\u7684\u8BBF\u95EE\u7B56\u7565\u3002";
+function presentPublicOverridePaths(overrides) {
+  const present = /* @__PURE__ */ new Set();
+  for (const entry of overrides) {
+    if (entry?.behavior === "public" && typeof entry?.path_pattern === "string") present.add(entry.path_pattern);
+  }
+  return present;
+}
 function buildPwaPublicOverrides() {
   return PWA_PUBLIC_OVERRIDE_PATHS.map((path_pattern) => ({ behavior: "public", path_pattern }));
 }
 function mergePublicOverrides(existingOverrides) {
-  const present = /* @__PURE__ */ new Set();
-  for (const entry of existingOverrides) {
-    if (entry?.behavior === "public" && typeof entry?.path_pattern === "string") present.add(entry.path_pattern);
-  }
-  const missing = PWA_PUBLIC_OVERRIDE_PATHS.filter((path) => !present.has(path)).map((path_pattern) => ({ behavior: "public", path_pattern }));
+  const present = presentPublicOverridePaths(existingOverrides);
+  const missing = buildPwaPublicOverrides().filter((entry) => !present.has(entry.path_pattern));
   return [...existingOverrides, ...missing];
 }
 function hasAllPwaPublicOverrides(app, hostname) {
@@ -987,10 +928,7 @@ function hasAllPwaPublicOverrides(app, hostname) {
   if (!Array.isArray(app.destinations) || app.destinations.length !== 1) return false;
   const overrides = app.destinations[0]?.overrides;
   if (!Array.isArray(overrides)) return false;
-  const present = /* @__PURE__ */ new Set();
-  for (const entry of overrides) {
-    if (entry?.behavior === "public" && typeof entry?.path_pattern === "string") present.add(entry.path_pattern);
-  }
+  const present = presentPublicOverridePaths(overrides);
   return PWA_PUBLIC_OVERRIDE_PATHS.every((path) => present.has(path));
 }
 function buildAccessAppPutBody(currentApp, host, displayName, expectedPolicy) {
@@ -1061,18 +999,29 @@ async function resolveSharedTunnel(api, accountId) {
   const tunnel = await api.findTunnel(accountId, SHARED_TUNNEL_NAME);
   return tunnel === void 0 ? void 0 : { name: SHARED_TUNNEL_NAME, tunnel };
 }
-function withPublishedApplication(current, hostname, service) {
+function hasIngressPath(rule) {
+  return typeof rule?.path === "string" && rule.path !== "";
+}
+function isIngressHostRule(rule, target) {
+  return typeof rule?.hostname === "string" && rule.hostname.trim().toLowerCase().replace(/\.$/, "") === target && !hasIngressPath(rule);
+}
+function partitionIngress(current, hostname) {
   const config = current !== null && typeof current === "object" && !Array.isArray(current) ? current : {};
   const ingress = Array.isArray(config.ingress) ? config.ingress : [];
   const target = hostname.trim().toLowerCase().replace(/\.$/, "");
-  const ruleHostname = (rule2) => typeof rule2?.hostname === "string" ? rule2.hostname.trim().toLowerCase().replace(/\.$/, "") : "";
-  const hasPath = (rule2) => typeof rule2?.path === "string" && rule2.path !== "";
-  const isTargetRule = (rule2) => ruleHostname(rule2) === target && !hasPath(rule2);
-  const isCatchAll = (rule2) => (rule2?.hostname === void 0 || rule2?.hostname === null || rule2?.hostname === "") && !hasPath(rule2);
-  const previous = ingress.find(isTargetRule);
-  const rest = ingress.filter((rule2) => !isTargetRule(rule2) && !isCatchAll(rule2));
+  const isTargetRule = (rule) => isIngressHostRule(rule, target);
+  const isCatchAll = (rule) => (rule?.hostname === void 0 || rule?.hostname === null || rule?.hostname === "") && !hasIngressPath(rule);
   const catchAlls = ingress.filter(isCatchAll);
-  const catchAll = catchAlls.length > 0 ? catchAlls[catchAlls.length - 1] : { service: "http_status:404" };
+  return {
+    config,
+    target,
+    previous: ingress.find(isTargetRule),
+    rest: ingress.filter((rule) => !isTargetRule(rule) && !isCatchAll(rule)),
+    catchAll: catchAlls.length > 0 ? catchAlls[catchAlls.length - 1] : { service: "http_status:404" }
+  };
+}
+function withPublishedApplication(current, hostname, service) {
+  const { config, target, previous, rest, catchAll } = partitionIngress(current, hostname);
   const rule = {
     ...previous !== null && typeof previous === "object" ? previous : {},
     hostname: target,
@@ -1084,16 +1033,7 @@ function withPublishedApplication(current, hostname, service) {
   return { ...config, ingress: [...ordered, catchAll] };
 }
 function removePublishedApplication(current, hostname) {
-  const config = current !== null && typeof current === "object" && !Array.isArray(current) ? current : {};
-  const ingress = Array.isArray(config.ingress) ? config.ingress : [];
-  const target = hostname.trim().toLowerCase().replace(/\.$/, "");
-  const ruleHostname = (rule) => typeof rule?.hostname === "string" ? rule.hostname.trim().toLowerCase().replace(/\.$/, "") : "";
-  const hasPath = (rule) => typeof rule?.path === "string" && rule.path !== "";
-  const isTargetRule = (rule) => ruleHostname(rule) === target && !hasPath(rule);
-  const isCatchAll = (rule) => (rule?.hostname === void 0 || rule?.hostname === null || rule?.hostname === "") && !hasPath(rule);
-  const rest = ingress.filter((rule) => !isTargetRule(rule) && !isCatchAll(rule));
-  const catchAlls = ingress.filter(isCatchAll);
-  const catchAll = catchAlls.length > 0 ? catchAlls[catchAlls.length - 1] : { service: "http_status:404" };
+  const { config, rest, catchAll } = partitionIngress(current, hostname);
   return { ...config, ingress: [...rest, catchAll] };
 }
 async function provisionCloudflare({
@@ -1303,7 +1243,6 @@ async function cleanupCloudflare({
   token,
   hostname,
   managedAccessAppId = "",
-  displayName = "EasyDSH",
   fetchImpl = globalThis.fetch,
   apiBase = DEFAULT_CLOUDFLARE_API_BASE,
   timeoutMs = DEFAULT_TIMEOUT_MS,
@@ -1358,8 +1297,7 @@ async function cleanupCloudflare({
           budget,
           buildNext: (current) => {
             const ingress = Array.isArray(current?.ingress) ? current.ingress : [];
-            const hasTarget = ingress.some((rule) => typeof rule?.hostname === "string" && rule.hostname.trim().toLowerCase().replace(/\.$/, "") === host && !(typeof rule?.path === "string" && rule.path !== ""));
-            if (!hasTarget) return void 0;
+            if (!ingress.some((rule) => isIngressHostRule(rule, host))) return void 0;
             return removePublishedApplication(current, host);
           },
           onBeforeWrite: () => {
@@ -1845,78 +1783,11 @@ function runPnpmUpdateAsync({
 }
 
 // src/owned-plugins.js
-import { existsSync as existsSync2, readFileSync as readFileSync2 } from "node:fs";
+import { existsSync as existsSync2, readFileSync as readFileSync3 } from "node:fs";
 import { join as join2 } from "node:path";
-var OWNED_SPEC_RE = /^github:chenpey\//iu;
-var SELF_MANAGED_PACKAGES = /* @__PURE__ */ new Set(["@local/easydev"]);
-function isRecord2(value) {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-function listOwnedPackages(profileDir, { exists = existsSync2, readFile } = {}) {
-  if (typeof profileDir !== "string" || profileDir === "") return [];
-  const manifestFile = join2(profileDir, "package.json");
-  if (!exists(manifestFile)) return [];
-  let manifest;
-  try {
-    manifest = JSON.parse(typeof readFile === "function" ? readFile(manifestFile) : readFileSync2(manifestFile, "utf8"));
-  } catch {
-    return [];
-  }
-  if (!isRecord2(manifest) || !isRecord2(manifest.dependencies)) return [];
-  const packages = [];
-  for (const [name2, spec] of Object.entries(manifest.dependencies)) {
-    if (typeof spec !== "string" || !OWNED_SPEC_RE.test(spec.trim())) continue;
-    if (SELF_MANAGED_PACKAGES.has(name2)) continue;
-    if (!isPackageName(name2)) continue;
-    const version = readInstalledPackageVersion(profileDir, name2);
-    if (version === "") continue;
-    packages.push({ name: name2, version, spec });
-  }
-  packages.sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0);
-  return packages;
-}
-function readService(ctx, name2) {
-  return typeof ctx?.get === "function" ? ctx.get(name2) : ctx?.[name2];
-}
-async function probeDshBusy(ctx) {
-  try {
-    const agents = readService(ctx, "agents");
-    const jobs = readService(ctx, "jobs");
-    if (agents === void 0 || agents === null || typeof agents.list !== "function") return "unknown";
-    if (jobs === void 0 || jobs === null || typeof jobs.list !== "function") return "unknown";
-    if (typeof ctx?.waterfall !== "function") return "unknown";
-    const liveAgents = await agents.list();
-    if (!Array.isArray(liveAgents)) return "unknown";
-    for (const agent of liveAgents) {
-      if (!isRecord2(agent) || typeof agent.id !== "string" || agent.id === "" || typeof agent.status !== "string") return "unknown";
-      if (!isRecord2(agent.inbox) || !Array.isArray(agent.inbox.nextTurn) || !Array.isArray(agent.inbox.nextStep)) return "unknown";
-    }
-    if (liveAgents.some((agent) => agent.status === "running" || agent.inbox.nextTurn.length > 0 || agent.inbox.nextStep.length > 0)) return "busy";
-    for (const scope of [void 0, ...liveAgents.map((agent) => agent.id)]) {
-      const roster = await jobs.list(scope);
-      if (!Array.isArray(roster)) return "unknown";
-      for (const job of roster) {
-        if (!isRecord2(job) || typeof job.status !== "string") return "unknown";
-        if (job.status === "running" || job.status === "stopping") return "busy";
-      }
-    }
-    for (const agent of liveAgents) {
-      const activity = await ctx.waterfall("workspace/session-activity", { sessionId: agent.id }, () => Promise.resolve([]));
-      if (!Array.isArray(activity)) return "unknown";
-      for (const entry of activity) {
-        if (!isRecord2(entry) || typeof entry.kind !== "string") return "unknown";
-        if (entry.kind === "schedule") return "busy";
-      }
-    }
-    return "idle";
-  } catch (error) {
-    ctx?.logger?.warn?.("easydsh: \u65E0\u6CD5\u786E\u8BA4 DSH \u662F\u5426\u7A7A\u95F2", error);
-    return "unknown";
-  }
-}
 
 // src/update-check.js
-import { readFileSync as readFileSync3 } from "node:fs";
+import { readFileSync as readFileSync2 } from "node:fs";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 var UPDATE_MANIFEST_URL = "https://raw.githubusercontent.com/chenpey/easysuite/main/easydsh/package.json";
 var DEFAULT_TTL_MS = 60 * 1e3;
@@ -1942,7 +1813,7 @@ function compareVersions(a, b) {
   return left.prerelease < right.prerelease ? -1 : 1;
 }
 function readModulePackageVersion() {
-  const manifest = JSON.parse(readFileSync3(fileURLToPath2(new URL("../package.json", import.meta.url)), "utf8"));
+  const manifest = JSON.parse(readFileSync2(fileURLToPath2(new URL("../package.json", import.meta.url)), "utf8"));
   return typeof manifest?.version === "string" ? manifest.version.trim() : "";
 }
 function defaultReadInstalledVersion() {
@@ -2051,9 +1922,84 @@ function createUpdateChecker(internals = {}) {
     }
   };
 }
+
+// src/owned-plugins.js
 var OWNED_OWNER = "chenpey";
+var DEFAULT_TTL_MS2 = 60 * 1e3;
+var DEFAULT_TIMEOUT_MS3 = 5e3;
+var OWNED_SPEC_RE = new RegExp(`^github:${OWNED_OWNER}/`, "iu");
+var SELF_MANAGED_PACKAGES = /* @__PURE__ */ new Set(["@local/easydev"]);
+function isRecord2(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+function listOwnedPackages(profileDir, { exists = existsSync2, readFile } = {}) {
+  if (typeof profileDir !== "string" || profileDir === "") return [];
+  const manifestFile = join2(profileDir, "package.json");
+  if (!exists(manifestFile)) return [];
+  let manifest;
+  try {
+    manifest = JSON.parse(typeof readFile === "function" ? readFile(manifestFile) : readFileSync3(manifestFile, "utf8"));
+  } catch {
+    return [];
+  }
+  if (!isRecord2(manifest) || !isRecord2(manifest.dependencies)) return [];
+  const packages = [];
+  for (const [name2, spec] of Object.entries(manifest.dependencies)) {
+    if (typeof spec !== "string" || !OWNED_SPEC_RE.test(spec.trim())) continue;
+    if (SELF_MANAGED_PACKAGES.has(name2)) continue;
+    if (!isPackageName(name2)) continue;
+    const version = readInstalledPackageVersion(profileDir, name2);
+    if (version === "") continue;
+    packages.push({ name: name2, version, spec });
+  }
+  packages.sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0);
+  return packages;
+}
+function readService(ctx, name2) {
+  return typeof ctx?.get === "function" ? ctx.get(name2) : ctx?.[name2];
+}
+async function probeDshBusy(ctx) {
+  try {
+    const agents = readService(ctx, "agents");
+    const jobs = readService(ctx, "jobs");
+    if (agents === void 0 || agents === null || typeof agents.list !== "function") return "unknown";
+    if (jobs === void 0 || jobs === null || typeof jobs.list !== "function") return "unknown";
+    if (typeof ctx?.waterfall !== "function") return "unknown";
+    const liveAgents = await agents.list();
+    if (!Array.isArray(liveAgents)) return "unknown";
+    for (const agent of liveAgents) {
+      if (!isRecord2(agent) || typeof agent.id !== "string" || agent.id === "" || typeof agent.status !== "string") return "unknown";
+      if (!isRecord2(agent.inbox) || !Array.isArray(agent.inbox.nextTurn) || !Array.isArray(agent.inbox.nextStep)) return "unknown";
+    }
+    if (liveAgents.some((agent) => agent.status === "running" || agent.inbox.nextTurn.length > 0 || agent.inbox.nextStep.length > 0)) return "busy";
+    for (const scope of [void 0, ...liveAgents.map((agent) => agent.id)]) {
+      const roster = await jobs.list(scope);
+      if (!Array.isArray(roster)) return "unknown";
+      for (const job of roster) {
+        if (!isRecord2(job) || typeof job.status !== "string") return "unknown";
+        if (job.status === "running" || job.status === "stopping") return "busy";
+      }
+    }
+    for (const agent of liveAgents) {
+      const activity = await ctx.waterfall("workspace/session-activity", { sessionId: agent.id }, () => Promise.resolve([]));
+      if (!Array.isArray(activity)) return "unknown";
+      for (const entry of activity) {
+        if (!isRecord2(entry) || typeof entry.kind !== "string") return "unknown";
+        if (entry.kind === "schedule") return "busy";
+      }
+    }
+    return "idle";
+  } catch (error) {
+    ctx?.logger?.warn?.("easydsh: \u65E0\u6CD5\u786E\u8BA4 DSH \u662F\u5426\u7A7A\u95F2", error);
+    return "unknown";
+  }
+}
 var SAFE_SPEC_SEGMENT_RE = /^[0-9A-Za-z._-]+$/u;
 var isSafeSegment = (segment) => typeof segment === "string" && segment !== "" && segment !== "." && SAFE_SPEC_SEGMENT_RE.test(segment);
+function shortMessage2(error) {
+  const text = error instanceof Error ? error.message : String(error);
+  return text.length > 200 ? `${text.slice(0, 199)}\u2026` : text;
+}
 function packageManifestUrl(spec) {
   if (typeof spec !== "string") return null;
   const value = spec.trim();
@@ -2090,8 +2036,8 @@ function packageManifestUrl(spec) {
   return `https://raw.githubusercontent.com/${OWNED_OWNER}/${repo}/${ref}/${subdir === "" ? "" : `${subdir}/`}package.json`;
 }
 function createPackageUpdatesChecker(internals = {}) {
-  const ttlMs = internals.ttlMs ?? DEFAULT_TTL_MS;
-  const timeoutMs = internals.timeoutMs ?? DEFAULT_TIMEOUT_MS2;
+  const ttlMs = internals.ttlMs ?? DEFAULT_TTL_MS2;
+  const timeoutMs = internals.timeoutMs ?? DEFAULT_TIMEOUT_MS3;
   const now = internals.now ?? Date.now;
   let cached = null;
   const probeOne = async (pkg) => {
@@ -2112,7 +2058,7 @@ function createPackageUpdatesChecker(internals = {}) {
       try {
         manifest = await response.json();
       } catch (error) {
-        return failed(`manifest is not valid JSON: ${shortMessage(error)}`);
+        return failed(`manifest is not valid JSON: ${shortMessage2(error)}`);
       }
       const latest = typeof manifest?.version === "string" ? manifest.version.trim() : "";
       if (!VERSION_RE.test(latest)) {
@@ -2124,7 +2070,7 @@ function createPackageUpdatesChecker(internals = {}) {
       }
       return { name: name2, latest, hasUpdate: compareVersions(latest, installed) > 0 };
     } catch (error) {
-      return failed(shortMessage(error));
+      return failed(shortMessage2(error));
     }
   };
   return {
@@ -2184,26 +2130,12 @@ var CONTEXT_CODES = /* @__PURE__ */ new Set([
   "IMAGE_OFFLOAD_REQUIRED",
   "UNSUPPORTED_CONTENT"
 ]);
-var KIND_TITLES = {
-  "task-completed": { zh: "DSH \xB7 \u4EFB\u52A1\u5DF2\u5B8C\u6210", en: "DSH \xB7 Task completed" },
-  "decision-required": { zh: "DSH \xB7 \u9700\u8981\u4F60\u7684\u51B3\u7B56", en: "DSH \xB7 Decision needed" },
-  "task-interrupted": { zh: "DSH \xB7 \u4EFB\u52A1\u5DF2\u4E2D\u65AD", en: "DSH \xB7 Task interrupted" },
-  "task-stuck": { zh: "DSH \xB7 \u4EFB\u52A1\u7591\u4F3C\u5361\u4F4F", en: "DSH \xB7 Task appears stuck" },
-  test: { zh: "DSH \xB7 \u6D4B\u8BD5\u901A\u77E5", en: "DSH \xB7 Test notification" }
-};
-var KIND_SHORT = {
-  "task-completed": "done",
-  "decision-required": "dec",
-  "task-interrupted": "int",
-  "task-stuck": "stk",
-  test: "test"
-};
-var KIND_DELIVERY = {
-  "task-completed": { ttl: 86400, urgency: "normal" },
-  "decision-required": { ttl: 14400, urgency: "high" },
-  "task-interrupted": { ttl: 21600, urgency: "high" },
-  "task-stuck": { ttl: 14400, urgency: "high" },
-  test: { ttl: 60, urgency: "high" }
+var KIND_META = {
+  "task-completed": { title: { zh: "DSH \xB7 \u4EFB\u52A1\u5DF2\u5B8C\u6210", en: "DSH \xB7 Task completed" }, short: "done", ttl: 86400, urgency: "normal" },
+  "decision-required": { title: { zh: "DSH \xB7 \u9700\u8981\u4F60\u7684\u51B3\u7B56", en: "DSH \xB7 Decision needed" }, short: "dec", ttl: 14400, urgency: "high" },
+  "task-interrupted": { title: { zh: "DSH \xB7 \u4EFB\u52A1\u5DF2\u4E2D\u65AD", en: "DSH \xB7 Task interrupted" }, short: "int", ttl: 21600, urgency: "high" },
+  "task-stuck": { title: { zh: "DSH \xB7 \u4EFB\u52A1\u7591\u4F3C\u5361\u4F4F", en: "DSH \xB7 Task appears stuck" }, short: "stk", ttl: 14400, urgency: "high" },
+  test: { title: { zh: "DSH \xB7 \u6D4B\u8BD5\u901A\u77E5", en: "DSH \xB7 Test notification" }, short: "test", ttl: 60, urgency: "high" }
 };
 var INTERRUPTED_TEXT = {
   "route-model": {
@@ -2301,39 +2233,27 @@ function bodyFor({ kind, locale, title, category, reasonCode, decision }) {
     const type = isRecord3(decision) ? decision.type : "";
     if (type === "approval") {
       const toolName = sanitizeText(decision.toolName, 80);
-      const text2 = en ? `Tool approval needed${toolName === "" ? "" : `: ${toolName}`}` : `\u5DE5\u5177\u5BA1\u6279${toolName === "" ? "" : `\uFF1A${toolName}`}`;
-      return en ? `${quotedTitle}${text2}` : `${quotedTitle}${text2}`;
+      const label = en ? "Tool approval needed" : "\u5DE5\u5177\u5BA1\u6279";
+      return `${quotedTitle}${label}${toolName === "" ? "" : `${en ? ": " : "\uFF1A"}${toolName}`}`;
     }
-    if (type === "question") {
+    if (type === "question" || type === "plan-review") {
       const detail = sanitizeText(decision.header || decision.question, 80);
-      const text2 = en ? `Question${detail === "" ? "" : `: ${detail}`}` : `\u9700\u8981\u56DE\u7B54${detail === "" ? "" : `\uFF1A${detail}`}`;
-      return en ? `${quotedTitle}${text2}` : `${quotedTitle}${text2}`;
-    }
-    if (type === "plan-review") {
-      const detail = sanitizeText(decision.header || decision.question, 80);
-      const text2 = en ? `Plan review${detail === "" ? "" : `: ${detail}`}` : `\u8BA1\u5212\u5F85\u786E\u8BA4${detail === "" ? "" : `\uFF1A${detail}`}`;
-      return en ? `${quotedTitle}${text2}` : `${quotedTitle}${text2}`;
+      const label = type === "question" ? en ? "Question" : "\u9700\u8981\u56DE\u7B54" : en ? "Plan review" : "\u8BA1\u5212\u5F85\u786E\u8BA4";
+      return `${quotedTitle}${label}${detail === "" ? "" : `${en ? ": " : "\uFF1A"}${detail}`}`;
     }
     if (type === "goal-paused") {
-      const text2 = en ? "The model paused the goal and is waiting for your decision" : "\u6A21\u578B\u5DF2\u6682\u505C\u76EE\u6807\uFF0C\u7B49\u5F85\u4F60\u51B3\u5B9A\u662F\u5426\u7EE7\u7EED";
-      return en ? `${quotedTitle}${text2}` : `${quotedTitle}${text2}`;
+      return `${quotedTitle}${en ? "The model paused the goal and is waiting for your decision" : "\u6A21\u578B\u5DF2\u6682\u505C\u76EE\u6807\uFF0C\u7B49\u5F85\u4F60\u51B3\u5B9A\u662F\u5426\u7EE7\u7EED"}`;
     }
-    const text = en ? "The task is paused and waiting for you" : "\u4EFB\u52A1\u6682\u505C\uFF0C\u7B49\u5F85\u4F60\u7684\u5904\u7406";
-    return en ? `${quotedTitle}${text}` : `${quotedTitle}${text}`;
+    return `${quotedTitle}${en ? "The task is paused and waiting for you" : "\u4EFB\u52A1\u6682\u505C\uFF0C\u7B49\u5F85\u4F60\u7684\u5904\u7406"}`;
   }
   if (kind === "task-interrupted") {
     const entry = INTERRUPTED_TEXT[category] ?? INTERRUPTED_TEXT.other;
-    const text = en ? entry.en : entry.zh;
-    return en ? `${quotedTitle}${text}` : `${quotedTitle}${text}`;
+    return `${quotedTitle}${en ? entry.en : entry.zh}`;
   }
   if (kind === "task-stuck") {
-    if (category === "goal-blocked") {
-      const entry = GOAL_BLOCKED_TEXT[reasonCode] ?? GOAL_BLOCKED_TEXT.default;
-      const text2 = en ? entry.en : entry.zh;
-      return en ? `${quotedTitle}${text2}` : `${quotedTitle}${text2}`;
-    }
-    const text = en ? "The model route keeps retrying; consider switching models" : "\u6A21\u578B\u8DEF\u7531\u6301\u7EED\u91CD\u8BD5\uFF0C\u5EFA\u8BAE\u8003\u8651\u5207\u6362\u6A21\u578B";
-    return en ? `${quotedTitle}${text}` : `${quotedTitle}${text}`;
+    const entry = category === "goal-blocked" ? GOAL_BLOCKED_TEXT[reasonCode] ?? GOAL_BLOCKED_TEXT.default : null;
+    const text = entry !== null ? en ? entry.en : entry.zh : en ? "The model route keeps retrying; consider switching models" : "\u6A21\u578B\u8DEF\u7531\u6301\u7EED\u91CD\u8BD5\uFF0C\u5EFA\u8BAE\u8003\u8651\u5207\u6362\u6A21\u578B";
+    return `${quotedTitle}${text}`;
   }
   if (kind === "test") {
     return en ? "EasyDSH push delivery works. You will be notified when tasks finish, stop, or need a decision." : "EasyDSH \u63A8\u9001\u94FE\u8DEF\u6B63\u5E38\uFF0C\u4EFB\u52A1\u5B8C\u6210\u3001\u4E2D\u65AD\u6216\u9700\u8981\u51B3\u7B56\u65F6\u4F1A\u901A\u77E5\u4F60\u3002";
@@ -2352,14 +2272,12 @@ function renderNotification({
   now = Date.now()
 }) {
   const lang = locale === "en" ? "en" : "zh";
-  const safeKind = Object.hasOwn(KIND_TITLES, kind) ? kind : "task-interrupted";
+  const safeKind = Object.hasOwn(KIND_META, kind) ? kind : "task-interrupted";
+  const meta = KIND_META[safeKind];
   const titleText = sanitizeText(sessionTitle, 36);
-  const title = KIND_TITLES[safeKind][lang];
+  const title = meta.title[lang];
   const body = clipText(bodyFor({ kind: safeKind, locale: lang, title: titleText, category, reasonCode, decision }), 160);
-  const h12 = sessionHash(sessionId);
-  const short = KIND_SHORT[safeKind];
-  const tag = `ed-${short}-${h12}`;
-  const delivery = KIND_DELIVERY[safeKind];
+  const tag = `ed-${meta.short}-${sessionHash(sessionId)}`;
   const payload = {
     v: 1,
     id: notificationId(dedupeKey || `${safeKind}:${sessionId}:${now}`),
@@ -2372,8 +2290,8 @@ function renderNotification({
   };
   return {
     payload,
-    ttl: delivery.ttl,
-    urgency: delivery.urgency,
+    ttl: meta.ttl,
+    urgency: meta.urgency,
     ...safeKind === "test" ? {} : { topic: tag }
   };
 }
@@ -2396,7 +2314,6 @@ function createState(sid) {
     lastTurn: 0,
     lastTurnEnd: null,
     completionTimer: null,
-    goalCompleted: false,
     goalSeen: false,
     goalsServiceSeen: false,
     subagentSeen: false,
@@ -2407,8 +2324,7 @@ function createState(sid) {
     approvalCallIds: /* @__PURE__ */ new Map(),
     retryWindow: null,
     errorTurn: null,
-    dedupe: /* @__PURE__ */ new Set(),
-    dedupeOrder: []
+    dedupe: /* @__PURE__ */ new Map()
   };
 }
 function createPushPolicy({
@@ -2439,13 +2355,20 @@ function createPushPolicy({
     }
     return state;
   }
+  function stateForAgent(agent, create = true) {
+    if (!isTopLevelSession(agent?.session)) return void 0;
+    const sid = agentIdOf(agent);
+    if (sid === "") return void 0;
+    if (!create) return sessions.get(sid);
+    const state = ensureState(sid);
+    state.session = agent.session;
+    return state;
+  }
   function rememberDedupe(state, key) {
     if (state.dedupe.has(key)) return false;
-    state.dedupe.add(key);
-    state.dedupeOrder.push(key);
-    while (state.dedupeOrder.length > MAX_DEDUPE_ENTRIES_PER_SESSION) {
-      const oldest = state.dedupeOrder.shift();
-      state.dedupe.delete(oldest);
+    state.dedupe.set(key, true);
+    while (state.dedupe.size > MAX_DEDUPE_ENTRIES_PER_SESSION) {
+      state.dedupe.delete(state.dedupe.keys().next().value);
     }
     return true;
   }
@@ -2495,31 +2418,36 @@ function createPushPolicy({
     }
     return true;
   }
-  function clearCompletion(state) {
-    if (state.completionTimer !== null) {
-      clearTimeoutFn(state.completionTimer);
-      state.completionTimer = null;
+  function clearTimer(owner, field = "timer") {
+    if (owner[field] !== null) {
+      clearTimeoutFn(owner[field]);
+      owner[field] = null;
+    }
+  }
+  function clearStateTimers(state) {
+    clearTimer(state, "completionTimer");
+    for (const entry of state.pauses) clearTimer(entry);
+    for (const entry of state.pendingDecisions.values()) clearTimer(entry);
+  }
+  function cancelPending(dispatchKey) {
+    try {
+      sender?.cancelPending?.(dispatchKey);
+    } catch {
     }
   }
   function scheduleCompletion(state, { purpose = "completed", turn, epoch = state.epoch, delay = COMPLETION_DEBOUNCE_MS } = {}) {
-    clearCompletion(state);
+    clearTimer(state, "completionTimer");
     state.completionTimer = setTimeoutFn(() => {
       state.completionTimer = null;
       void verifyTaskCompleted(state, { epoch, turn, purpose });
     }, delay);
   }
-  function rescheduleForPurpose(state, epoch, turn, purpose) {
-    scheduleCompletion(state, { purpose, turn, epoch });
-  }
   function markRunning(state) {
     state.seenRunning = true;
     state.epoch += 1;
     state.lastTurnEnd = null;
-    clearCompletion(state);
-    try {
-      sender?.cancelPending?.(`task-completed:${state.sid}`);
-    } catch {
-    }
+    clearTimer(state, "completionTimer");
+    cancelPending(`task-completed:${state.sid}`);
   }
   async function probeMaintenance(agent) {
     let whenIdle;
@@ -2571,7 +2499,7 @@ function createPushPolicy({
     if (disposed || state.epoch !== epoch) return "stale";
     if (maintenance === "unknown") return "unknown";
     if (maintenance === "busy") {
-      rescheduleForPurpose(state, epoch, turn, purpose);
+      scheduleCompletion(state, { purpose, turn, epoch });
       return "deferred";
     }
     for (const scope of [void 0, sid]) {
@@ -2633,7 +2561,7 @@ function createPushPolicy({
       if (disposed || state.epoch !== epoch) return "stale";
       if (typeof joined !== "boolean") return "unknown";
       if (joined === true) {
-        rescheduleForPurpose(state, epoch, turn, purpose);
+        scheduleCompletion(state, { purpose, turn, epoch });
         return "deferred";
       }
     }
@@ -2664,7 +2592,7 @@ function createPushPolicy({
     const sid = state.sid;
     if (kind === "completed") return;
     if (kind === "error") {
-      clearCompletion(state);
+      clearTimer(state, "completionTimer");
       state.retryWindow = null;
       state.errorTurn = turn;
       const { category } = classifyLlmFailure(reason.error);
@@ -2673,24 +2601,24 @@ function createPushPolicy({
       return;
     }
     if (kind === "max-tokens") {
-      clearCompletion(state);
+      clearTimer(state, "completionTimer");
       const dedupeKey = `task-interrupted:${sid}:turn:${turn}:max-tokens`;
       emitNotification(state, { kind: "task-interrupted", dedupeKey, dispatchKey: dedupeKey, category: "max-tokens" });
       return;
     }
     if (kind === "blocked") {
-      clearCompletion(state);
+      clearTimer(state, "completionTimer");
       scheduleCompletion(state, { purpose: "blocked", turn, epoch: state.epoch });
       return;
     }
     if (kind === "aborted") {
       const cause = isRecord3(reason.reason) ? reason.reason.kind : void 0;
       if (cause === "disposed" || cause === "parent" || cause === "hook") {
-        clearCompletion(state);
+        clearTimer(state, "completionTimer");
         const dedupeKey = `task-interrupted:${sid}:turn:${turn}:aborted:${cause}`;
         emitNotification(state, { kind: "task-interrupted", dedupeKey, dispatchKey: dedupeKey, category: "aborted" });
       } else if (cause === "user" || cause === "legacy") {
-        clearCompletion(state);
+        clearTimer(state, "completionTimer");
         state.retryWindow = null;
       }
     }
@@ -2737,33 +2665,21 @@ function createPushPolicy({
   function latestPause(state) {
     return state.pauses.length === 0 ? void 0 : state.pauses[state.pauses.length - 1];
   }
-  function upgradePause(state, pauseEntry) {
-    if (pauseEntry.timer !== null) {
-      clearTimeoutFn(pauseEntry.timer);
-      pauseEntry.timer = null;
-    }
+  function upgradePause(pauseEntry) {
+    clearTimer(pauseEntry);
     pauseEntry.upgraded = true;
-    try {
-      sender?.cancelPending?.(pauseEntry.dispatchKey);
-    } catch {
-    }
+    cancelPending(pauseEntry.dispatchKey);
   }
   function cancelDecisionEntry(state, key, entry) {
-    if (entry.timer !== null) {
-      clearTimeoutFn(entry.timer);
-      entry.timer = null;
-    }
+    clearTimer(entry);
     entry.cancelled = true;
     state.pendingDecisions.delete(key);
-    try {
-      sender?.cancelPending?.(entry.dispatchKey);
-    } catch {
-    }
+    cancelPending(entry.dispatchKey);
   }
   function scheduleDecision(state, dedupeKey, entry, decision) {
     const previous = state.pendingDecisions.get(dedupeKey);
     if (previous !== void 0) {
-      if (previous.timer !== null) clearTimeoutFn(previous.timer);
+      clearTimer(previous);
       previous.cancelled = true;
     }
     state.pendingDecisions.set(dedupeKey, entry);
@@ -2794,12 +2710,9 @@ function createPushPolicy({
   }
   function handleApprovalRequest(req) {
     if (!isRecord3(req)) return;
-    const agent = req.agent;
-    if (!isTopLevelSession(agent?.session)) return;
-    const sid = agentIdOf(agent);
-    if (sid === "") return;
-    const state = ensureState(sid);
-    state.session = agent.session;
+    const state = stateForAgent(req.agent);
+    if (state === void 0) return;
+    const sid = state.sid;
     const callId = typeof req.callId === "string" && req.callId !== "" ? req.callId : void 0;
     const pauseEntry = latestPause(state);
     const pauseId = pauseEntry?.pauseId;
@@ -2808,7 +2721,7 @@ function createPushPolicy({
     let dispatchKey = dedupeKey;
     if (pauseEntry !== void 0) {
       dispatchKey = pauseEntry.dispatchKey;
-      upgradePause(state, pauseEntry);
+      upgradePause(pauseEntry);
     }
     const entry = { timer: null, dispatchKey, pauseId, callId, kind: "approval", cancelled: false };
     scheduleDecision(state, dedupeKey, entry, {
@@ -2826,17 +2739,9 @@ function createPushPolicy({
     const intent = isRecord3(first.intent) ? first.intent : void 0;
     const type = intent?.kind === "plan-review" ? "plan-review" : intent?.kind === "approval" ? "approval" : "question";
     const agent = req.agent;
-    let sid = "global";
-    let state;
-    if (agent !== void 0 && agent !== null) {
-      if (!isTopLevelSession(agent?.session)) return;
-      sid = agentIdOf(agent);
-      if (sid === "") return;
-      state = ensureState(sid);
-      state.session = agent.session;
-    } else {
-      state = ensureState("global");
-    }
+    const state = agent !== void 0 && agent !== null ? stateForAgent(agent) : ensureState("global");
+    if (state === void 0) return;
+    const sid = state.sid;
     const waitCallId = isRecord3(req.wait) && typeof req.wait.callId === "string" && req.wait.callId !== "" ? req.wait.callId : void 0;
     const intentCallId = typeof intent?.callId === "string" && intent.callId !== "" ? intent.callId : void 0;
     const timeoutId = isRecord3(req.timeout) && typeof req.timeout.id === "string" && req.timeout.id !== "" ? req.timeout.id : void 0;
@@ -2847,7 +2752,7 @@ function createPushPolicy({
     let dispatchKey = dedupeKey;
     if (pauseEntry !== void 0) {
       dispatchKey = pauseEntry.dispatchKey;
-      upgradePause(state, pauseEntry);
+      upgradePause(pauseEntry);
     }
     const entry = {
       timer: null,
@@ -2876,184 +2781,143 @@ function createPushPolicy({
       if (callId !== void 0 && entry.callId === callId) cancelDecisionEntry(state, key, entry);
     }
   }
+  function guard(label, fn) {
+    return (...args) => {
+      try {
+        fn(...args);
+      } catch (error) {
+        logger?.warn?.(label, { code: error?.code ?? "unknown" });
+      }
+    };
+  }
   function onAgentStatus(payload) {
-    try {
-      const { agent, status } = isRecord3(payload) ? payload : {};
-      if (!isTopLevelSession(agent?.session)) return;
-      const sid = agentIdOf(agent);
-      if (sid === "") return;
-      const state = ensureState(sid);
-      state.session = agent.session;
-      state.lastStatus = status;
-      if (status === "running") {
-        markRunning(state);
-        return;
-      }
-      if (status === "idle" && state.seenRunning === true && state.lastTurnEnd?.kind === "completed" && state.pauses.length === 0 && state.activeSubagents.size === 0) {
-        scheduleCompletion(state, {
-          purpose: "completed",
-          turn: state.lastTurnEnd.turn,
-          epoch: state.epoch
-        });
-      }
-    } catch (error) {
-      logger?.warn?.("easydsh: \u5904\u7406 agent/status \u5931\u8D25", { code: error?.code ?? "unknown" });
+    const { agent, status } = isRecord3(payload) ? payload : {};
+    const state = stateForAgent(agent);
+    if (state === void 0) return;
+    state.lastStatus = status;
+    if (status === "running") {
+      markRunning(state);
+      return;
+    }
+    if (status === "idle" && state.seenRunning === true && state.lastTurnEnd?.kind === "completed" && state.pauses.length === 0 && state.activeSubagents.size === 0) {
+      scheduleCompletion(state, {
+        purpose: "completed",
+        turn: state.lastTurnEnd.turn,
+        epoch: state.epoch
+      });
     }
   }
   function onAgentError(payload) {
-    try {
-      const { agent, turn, error } = isRecord3(payload) ? payload : {};
-      if (!isTopLevelSession(agent?.session)) return;
-      const sid = agentIdOf(agent);
-      if (sid === "") return;
-      const state = ensureState(sid);
-      state.session = agent.session;
-      const errTurn = Number.isInteger(turn) ? turn : state.lastTurn;
-      queueMicrotask(() => {
-        try {
-          if (disposed) return;
-          if (state.errorTurn === errTurn) return;
-          state.errorTurn = errTurn;
-          const { category } = classifyLlmFailure(error);
-          const dedupeKey = `task-interrupted:${sid}:turn:${errTurn}:error`;
-          emitNotification(state, { kind: "task-interrupted", dedupeKey, dispatchKey: dedupeKey, category });
-        } catch (microError) {
-          logger?.warn?.("easydsh: \u5904\u7406 agent/error \u5931\u8D25", { code: microError?.code ?? "unknown" });
-        }
-      });
-    } catch (error) {
-      logger?.warn?.("easydsh: \u5904\u7406 agent/error \u5931\u8D25", { code: error?.code ?? "unknown" });
-    }
+    const { agent, turn, error } = isRecord3(payload) ? payload : {};
+    const state = stateForAgent(agent);
+    if (state === void 0) return;
+    const sid = state.sid;
+    const errTurn = Number.isInteger(turn) ? turn : state.lastTurn;
+    queueMicrotask(() => {
+      try {
+        if (disposed) return;
+        if (state.errorTurn === errTurn) return;
+        state.errorTurn = errTurn;
+        const { category } = classifyLlmFailure(error);
+        const dedupeKey = `task-interrupted:${sid}:turn:${errTurn}:error`;
+        emitNotification(state, { kind: "task-interrupted", dedupeKey, dispatchKey: dedupeKey, category });
+      } catch (microError) {
+        logger?.warn?.("easydsh: \u5904\u7406 agent/error \u5931\u8D25", { code: microError?.code ?? "unknown" });
+      }
+    });
   }
   function onAgentPaused(payload) {
-    try {
-      const { agent, id } = isRecord3(payload) ? payload : {};
-      if (!isTopLevelSession(agent?.session)) return;
-      const sid = agentIdOf(agent);
-      if (sid === "") return;
-      const state = ensureState(sid);
-      state.session = agent.session;
-      const pauseId = typeof id === "string" ? id : String(id ?? "");
-      const dispatchKey = `decision:${sid}:pause:${pauseId}`;
-      const entry = { pauseId, dispatchKey, timer: null, upgraded: false, resumed: false };
-      state.pauses.push(entry);
-      entry.timer = setTimeoutFn(() => {
-        entry.timer = null;
-        if (disposed || entry.resumed || entry.upgraded) return;
-        emitNotification(state, {
-          kind: "decision-required",
-          dedupeKey: `decision:${sid}:pause:${pauseId}`,
-          dispatchKey,
-          decision: { type: "pause" }
-        });
-      }, DECISION_GRACE_MS);
-    } catch (error) {
-      logger?.warn?.("easydsh: \u5904\u7406 agent/paused \u5931\u8D25", { code: error?.code ?? "unknown" });
-    }
+    const { agent, id } = isRecord3(payload) ? payload : {};
+    const state = stateForAgent(agent);
+    if (state === void 0) return;
+    const sid = state.sid;
+    const pauseId = typeof id === "string" ? id : String(id ?? "");
+    const dispatchKey = `decision:${sid}:pause:${pauseId}`;
+    const entry = { pauseId, dispatchKey, timer: null, upgraded: false, resumed: false };
+    state.pauses.push(entry);
+    entry.timer = setTimeoutFn(() => {
+      entry.timer = null;
+      if (disposed || entry.resumed || entry.upgraded) return;
+      emitNotification(state, {
+        kind: "decision-required",
+        dedupeKey: `decision:${sid}:pause:${pauseId}`,
+        dispatchKey,
+        decision: { type: "pause" }
+      });
+    }, DECISION_GRACE_MS);
   }
   function onAgentResumed(payload) {
-    try {
-      const { agent, id } = isRecord3(payload) ? payload : {};
-      if (!isTopLevelSession(agent?.session)) return;
-      const sid = agentIdOf(agent);
-      const state = sessions.get(sid);
-      if (state === void 0) return;
-      const pauseId = typeof id === "string" ? id : String(id ?? "");
-      const index = state.pauses.findIndex((entry) => entry.pauseId === pauseId);
-      let dispatchKey = `decision:${sid}:pause:${pauseId}`;
-      if (index >= 0) {
-        const [entry] = state.pauses.splice(index, 1);
-        entry.resumed = true;
-        if (entry.timer !== null) {
-          clearTimeoutFn(entry.timer);
-          entry.timer = null;
-        }
-        dispatchKey = entry.dispatchKey;
-      }
-      for (const [key, entry] of [...state.pendingDecisions]) {
-        if (entry.pauseId === pauseId) cancelDecisionEntry(state, key, entry);
-      }
-      try {
-        sender?.cancelPending?.(dispatchKey);
-      } catch {
-      }
-    } catch (error) {
-      logger?.warn?.("easydsh: \u5904\u7406 agent/resumed \u5931\u8D25", { code: error?.code ?? "unknown" });
+    const { agent, id } = isRecord3(payload) ? payload : {};
+    const state = stateForAgent(agent, false);
+    if (state === void 0) return;
+    const sid = state.sid;
+    const pauseId = typeof id === "string" ? id : String(id ?? "");
+    const index = state.pauses.findIndex((entry) => entry.pauseId === pauseId);
+    let dispatchKey = `decision:${sid}:pause:${pauseId}`;
+    if (index >= 0) {
+      const [entry] = state.pauses.splice(index, 1);
+      entry.resumed = true;
+      clearTimer(entry);
+      dispatchKey = entry.dispatchKey;
     }
+    for (const [key, entry] of [...state.pendingDecisions]) {
+      if (entry.pauseId === pauseId) cancelDecisionEntry(state, key, entry);
+    }
+    cancelPending(dispatchKey);
   }
   function onAgentDisposed(payload) {
-    try {
-      const { agent } = isRecord3(payload) ? payload : {};
-      if (!isTopLevelSession(agent?.session)) return;
-      const sid = agentIdOf(agent);
-      const state = sessions.get(sid);
-      if (state === void 0) return;
-      clearCompletion(state);
-      for (const entry of state.pauses) {
-        if (entry.timer !== null) clearTimeoutFn(entry.timer);
-      }
-      for (const entry of state.pendingDecisions.values()) {
-        if (entry.timer !== null) clearTimeoutFn(entry.timer);
-      }
-      state.pauses = [];
-      state.pendingDecisions.clear();
-      state.retryWindow = null;
-      try {
-        sender?.cancelPending?.(`task-completed:${sid}`);
-      } catch {
-      }
-      sessions.delete(sid);
-      for (const [child, root] of [...subagentRoots]) {
-        if (root === sid) subagentRoots.delete(child);
-      }
-    } catch (error) {
-      logger?.warn?.("easydsh: \u5904\u7406 agent/disposed \u5931\u8D25", { code: error?.code ?? "unknown" });
+    const { agent } = isRecord3(payload) ? payload : {};
+    const state = stateForAgent(agent, false);
+    if (state === void 0) return;
+    const sid = state.sid;
+    clearStateTimers(state);
+    state.pauses = [];
+    state.pendingDecisions.clear();
+    state.retryWindow = null;
+    cancelPending(`task-completed:${sid}`);
+    sessions.delete(sid);
+    for (const [child, root] of [...subagentRoots]) {
+      if (root === sid) subagentRoots.delete(child);
     }
   }
   function onSessionEvent(session, event) {
-    try {
-      if (!isTopLevelSession(session) || !isRecord3(event) || typeof event.type !== "string") return;
-      const sid = session?.id;
-      if (typeof sid !== "string" || sid === "") return;
-      const state = ensureState(sid);
-      state.session = session;
-      const data = isRecord3(event.data) ? event.data : {};
-      switch (event.type) {
-        case "turn/start":
-          markRunning(state);
-          state.retryWindow = null;
-          state.goalCompleted = false;
-          if (typeof data.turn === "number") state.lastTurn = data.turn;
-          return;
-        case "step/start":
-          markRunning(state);
-          return;
-        case "turn/end":
-          handleTurnEnd(state, data);
-          return;
-        case "job/settled":
-          handleJobSettled(state);
-          return;
-        case "llm/retry":
-          handleLlmRetry(state, data);
-          return;
-        case "approval/asked":
-          if (typeof data.id === "string" && typeof data.callId === "string") {
-            state.approvalCallIds.set(data.id, data.callId);
-          }
-          return;
-        case "approval/decided":
-          handleApprovalDecided(state, data);
-          return;
-        case "goal/change":
-          state.goalSeen = true;
-          if (data.operation === "complete") state.goalCompleted = true;
-          return;
-        default:
-          return;
-      }
-    } catch (error) {
-      logger?.warn?.("easydsh: \u5904\u7406 session/event \u5931\u8D25", { code: error?.code ?? "unknown" });
+    if (!isTopLevelSession(session) || !isRecord3(event) || typeof event.type !== "string") return;
+    const sid = session?.id;
+    if (typeof sid !== "string" || sid === "") return;
+    const state = ensureState(sid);
+    state.session = session;
+    const data = isRecord3(event.data) ? event.data : {};
+    switch (event.type) {
+      case "turn/start":
+        markRunning(state);
+        state.retryWindow = null;
+        if (typeof data.turn === "number") state.lastTurn = data.turn;
+        return;
+      case "step/start":
+        markRunning(state);
+        return;
+      case "turn/end":
+        handleTurnEnd(state, data);
+        return;
+      case "job/settled":
+        handleJobSettled(state);
+        return;
+      case "llm/retry":
+        handleLlmRetry(state, data);
+        return;
+      case "approval/asked":
+        if (typeof data.id === "string" && typeof data.callId === "string") {
+          state.approvalCallIds.set(data.id, data.callId);
+        }
+        return;
+      case "approval/decided":
+        handleApprovalDecided(state, data);
+        return;
+      case "goal/change":
+        state.goalSeen = true;
+        return;
+      default:
+        return;
     }
   }
   function onApprovalRequest(req, next) {
@@ -3073,89 +2937,71 @@ function createPushPolicy({
     return next();
   }
   function onGoalChanged(payload) {
-    try {
-      const { agent, change } = isRecord3(payload) ? payload : {};
-      if (!isTopLevelSession(agent?.session)) return;
-      const sid = agentIdOf(agent);
-      if (sid === "") return;
-      const state = ensureState(sid);
-      state.session = agent.session;
-      state.goalSeen = true;
-      if (!isRecord3(change)) return;
-      const operation = change.operation;
-      const goal = isRecord3(change.goal) ? change.goal : void 0;
-      if (operation === "complete") {
-        state.goalCompleted = true;
-        return;
+    const { agent, change } = isRecord3(payload) ? payload : {};
+    const state = stateForAgent(agent);
+    if (state === void 0) return;
+    const sid = state.sid;
+    state.goalSeen = true;
+    if (!isRecord3(change)) return;
+    const operation = change.operation;
+    const goal = isRecord3(change.goal) ? change.goal : void 0;
+    if (operation === "complete" || operation === "clear" || goal === void 0) return;
+    if (operation === "block") {
+      const reasonCode = typeof goal.blockedReason?.code === "string" ? goal.blockedReason.code : "";
+      const dedupeKey = `goal-blocked:${sid}:${goal.id}:${goal.revision}`;
+      emitNotification(state, {
+        kind: "task-stuck",
+        dedupeKey,
+        dispatchKey: dedupeKey,
+        category: "goal-blocked",
+        reasonCode
+      });
+      return;
+    }
+    if (operation === "pause") {
+      let initiator;
+      try {
+        initiator = readService2("agents")?.currentInitiator?.();
+      } catch {
+        initiator = void 0;
       }
-      if (operation === "clear" || goal === void 0) return;
-      if (operation === "block") {
-        const reasonCode = typeof goal.blockedReason?.code === "string" ? goal.blockedReason.code : "";
-        const dedupeKey = `goal-blocked:${sid}:${goal.id}:${goal.revision}`;
-        emitNotification(state, {
-          kind: "task-stuck",
-          dedupeKey,
-          dispatchKey: dedupeKey,
-          category: "goal-blocked",
-          reasonCode
-        });
-        return;
-      }
-      if (operation === "pause") {
-        let initiator;
-        try {
-          initiator = readService2("agents")?.currentInitiator?.();
-        } catch {
-          initiator = void 0;
-        }
-        if (initiator !== agent) return;
-        const dedupeKey = `goal-paused:${sid}:${goal.id}:${goal.revision}`;
-        emitNotification(state, {
-          kind: "decision-required",
-          dedupeKey,
-          dispatchKey: dedupeKey,
-          decision: { type: "goal-paused" }
-        });
-      }
-    } catch (error) {
-      logger?.warn?.("easydsh: \u5904\u7406 goal/changed \u5931\u8D25", { code: error?.code ?? "unknown" });
+      if (initiator !== agent) return;
+      const dedupeKey = `goal-paused:${sid}:${goal.id}:${goal.revision}`;
+      emitNotification(state, {
+        kind: "decision-required",
+        dedupeKey,
+        dispatchKey: dedupeKey,
+        decision: { type: "goal-paused" }
+      });
     }
   }
   function onSubagentStart(info) {
-    try {
-      if (!isRecord3(info)) return;
-      const parent = typeof info.parentSessionId === "string" ? info.parentSessionId : "";
-      const runId = typeof info.runId === "string" ? info.runId : "";
-      const childId = typeof info.id === "string" ? info.id : "";
-      if (parent === "" || runId === "") return;
-      const root = subagentRoots.get(parent) ?? parent;
-      if (childId !== "") subagentRoots.set(childId, root);
-      let state = sessions.get(root);
-      if (state === void 0 && root === parent) state = ensureState(root);
-      if (state === void 0) return;
-      state.subagentSeen = true;
-      state.activeSubagents.add(runId);
-      clearCompletion(state);
-    } catch (error) {
-      logger?.warn?.("easydsh: \u5904\u7406 subagent/start \u5931\u8D25", { code: error?.code ?? "unknown" });
-    }
+    if (!isRecord3(info)) return;
+    const parent = typeof info.parentSessionId === "string" ? info.parentSessionId : "";
+    const runId = typeof info.runId === "string" ? info.runId : "";
+    const childId = typeof info.id === "string" ? info.id : "";
+    if (parent === "" || runId === "") return;
+    const root = subagentRoots.get(parent) ?? parent;
+    if (childId !== "") subagentRoots.set(childId, root);
+    let state = sessions.get(root);
+    if (state === void 0 && root === parent) state = ensureState(root);
+    if (state === void 0) return;
+    state.subagentSeen = true;
+    state.activeSubagents.add(runId);
+    clearTimer(state, "completionTimer");
   }
   function onSubagentEnd(info) {
-    try {
-      if (!isRecord3(info)) return;
-      const parent = typeof info.parentSessionId === "string" ? info.parentSessionId : "";
-      const runId = typeof info.runId === "string" ? info.runId : "";
-      const childId = typeof info.id === "string" ? info.id : "";
-      const root = subagentRoots.get(parent) ?? parent;
-      const state = sessions.get(root);
-      if (state !== void 0) {
-        state.subagentSeen = true;
-        if (runId !== "") state.activeSubagents.delete(runId);
-      }
-      if (childId !== "") subagentRoots.delete(childId);
-    } catch (error) {
-      logger?.warn?.("easydsh: \u5904\u7406 subagent/end \u5931\u8D25", { code: error?.code ?? "unknown" });
+    if (!isRecord3(info)) return;
+    const parent = typeof info.parentSessionId === "string" ? info.parentSessionId : "";
+    const runId = typeof info.runId === "string" ? info.runId : "";
+    const childId = typeof info.id === "string" ? info.id : "";
+    const root = subagentRoots.get(parent) ?? parent;
+    const state = sessions.get(root);
+    if (state !== void 0) {
+      state.subagentSeen = true;
+      if (runId !== "") state.activeSubagents.delete(runId);
     }
+    if (childId !== "") subagentRoots.delete(childId);
   }
   function register(name2, handler, options) {
     if (typeof ctx?.on !== "function") return;
@@ -3166,17 +3012,17 @@ function createPushPolicy({
       logger?.warn?.("easydsh: \u8BA2\u9605\u63A8\u9001\u4E8B\u4EF6\u5931\u8D25", { event: name2, code: error?.code ?? "unknown" });
     }
   }
-  register("agent/status", onAgentStatus);
-  register("agent/error", onAgentError);
-  register("agent/paused", onAgentPaused);
-  register("agent/resumed", onAgentResumed);
-  register("agent/disposed", onAgentDisposed);
-  register("session/event", onSessionEvent);
+  register("agent/status", guard("easydsh: \u5904\u7406 agent/status \u5931\u8D25", onAgentStatus));
+  register("agent/error", guard("easydsh: \u5904\u7406 agent/error \u5931\u8D25", onAgentError));
+  register("agent/paused", guard("easydsh: \u5904\u7406 agent/paused \u5931\u8D25", onAgentPaused));
+  register("agent/resumed", guard("easydsh: \u5904\u7406 agent/resumed \u5931\u8D25", onAgentResumed));
+  register("agent/disposed", guard("easydsh: \u5904\u7406 agent/disposed \u5931\u8D25", onAgentDisposed));
+  register("session/event", guard("easydsh: \u5904\u7406 session/event \u5931\u8D25", onSessionEvent));
   register("approval/request", onApprovalRequest, { prepend: true });
   register("user-questions/request", onUserQuestionsRequest, { prepend: true });
-  register("goal/changed", onGoalChanged);
-  register("subagent/start", onSubagentStart);
-  register("subagent/end", onSubagentEnd);
+  register("goal/changed", guard("easydsh: \u5904\u7406 goal/changed \u5931\u8D25", onGoalChanged));
+  register("subagent/start", guard("easydsh: \u5904\u7406 subagent/start \u5931\u8D25", onSubagentStart));
+  register("subagent/end", guard("easydsh: \u5904\u7406 subagent/end \u5931\u8D25", onSubagentEnd));
   function canConfirmCompletion() {
     try {
       const agents = readService2("agents");
@@ -3194,15 +3040,7 @@ function createPushPolicy({
       } catch {
       }
     }
-    for (const state of sessions.values()) {
-      clearCompletion(state);
-      for (const entry of state.pauses) {
-        if (entry.timer !== null) clearTimeoutFn(entry.timer);
-      }
-      for (const entry of state.pendingDecisions.values()) {
-        if (entry.timer !== null) clearTimeoutFn(entry.timer);
-      }
-    }
+    for (const state of sessions.values()) clearStateTimers(state);
     sessions.clear();
     subagentRoots.clear();
   }
@@ -3210,7 +3048,7 @@ function createPushPolicy({
 }
 
 // src/push-crypto.js
-import { createCipheriv, createECDH, createHash as createHash2, createPrivateKey, hkdfSync, randomBytes, sign } from "node:crypto";
+import { createCipheriv, createECDH, createPrivateKey, hkdfSync, randomBytes, sign } from "node:crypto";
 var MAX_PLAINTEXT_BYTES = 3993;
 var VAPID_JWT_TTL_SECONDS = 43200;
 var VAPID_JWT_REFRESH_MS = 6 * 60 * 60 * 1e3;
@@ -3453,7 +3291,7 @@ ${pub}`;
 };
 
 // src/push-store.js
-import { createHash as createHash3 } from "node:crypto";
+import { createHash as createHash2 } from "node:crypto";
 var VAPID_PRIVATE_KEY_REF = "EASYDSH_VAPID_PRIVATE_KEY";
 var PUSH_SUBSCRIPTIONS_RECORD_KEY = "easydsh-admin/push-subscriptions";
 var MAX_SUBSCRIPTIONS = 20;
@@ -3514,7 +3352,7 @@ function isAllowedPushEndpoint(endpoint, { allowLoopbackEndpointsForTest = false
   return ALLOWED_PUSH_HOST_SUFFIXES.some((entry) => entry.startsWith(".") ? hostname.endsWith(entry) && hostname.length > entry.length : hostname === entry);
 }
 function deriveSubscriptionId(endpoint) {
-  return createHash3("sha256").update(String(endpoint)).digest("hex").slice(0, 16);
+  return createHash2("sha256").update(String(endpoint)).digest("hex").slice(0, 16);
 }
 function parseSubscribePayload(payload, { allowLoopbackEndpointsForTest = false, userAgent = "" } = {}) {
   if (!isRecord4(payload)) {
@@ -3876,7 +3714,6 @@ function createPushSender({
   let inFlight = 0;
   let lastTestAt = null;
   let disposed = false;
-  let taskSeq = 0;
   function logFailure(task, status, code) {
     logger?.warn?.("easydsh: \u63A8\u9001\u6295\u9012\u5931\u8D25", {
       id: task.subscription.id,
@@ -3893,8 +3730,21 @@ function createPushSender({
   function finish(task, outcome) {
     if (task.settled) return;
     task.settled = true;
-    task.outcome = outcome;
     if (typeof task.resolve === "function") task.resolve(outcome);
+  }
+  function fail(task, code, status = 0) {
+    recordError(code, task, status);
+    finish(task, "failed");
+  }
+  function cancelTask(task) {
+    task.cancelled = true;
+    finish(task, "cancelled");
+  }
+  function cancelWaitingTask(task) {
+    clearTimeoutFn(task.timer);
+    task.timer = null;
+    waiting.delete(task);
+    cancelTask(task);
   }
   function pendingCount() {
     return queue.length + waiting.size;
@@ -3905,21 +3755,14 @@ function createPushSender({
     if (index === -1) {
       for (const task of waiting) {
         if (task.kind !== "decision-required") {
-          clearTimeoutFn(task.timer);
-          task.timer = null;
-          waiting.delete(task);
-          task.cancelled = true;
-          finish(task, "cancelled");
+          cancelWaitingTask(task);
           return;
         }
       }
       index = 0;
     }
     const [evicted] = queue.splice(index, 1);
-    if (evicted !== void 0) {
-      evicted.cancelled = true;
-      finish(evicted, "cancelled");
-    }
+    if (evicted !== void 0) cancelTask(evicted);
   }
   function pump() {
     if (disposed) return;
@@ -3929,8 +3772,7 @@ function createPushSender({
       inFlight += 1;
       void runTask(task).catch((error) => {
         logger?.warn?.("easydsh: \u63A8\u9001\u6295\u9012\u5185\u90E8\u9519\u8BEF", { id: task.subscription.id, code: error?.code ?? "unknown" });
-        recordError("push-delivery-failed", task, 0);
-        finish(task, "failed");
+        fail(task, "push-delivery-failed");
       }).finally(() => {
         inFlight -= 1;
         pump();
@@ -3951,13 +3793,11 @@ function createPushSender({
       finish(task, "cancelled");
       return;
     }
-    task.waiting = true;
     waiting.add(task);
     const delay = Math.max(0, Math.min(DISPATCH_EXPIRE_MS, delayMs));
     task.timer = setTimeoutFn(() => {
       task.timer = null;
       waiting.delete(task);
-      task.waiting = false;
       if (task.cancelled || task.settled) {
         finish(task, "cancelled");
         return;
@@ -3972,9 +3812,7 @@ function createPushSender({
     return Math.round(base * jitter);
   }
   function makeTask({ subscription, payload, kind, ttl, urgency, topic, dispatchKey, track }) {
-    taskSeq += 1;
     const task = {
-      seq: taskSeq,
       subscription,
       payload,
       kind,
@@ -3986,9 +3824,7 @@ function createPushSender({
       authRetried: false,
       cancelled: false,
       settled: false,
-      waiting: false,
-      timer: null,
-      outcome: null
+      timer: null
     };
     if (track === true) {
       task.done = new Promise((resolve) => {
@@ -4015,8 +3851,7 @@ function createPushSender({
       return;
     }
     if (status === 413) {
-      recordError("payload-too-large", task, status);
-      finish(task, "failed");
+      fail(task, "payload-too-large", status);
       return;
     }
     if (status === 401 || status === 403) {
@@ -4026,8 +3861,7 @@ function createPushSender({
         queue.unshift(task);
         return;
       }
-      recordError("vapid-auth-rejected", task, status);
-      finish(task, "failed");
+      fail(task, "vapid-auth-rejected", status);
       return;
     }
     if (status === 429) {
@@ -4035,21 +3869,14 @@ function createPushSender({
         scheduleRetry(task, parseRetryAfter(res, now()));
         return;
       }
-      recordError("push-rate-limited", task, status);
-      finish(task, "failed");
+      fail(task, "push-rate-limited", status);
       return;
     }
-    if (status >= 500 || status === 0) {
-      if (task.attempts < maxAttempts) {
-        scheduleRetry(task, retryDelayFor(task.attempts));
-        return;
-      }
-      recordError("push-delivery-failed", task, status);
-      finish(task, "failed");
+    if ((status >= 500 || status === 0) && task.attempts < maxAttempts) {
+      scheduleRetry(task, retryDelayFor(task.attempts));
       return;
     }
-    recordError("push-delivery-failed", task, status);
-    finish(task, "failed");
+    fail(task, "push-delivery-failed", status);
   }
   async function runTask(task) {
     if (task.cancelled || task.settled) {
@@ -4058,8 +3885,7 @@ function createPushSender({
     }
     const endpoint = task.subscription.endpoint;
     if (!isAllowedPushEndpoint(endpoint, { allowLoopbackEndpointsForTest })) {
-      recordError("invalid-endpoint", task, 0);
-      finish(task, "failed");
+      fail(task, "invalid-endpoint");
       return;
     }
     task.attempts += 1;
@@ -4068,15 +3894,12 @@ function createPushSender({
     try {
       vapid = await store.ensureVapid();
     } catch (error) {
-      const code = error instanceof PushStoreError ? error.code : "vapid-unavailable";
-      recordError(code, task, 0);
-      finish(task, "failed");
+      fail(task, error instanceof PushStoreError ? error.code : "vapid-unavailable");
       return;
     }
     const subject = typeof getSubject === "function" ? getSubject() : null;
     if (typeof subject !== "string" || subject === "") {
-      recordError("vapid-unavailable", task, 0);
-      finish(task, "failed");
+      fail(task, "vapid-unavailable");
       return;
     }
     const controller = new AbortController();
@@ -4121,22 +3944,15 @@ function createPushSender({
         finish(task, "cancelled");
         return;
       }
-      if (error instanceof PushCryptoError) {
-        recordError(error.code, task, 0);
-        finish(task, "failed");
-        return;
-      }
-      if (error instanceof PushSenderError || error instanceof PushStoreError) {
-        recordError(error.code, task, 0);
-        finish(task, "failed");
+      if (error instanceof PushCryptoError || error instanceof PushSenderError || error instanceof PushStoreError) {
+        fail(task, error.code);
         return;
       }
       if (task.attempts < maxAttempts) {
         scheduleRetry(task, retryDelayFor(task.attempts));
         return;
       }
-      recordError("push-delivery-failed", task, 0);
-      finish(task, "failed");
+      fail(task, "push-delivery-failed");
       return;
     } finally {
       clearTimeoutFn(timer);
@@ -4187,18 +4003,12 @@ function createPushSender({
     let cancelled = 0;
     for (let i = queue.length - 1; i >= 0; i -= 1) {
       if (queue[i].dispatchKey !== dispatchKey) continue;
-      const [task] = queue.splice(i, 1);
-      task.cancelled = true;
-      finish(task, "cancelled");
+      cancelTask(queue.splice(i, 1)[0]);
       cancelled += 1;
     }
     for (const task of [...waiting]) {
       if (task.dispatchKey !== dispatchKey) continue;
-      clearTimeoutFn(task.timer);
-      task.timer = null;
-      waiting.delete(task);
-      task.cancelled = true;
-      finish(task, "cancelled");
+      cancelWaitingTask(task);
       cancelled += 1;
     }
     return cancelled;
@@ -4243,17 +4053,8 @@ function createPushSender({
   }
   function dispose() {
     disposed = true;
-    for (const task of queue.splice(0)) {
-      task.cancelled = true;
-      finish(task, "cancelled");
-    }
-    for (const task of [...waiting]) {
-      clearTimeoutFn(task.timer);
-      task.timer = null;
-      waiting.delete(task);
-      task.cancelled = true;
-      finish(task, "cancelled");
-    }
+    for (const task of queue.splice(0)) cancelTask(task);
+    for (const task of [...waiting]) cancelWaitingTask(task);
   }
   return { notify, cancelPending, test, getDiagnostics, dispose };
 }
@@ -4543,19 +4344,9 @@ function sourceFromDescribe(info) {
   if (info.source === "file") return "stored";
   return typeof info.source === "string" && info.source !== "" ? info.source : "env";
 }
-async function getTokenState(credentials) {
-  let info;
+async function describeCredentialRef(credentials, ref, { strict = false } = {}) {
   try {
-    info = await credentials.describe(TUNNEL_TOKEN_REF);
-  } catch (error) {
-    throw new AdminError(`\u8BFB\u53D6 DSH Credentials \u5931\u8D25\uFF1A${errorMessage(error)}`, 500, "credentials-error");
-  }
-  const described = sourceFromDescribe(info);
-  return described !== null ? { tokenConfigured: true, tokenSource: described } : { tokenConfigured: false, tokenSource: null };
-}
-async function getApiTokenState(credentials, { strict = false } = {}) {
-  try {
-    const info = await credentials.describe(CLOUDFLARE_API_TOKEN_REF);
+    const info = await credentials.describe(ref);
     const described = sourceFromDescribe(info);
     return { configured: described !== null, stored: described === "stored", source: described };
   } catch (error) {
@@ -4565,8 +4356,12 @@ async function getApiTokenState(credentials, { strict = false } = {}) {
     return { configured: false, stored: false, source: null };
   }
 }
+async function getTokenState(credentials) {
+  const state = await describeCredentialRef(credentials, TUNNEL_TOKEN_REF, { strict: true });
+  return { tokenConfigured: state.configured, tokenSource: state.source };
+}
 async function snapshotStoredApiToken(ctx) {
-  const state = await getApiTokenState(ctx.credentials, { strict: true });
+  const state = await describeCredentialRef(ctx.credentials, CLOUDFLARE_API_TOKEN_REF, { strict: true });
   if (!state.stored) return { stored: false, value: void 0 };
   let hit;
   try {
@@ -4595,7 +4390,7 @@ async function describeState(ctx, headers, remoteAddress = "", { strictApiToken 
   if (main === void 0) throw new AdminError("\u627E\u4E0D\u5230 easydsh \u914D\u7F6E\u884C\uFF08\u63D2\u4EF6\u672A\u5B89\u88C5\u6216\u672A\u6B63\u786E\u52A0\u8F7D\uFF09", 404, "missing-entry");
   const effective = entryConfig(main);
   const config = projectConfig(effective);
-  const apiTokenState = await getApiTokenState(ctx.credentials, { strict: strictApiToken });
+  const apiTokenState = await describeCredentialRef(ctx.credentials, CLOUDFLARE_API_TOKEN_REF, { strict: strictApiToken });
   const token = await getTokenState(ctx.credentials);
   const trusted = effectiveTrustedHosts(connection);
   const hostTrusted = isPublicHostTrusted(trusted, config.publicHostname);
@@ -4669,6 +4464,25 @@ function assertUpdateIdle(state = defaultUpdateState) {
     throw new AdminError("\u63D2\u4EF6\u6B63\u5728\u66F4\u65B0\uFF0C\u914D\u7F6E\u6682\u65F6\u53EA\u8BFB\uFF1B\u8BF7\u7A0D\u540E\u91CD\u8BD5\u3002", 409, "update-in-progress");
   }
 }
+function prepareLocalWrite(ctx, headers, body, remoteAddress = "") {
+  const { main, connection } = findEntries(ctx);
+  if (main === void 0) throw new AdminError("\u627E\u4E0D\u5230 easydsh \u914D\u7F6E\u884C\uFF08\u63D2\u4EF6\u672A\u5B89\u88C5\u6216\u672A\u6B63\u786E\u52A0\u8F7D\uFF09", 404, "missing-entry");
+  const current = projectConfig(entryConfig(main));
+  if (isViaCloudflare(headers, current.publicHostname, remoteAddress)) {
+    throw new AdminError("\u6B63\u5728\u7ECF Cloudflare \u516C\u7F51\u8BBF\u95EE\uFF1A\u4FDD\u5B58\u4F1A\u91CD\u542F\u96A7\u9053\u5E76\u65AD\u5F00\u5F53\u524D\u8FDE\u63A5\uFF0C\u6B64\u5904\u53EA\u8BFB\u3002\u8BF7\u5728\u672C\u673A DSH \u9875\u9762\uFF08localOrigin\uFF09\u7684 Plugins \u914D\u7F6E\u9875\u4FEE\u6539\u5E76\u4FDD\u5B58\u3002", 403, "remote-save-disabled");
+  }
+  if (!isRecord5(body)) throw new AdminError("\u8BF7\u6C42\u4F53\u5FC5\u987B\u662F JSON \u5BF9\u8C61", 400, "invalid-json");
+  return { main, connection, current };
+}
+function createAbortGuard(signal, message, code) {
+  const abortError = () => new AdminError(message, 503, code);
+  return {
+    abortError,
+    check() {
+      if (signal?.aborted === true) throw abortError();
+    }
+  };
+}
 function enqueueWrite(ctx, task) {
   const previous = writeQueues.get(ctx) ?? Promise.resolve();
   const current = previous.catch(() => {
@@ -4690,14 +4504,7 @@ async function saveConfig(ctx, headers, body, options = {}) {
   return enqueueWrite(ctx, () => saveConfigLocked(ctx, headers, body, options));
 }
 async function prepareSavePlan(ctx, headers, body, { remoteAddress = "", forceCredentialRevision = false, internalPatch } = {}) {
-  const { main, connection } = findEntries(ctx);
-  if (main === void 0) throw new AdminError("\u627E\u4E0D\u5230 easydsh \u914D\u7F6E\u884C\uFF08\u63D2\u4EF6\u672A\u5B89\u88C5\u6216\u672A\u6B63\u786E\u52A0\u8F7D\uFF09", 404, "missing-entry");
-  const effective = entryConfig(main);
-  const current = projectConfig(effective);
-  if (isViaCloudflare(headers, current.publicHostname, remoteAddress)) {
-    throw new AdminError("\u6B63\u5728\u7ECF Cloudflare \u516C\u7F51\u8BBF\u95EE\uFF1A\u4FDD\u5B58\u4F1A\u91CD\u542F\u96A7\u9053\u5E76\u65AD\u5F00\u5F53\u524D\u8FDE\u63A5\uFF0C\u6B64\u5904\u53EA\u8BFB\u3002\u8BF7\u5728\u672C\u673A DSH \u9875\u9762\uFF08localOrigin\uFF09\u7684 Plugins \u914D\u7F6E\u9875\u4FEE\u6539\u5E76\u4FDD\u5B58\u3002", 403, "remote-save-disabled");
-  }
-  if (!isRecord5(body)) throw new AdminError("\u8BF7\u6C42\u4F53\u5FC5\u987B\u662F JSON \u5BF9\u8C61", 400, "invalid-json");
+  const { main, connection, current } = prepareLocalWrite(ctx, headers, body, remoteAddress);
   const patch = sanitizeUiConfig(body.config);
   if (body.tunnelToken !== void 0 && typeof body.tunnelToken !== "string") throw new AdminError("tunnelToken \u5FC5\u987B\u662F\u5B57\u7B26\u4E32", 400, "invalid-config");
   const tunnelToken = typeof body.tunnelToken === "string" ? body.tunnelToken.trim() : "";
@@ -4713,19 +4520,13 @@ async function prepareSavePlan(ctx, headers, body, { remoteAddress = "", forceCr
     throw new AdminError("\u4E0D\u80FD\u540C\u65F6\u8BBE\u7F6E\u548C\u6E05\u9664 Cloudflare API Token", 400, "invalid-config");
   }
   if (clearApiToken) {
-    const apiState = await getApiTokenState(ctx.credentials, { strict: true });
+    const apiState = await describeCredentialRef(ctx.credentials, CLOUDFLARE_API_TOKEN_REF, { strict: true });
     if (!apiState.stored) {
       throw new AdminError("\u53EA\u6709\u4FDD\u5B58\u5728 DSH Credentials \u4E2D\u7684 Cloudflare API Token \u624D\u80FD\u5728\u8FD9\u91CC\u6E05\u9664\uFF1B\u5F53\u524D\u6765\u6E90\u65E0\u6CD5\u5728\u754C\u9762\u6E05\u9664\u3002", 400, "api-token-not-stored");
     }
   }
   const apiTokenRollback = apiTokenInput !== "" || clearApiToken ? await snapshotStoredApiToken(ctx) : void 0;
-  let tokenState;
-  try {
-    tokenState = await getTokenState(ctx.credentials);
-  } catch (error) {
-    if (error instanceof AdminError) throw error;
-    throw new AdminError(`\u8BFB\u53D6 DSH Credentials \u5931\u8D25\uFF1A${errorMessage(error)}`, 500, "credentials-error");
-  }
+  const tokenState = await getTokenState(ctx.credentials);
   if (tokenAction === "clear" && tokenState.tokenSource !== "stored") {
     throw new AdminError("\u53EA\u6709\u4FDD\u5B58\u5728 DSH Credentials \u4E2D\u7684 Tunnel Token \u624D\u80FD\u5728\u8FD9\u91CC\u6E05\u9664\uFF1B\u5F53\u524D\u6765\u6E90\u65E0\u6CD5\u5728\u754C\u9762\u6E05\u9664\u3002", 400, "token-not-stored");
   }
@@ -4741,8 +4542,6 @@ async function prepareSavePlan(ctx, headers, body, { remoteAddress = "", forceCr
   if (normalized !== void 0) {
     patch.publicHostname = normalized.publicHostname;
     patch.teamDomain = normalized.issuer;
-  }
-  if (normalized !== void 0) {
     const available = tokenAction === "set" ? true : tokenAction === "clear" ? false : tokenState.tokenConfigured;
     if (!available) {
       const message = tokenAction === "clear" ? "\u5F53\u524D\u5DF2\u542F\u7528\u8FDC\u7A0B\u8BBF\u95EE\uFF0C\u4E0D\u80FD\u6E05\u9664 Tunnel Token\u3002\u8BF7\u5148\u70B9\u51FB\u300C\u505C\u7528\u300D\u5173\u95ED\u8FDC\u7A0B\u8BBF\u95EE\uFF0C\u518D\u6E05\u9664\u5DF2\u4FDD\u5B58\u7684 Tunnel Token\uFF1B\u6E05\u9664\u4E0D\u4F1A\u4FEE\u6539\u5176\u5B83\u914D\u7F6E\u3002" : "Tunnel Token \u4E0D\u53EF\u7528\uFF1A\u8BF7\u5728\u8BBE\u7F6E\u9875\u586B\u5199\u5E76\u4FDD\u5B58 Tunnel Token\u3002";
@@ -4805,200 +4604,192 @@ async function prepareSavePlan(ctx, headers, body, { remoteAddress = "", forceCr
     internalPatch: sanitizeInternalPatch(internalPatch)
   };
 }
-async function executeSavePlan(ctx, plan, { beforeRollbackReload } = {}) {
+async function applySaveCredentials(ctx, plan, state) {
+  const { tokenAction, tunnelToken, clearApiToken, apiToken } = plan;
+  if (tokenAction === "set" || tokenAction === "clear") {
+    try {
+      if (tokenAction === "set") await ctx.credentials.set(TUNNEL_TOKEN_REF, tunnelToken);
+      else await ctx.credentials.unset(TUNNEL_TOKEN_REF);
+    } catch (error) {
+      const verb = tokenAction === "set" ? "\u4FDD\u5B58 Tunnel Token \u5230" : "\u4ECE DSH Credentials \u6E05\u9664 Tunnel Token";
+      const msg = tokenAction === "set" ? `${verb} DSH Credentials \u5931\u8D25\uFF1A` : `${verb}\u5931\u8D25\uFF1A`;
+      throw new AdminError(`${msg}${errorMessage(error)}`, 500, "credentials-error");
+    }
+    state.credentialChanged = true;
+    state.tunnelTokenChanged = true;
+  }
+  if (clearApiToken || apiToken !== "") {
+    try {
+      if (clearApiToken) await ctx.credentials.unset(CLOUDFLARE_API_TOKEN_REF);
+      else await ctx.credentials.set(CLOUDFLARE_API_TOKEN_REF, apiToken);
+    } catch (error) {
+      throw new AdminError(
+        `\u4FDD\u5B58 Cloudflare API Token \u5230 DSH Credentials \u5931\u8D25\uFF1A${errorMessage(error)}`,
+        500,
+        "api-token-save-failed"
+      );
+    }
+    state.apiTokenChanged = true;
+    state.credentialChanged = true;
+  }
+}
+async function applySaveTrustedHosts(ctx, plan, state) {
   const {
-    main,
     connection,
     patch,
-    tokenAction,
-    tunnelToken,
-    oldStoredToken,
     trustedBefore,
     needTrust,
-    oldTrustedHostsPresent,
     needTrustUpdate,
     removeHosts,
     releaseCandidates,
     expressionPreserved,
-    managedTrustedHostsBefore,
-    internalPatch,
+    managedTrustedHostsBefore
+  } = plan;
+  if (needTrustUpdate && (needTrust || removeHosts.length > 0)) {
+    let changed = false;
+    await ctx.configEditor.edit(connection, (currentConnection) => {
+      const base = Array.isArray(currentConnection?.trustedHosts) ? [...currentConnection.trustedHosts] : Array.isArray(trustedBefore) ? [...trustedBefore] : [];
+      const kept = [];
+      const removals = [];
+      base.forEach((entry, index) => {
+        const key = trustedHostEntryKey(entry);
+        if (key !== "" && removeHosts.includes(key)) removals.push({ index, entry });
+        else kept.push(entry);
+      });
+      const next = [...kept];
+      const additions = [];
+      if (needTrust && patch.publicHostname !== "" && !next.some((entry) => trustedHostEntryKey(entry) === patch.publicHostname)) {
+        next.push(patch.publicHostname);
+        additions.push(patch.publicHostname);
+      }
+      state.addedHosts = additions;
+      state.removedHosts = removals;
+      if (additions.length === 0 && removals.length === 0) return currentConnection;
+      changed = true;
+      return { ...currentConnection, trustedHosts: next };
+    });
+    state.connectionChanged = changed;
+  }
+  if (expressionPreserved) {
+    state.managedHostsAfter = managedTrustedHostsBefore;
+    state.trustedHostsCleanup = "expression-preserved";
+    return;
+  }
+  const nextOwned = managedTrustedHostsBefore.filter((host) => !releaseCandidates.includes(host));
+  for (const host of state.addedHosts) {
+    if (!nextOwned.includes(host)) nextOwned.push(host);
+  }
+  state.managedHostsAfter = nextOwned;
+}
+async function rollbackSavePlan(ctx, plan, state, { beforeRollbackReload, error }) {
+  const {
+    connection,
+    oldStoredToken,
+    oldTrustedHostsPresent,
     oldTrustedHostsRaw,
     mainConfigBefore,
-    forceCredentialRevision,
-    apiToken,
-    clearApiToken,
     apiTokenRollback
   } = plan;
-  let credentialChanged = false;
-  let connectionChanged = false;
-  let apiTokenChanged = false;
-  let tunnelTokenChanged = false;
-  let addedHosts = [];
-  let removedHosts = [];
-  let managedHostsAfter = managedTrustedHostsBefore;
-  let trustedHostsCleanup;
-  try {
-    if (tokenAction === "set") {
-      try {
-        await ctx.credentials.set(TUNNEL_TOKEN_REF, tunnelToken);
-      } catch (error) {
-        throw new AdminError(`\u4FDD\u5B58 Tunnel Token \u5230 DSH Credentials \u5931\u8D25\uFF1A${errorMessage(error)}`, 500, "credentials-error");
-      }
-      credentialChanged = true;
-      tunnelTokenChanged = true;
-    } else if (tokenAction === "clear") {
-      try {
-        await ctx.credentials.unset(TUNNEL_TOKEN_REF);
-      } catch (error) {
-        throw new AdminError(`\u4ECE DSH Credentials \u6E05\u9664 Tunnel Token \u5931\u8D25\uFF1A${errorMessage(error)}`, 500, "credentials-error");
-      }
-      credentialChanged = true;
-      tunnelTokenChanged = true;
-    }
-    if (clearApiToken || apiToken !== "") {
-      try {
-        if (clearApiToken) await ctx.credentials.unset(CLOUDFLARE_API_TOKEN_REF);
-        else await ctx.credentials.set(CLOUDFLARE_API_TOKEN_REF, apiToken);
-      } catch (error) {
-        throw new AdminError(
-          `\u4FDD\u5B58 Cloudflare API Token \u5230 DSH Credentials \u5931\u8D25\uFF1A${errorMessage(error)}`,
-          500,
-          "api-token-save-failed"
-        );
-      }
-      apiTokenChanged = true;
-      credentialChanged = true;
-    }
-    if (needTrustUpdate && (needTrust || removeHosts.length > 0)) {
-      let changed = false;
+  const rollbackErrors = [];
+  if (state.connectionChanged) {
+    try {
+      const originalWasStaticArray = oldTrustedHostsPresent && Array.isArray(oldTrustedHostsRaw);
       await ctx.configEditor.edit(connection, (currentConnection) => {
-        const currentValue = currentConnection?.trustedHosts;
-        const base = Array.isArray(currentValue) ? [...currentValue] : Array.isArray(trustedBefore) ? [...trustedBefore] : [];
-        const kept = [];
-        const removals = [];
-        base.forEach((entry, index) => {
-          const key = trustedHostEntryKey(entry);
-          if (key !== "" && removeHosts.includes(key)) removals.push({ index, entry });
-          else kept.push(entry);
-        });
-        const next = [...kept];
-        const additions = [];
-        if (needTrust && patch.publicHostname !== "" && !next.some((entry) => trustedHostEntryKey(entry) === patch.publicHostname)) {
-          next.push(patch.publicHostname);
-          additions.push(patch.publicHostname);
-        }
-        addedHosts = additions;
-        removedHosts = removals;
-        if (additions.length === 0 && removals.length === 0) return currentConnection;
-        changed = true;
-        return {
-          ...currentConnection,
-          trustedHosts: next
-        };
-      });
-      connectionChanged = changed;
-    }
-    if (expressionPreserved) {
-      managedHostsAfter = managedTrustedHostsBefore;
-      trustedHostsCleanup = "expression-preserved";
-    } else {
-      const nextOwned = managedTrustedHostsBefore.filter((host) => !releaseCandidates.includes(host));
-      for (const host of addedHosts) {
-        if (!nextOwned.includes(host)) nextOwned.push(host);
-      }
-      managedHostsAfter = nextOwned;
-    }
-    const finalPatch = { ...patch, ...internalPatch };
-    if (managedHostsAfter.length !== managedTrustedHostsBefore.length || managedHostsAfter.some((host, index) => host !== managedTrustedHostsBefore[index])) {
-      finalPatch.managedTrustedHosts = managedHostsAfter;
-    }
-    if (tokenAction !== "none" || apiTokenChanged || forceCredentialRevision) finalPatch.credentialRevision = randomUUID();
-    await ctx.configEditor.editRow(main, (currentMain) => ({ ...currentMain, ...finalPatch }));
-  } catch (error) {
-    const rollbackErrors = [];
-    if (connectionChanged) {
-      try {
-        const originalWasStaticArray = oldTrustedHostsPresent && Array.isArray(oldTrustedHostsRaw);
-        await ctx.configEditor.edit(connection, (currentConnection) => {
-          const next = { ...currentConnection };
-          if (!originalWasStaticArray) {
-            if (!oldTrustedHostsPresent) delete next.trustedHosts;
-            else next.trustedHosts = structuredClone(oldTrustedHostsRaw);
-            return next;
-          }
-          const currentValue = currentConnection?.trustedHosts;
-          if (!Array.isArray(currentValue)) {
-            next.trustedHosts = structuredClone(oldTrustedHostsRaw);
-            return next;
-          }
-          const list = [...currentValue];
-          for (const added of addedHosts) {
-            const index = list.lastIndexOf(added);
-            if (index !== -1) list.splice(index, 1);
-          }
-          const restored = [...removedHosts].sort((left, right) => left.index - right.index);
-          for (const item of restored) {
-            const index = Math.min(Math.max(item.index, 0), list.length);
-            list.splice(index, 0, item.entry);
-          }
-          next.trustedHosts = list;
+        const next = { ...currentConnection };
+        if (!originalWasStaticArray || !Array.isArray(currentConnection?.trustedHosts)) {
+          if (!oldTrustedHostsPresent) delete next.trustedHosts;
+          else next.trustedHosts = structuredClone(oldTrustedHostsRaw);
           return next;
-        });
-      } catch (rollbackError) {
-        rollbackErrors.push(`connection.trustedHosts: ${errorMessage(rollbackError)}`);
-      }
-    }
-    if (credentialChanged) {
-      if (apiTokenChanged) {
-        try {
-          if (apiTokenRollback?.stored) await ctx.credentials.set(CLOUDFLARE_API_TOKEN_REF, apiTokenRollback.value);
-          else await ctx.credentials.unset(CLOUDFLARE_API_TOKEN_REF);
-        } catch (rollbackError) {
-          rollbackErrors.push(`api-credentials: ${errorMessage(rollbackError)}`);
         }
-      }
-      if (tunnelTokenChanged) {
-        try {
-          if (oldStoredToken !== void 0) await ctx.credentials.set(TUNNEL_TOKEN_REF, oldStoredToken);
-          else await ctx.credentials.unset(TUNNEL_TOKEN_REF);
-        } catch (rollbackError) {
-          rollbackErrors.push(`credentials: ${errorMessage(rollbackError)}`);
+        const list = [...currentConnection.trustedHosts];
+        for (const added of state.addedHosts) {
+          const index = list.lastIndexOf(added);
+          if (index !== -1) list.splice(index, 1);
         }
-      }
-    }
-    let beforeRollbackReloadFailed = false;
-    if (typeof beforeRollbackReload === "function") {
-      try {
-        await beforeRollbackReload();
-      } catch (hookError) {
-        beforeRollbackReloadFailed = true;
-        rollbackErrors.push(`credentials: ${errorMessage(hookError)}`);
-      }
-    }
-    if (credentialChanged && !beforeRollbackReloadFailed) {
-      const currentMain = findEntries(ctx).main;
-      const mayHoldNewToken = connectionChanged || currentMain !== void 0 && currentMain.fiber?.config !== mainConfigBefore;
-      if (mayHoldNewToken && currentMain?.fiber?.state === FIBER_STATE_ACTIVE) {
-        try {
-          await ctx.configEditor.editRow(currentMain, (config) => ({ ...config, credentialRevision: randomUUID() }));
-        } catch (rollbackError) {
-          rollbackErrors.push(`reload: ${errorMessage(rollbackError)}`);
+        for (const item of [...state.removedHosts].sort((left, right) => left.index - right.index)) {
+          list.splice(Math.min(Math.max(item.index, 0), list.length), 0, item.entry);
         }
-      }
+        next.trustedHosts = list;
+        return next;
+      });
+    } catch (rollbackError) {
+      rollbackErrors.push(`connection.trustedHosts: ${errorMessage(rollbackError)}`);
     }
-    if (rollbackErrors.length > 0) {
-      throw new AdminError(
-        `\u4FDD\u5B58\u5931\u8D25\uFF0C\u4E14\u8865\u507F\u672A\u5B8C\u5168\u6210\u529F\uFF1A${errorMessage(error)}\uFF1B${rollbackErrors.join("\uFF1B")}`,
-        500,
-        "partial-save",
-        { partial: true, partialDetails: rollbackErrors }
-      );
-    }
-    if (error instanceof AdminError) throw error;
-    const systemError = typeof error?.code === "string" && /^(?:E[A-Z0-9]+|ERR_[A-Z0-9_]+)$/.test(error.code);
-    throw new AdminError(errorMessage(error), systemError ? 500 : 400, "save-failed");
   }
-  return trustedHostsCleanup === void 0 ? {} : { trustedHostsCleanup };
+  if (state.credentialChanged && state.apiTokenChanged) {
+    try {
+      if (apiTokenRollback?.stored) await ctx.credentials.set(CLOUDFLARE_API_TOKEN_REF, apiTokenRollback.value);
+      else await ctx.credentials.unset(CLOUDFLARE_API_TOKEN_REF);
+    } catch (rollbackError) {
+      rollbackErrors.push(`api-credentials: ${errorMessage(rollbackError)}`);
+    }
+  }
+  if (state.credentialChanged && state.tunnelTokenChanged) {
+    try {
+      if (oldStoredToken !== void 0) await ctx.credentials.set(TUNNEL_TOKEN_REF, oldStoredToken);
+      else await ctx.credentials.unset(TUNNEL_TOKEN_REF);
+    } catch (rollbackError) {
+      rollbackErrors.push(`credentials: ${errorMessage(rollbackError)}`);
+    }
+  }
+  let beforeRollbackReloadFailed = false;
+  if (typeof beforeRollbackReload === "function") {
+    try {
+      await beforeRollbackReload();
+    } catch (hookError) {
+      beforeRollbackReloadFailed = true;
+      rollbackErrors.push(`credentials: ${errorMessage(hookError)}`);
+    }
+  }
+  if (state.credentialChanged && !beforeRollbackReloadFailed) {
+    const currentMain = findEntries(ctx).main;
+    const mayHoldNewToken = state.connectionChanged || currentMain !== void 0 && currentMain.fiber?.config !== mainConfigBefore;
+    if (mayHoldNewToken && currentMain?.fiber?.state === FIBER_STATE_ACTIVE) {
+      try {
+        await ctx.configEditor.editRow(currentMain, (config) => ({ ...config, credentialRevision: randomUUID() }));
+      } catch (rollbackError) {
+        rollbackErrors.push(`reload: ${errorMessage(rollbackError)}`);
+      }
+    }
+  }
+  if (rollbackErrors.length > 0) {
+    throw new AdminError(
+      `\u4FDD\u5B58\u5931\u8D25\uFF0C\u4E14\u8865\u507F\u672A\u5B8C\u5168\u6210\u529F\uFF1A${errorMessage(error)}\uFF1B${rollbackErrors.join("\uFF1B")}`,
+      500,
+      "partial-save",
+      { partial: true, partialDetails: rollbackErrors }
+    );
+  }
+  if (error instanceof AdminError) throw error;
+  const systemError = typeof error?.code === "string" && /^(?:E[A-Z0-9]+|ERR_[A-Z0-9_]+)$/.test(error.code);
+  throw new AdminError(errorMessage(error), systemError ? 500 : 400, "save-failed");
+}
+async function executeSavePlan(ctx, plan, { beforeRollbackReload } = {}) {
+  const state = {
+    credentialChanged: false,
+    connectionChanged: false,
+    apiTokenChanged: false,
+    tunnelTokenChanged: false,
+    addedHosts: [],
+    removedHosts: [],
+    managedHostsAfter: plan.managedTrustedHostsBefore,
+    trustedHostsCleanup: void 0
+  };
+  try {
+    await applySaveCredentials(ctx, plan, state);
+    await applySaveTrustedHosts(ctx, plan, state);
+    const finalPatch = { ...plan.patch, ...plan.internalPatch };
+    if (state.managedHostsAfter.length !== plan.managedTrustedHostsBefore.length || state.managedHostsAfter.some((host, index) => host !== plan.managedTrustedHostsBefore[index])) {
+      finalPatch.managedTrustedHosts = state.managedHostsAfter;
+    }
+    if (plan.tokenAction !== "none" || state.apiTokenChanged || plan.forceCredentialRevision) {
+      finalPatch.credentialRevision = randomUUID();
+    }
+    await ctx.configEditor.editRow(plan.main, (currentMain) => ({ ...currentMain, ...finalPatch }));
+  } catch (error) {
+    await rollbackSavePlan(ctx, plan, state, { beforeRollbackReload, error });
+  }
+  return state.trustedHostsCleanup === void 0 ? {} : { trustedHostsCleanup: state.trustedHostsCleanup };
 }
 async function describeStateAfterWrite(ctx, headers, remoteAddress = "") {
   try {
@@ -5074,19 +4865,10 @@ async function provisionFromUi(ctx, headers, body, options = {}) {
 }
 async function provisionFromUiLocked(ctx, headers, body, options = {}) {
   assertUpdateIdle();
-  const { main } = findEntries(ctx);
-  if (main === void 0) throw new AdminError("\u627E\u4E0D\u5230 easydsh \u914D\u7F6E\u884C\uFF08\u63D2\u4EF6\u672A\u5B89\u88C5\u6216\u672A\u6B63\u786E\u52A0\u8F7D\uFF09", 404, "missing-entry");
-  const current = projectConfig(entryConfig(main));
   const remoteAddress = typeof options.remoteAddress === "string" ? options.remoteAddress : "";
-  if (isViaCloudflare(headers, current.publicHostname, remoteAddress)) {
-    throw new AdminError("\u6B63\u5728\u7ECF Cloudflare \u516C\u7F51\u8BBF\u95EE\uFF1A\u4FDD\u5B58\u4F1A\u91CD\u542F\u96A7\u9053\u5E76\u65AD\u5F00\u5F53\u524D\u8FDE\u63A5\uFF0C\u6B64\u5904\u53EA\u8BFB\u3002\u8BF7\u5728\u672C\u673A DSH \u9875\u9762\uFF08localOrigin\uFF09\u7684 Plugins \u914D\u7F6E\u9875\u4FEE\u6539\u5E76\u4FDD\u5B58\u3002", 403, "remote-save-disabled");
-  }
-  const signal = options.signal;
-  const abortProvision = () => new AdminError("\u4E00\u952E\u914D\u7F6E\u5DF2\u53D6\u6D88\uFF08\u5BA2\u6237\u7AEF\u65AD\u5F00\u8FDE\u63A5\uFF09\uFF0C\u672A\u4FEE\u6539\u672C\u5730\u914D\u7F6E\u4E0E\u51ED\u636E\u3002", 503, "provision-aborted");
-  const ensureNotAborted = () => {
-    if (signal?.aborted === true) throw abortProvision();
-  };
-  if (!isRecord5(body)) throw new AdminError("\u8BF7\u6C42\u4F53\u5FC5\u987B\u662F JSON \u5BF9\u8C61", 400, "invalid-json");
+  const { main } = prepareLocalWrite(ctx, headers, body, remoteAddress);
+  const abortGuard = createAbortGuard(options.signal, "\u4E00\u952E\u914D\u7F6E\u5DF2\u53D6\u6D88\uFF08\u5BA2\u6237\u7AEF\u65AD\u5F00\u8FDE\u63A5\uFF09\uFF0C\u672A\u4FEE\u6539\u672C\u5730\u914D\u7F6E\u4E0E\u51ED\u636E\u3002", "provision-aborted");
+  const ensureNotAborted = () => abortGuard.check();
   const patch = sanitizeUiConfig(body.config);
   ensureNotAborted();
   const apiTokenInput = readApiTokenInput(body);
@@ -5111,7 +4893,7 @@ async function provisionFromUiLocked(ctx, headers, body, options = {}) {
       }
     } catch (error) {
       if (error instanceof CloudflareApiError) {
-        if (error.code === "aborted") throw abortProvision();
+        if (error.code === "aborted") throw abortGuard.abortError();
         throw new AdminError(error.message, 502, error.code);
       }
       throw error;
@@ -5153,7 +4935,7 @@ async function provisionFromUiLocked(ctx, headers, body, options = {}) {
     });
   } catch (error) {
     if (error instanceof CloudflareApiError) {
-      if (error.code === "aborted") throw abortProvision();
+      if (error.code === "aborted") throw abortGuard.abortError();
       let statusCode = 502;
       if (error.code === "unsupported-identity") statusCode = 400;
       else if (error.code === "access-policy-mismatch") statusCode = 409;
@@ -5273,23 +5055,14 @@ function validateDestructiveCleanupHostname(body, current) {
 }
 async function cleanupFromUiLocked(ctx, headers, body, options = {}) {
   assertUpdateIdle();
-  const { main } = findEntries(ctx);
-  if (main === void 0) throw new AdminError("\u627E\u4E0D\u5230 easydsh \u914D\u7F6E\u884C\uFF08\u63D2\u4EF6\u672A\u5B89\u88C5\u6216\u672A\u6B63\u786E\u52A0\u8F7D\uFF09", 404, "missing-entry");
-  const current = projectConfig(entryConfig(main));
   const remoteAddress = typeof options.remoteAddress === "string" ? options.remoteAddress : "";
-  if (isViaCloudflare(headers, current.publicHostname, remoteAddress)) {
-    throw new AdminError("\u6B63\u5728\u7ECF Cloudflare \u516C\u7F51\u8BBF\u95EE\uFF1A\u4FDD\u5B58\u4F1A\u91CD\u542F\u96A7\u9053\u5E76\u65AD\u5F00\u5F53\u524D\u8FDE\u63A5\uFF0C\u6B64\u5904\u53EA\u8BFB\u3002\u8BF7\u5728\u672C\u673A DSH \u9875\u9762\uFF08localOrigin\uFF09\u7684 Plugins \u914D\u7F6E\u9875\u4FEE\u6539\u5E76\u4FDD\u5B58\u3002", 403, "remote-save-disabled");
-  }
-  if (!isRecord5(body)) throw new AdminError("\u8BF7\u6C42\u4F53\u5FC5\u987B\u662F JSON \u5BF9\u8C61", 400, "invalid-json");
+  const { main, current } = prepareLocalWrite(ctx, headers, body, remoteAddress);
   if (body.deleteCloudflareResources !== void 0 && typeof body.deleteCloudflareResources !== "boolean") {
     throw new AdminError("deleteCloudflareResources \u5FC5\u987B\u662F\u5E03\u5C14\u503C", 400, "invalid-config");
   }
   const deleteCloudflareResources = body.deleteCloudflareResources === true;
-  const signal = options.signal;
-  const abortCleanup = () => new AdminError("\u6E05\u7406\u5DF2\u53D6\u6D88\uFF08\u5BA2\u6237\u7AEF\u65AD\u5F00\u8FDE\u63A5\uFF09\uFF0C\u672A\u4FEE\u6539\u672C\u5730\u914D\u7F6E\u4E0E\u51ED\u636E\u3002", 503, "cleanup-aborted");
-  const ensureCleanupNotAborted = () => {
-    if (signal?.aborted === true) throw abortCleanup();
-  };
+  const abortGuard = createAbortGuard(options.signal, "\u6E05\u7406\u5DF2\u53D6\u6D88\uFF08\u5BA2\u6237\u7AEF\u65AD\u5F00\u8FDE\u63A5\uFF09\uFF0C\u672A\u4FEE\u6539\u672C\u5730\u914D\u7F6E\u4E0E\u51ED\u636E\u3002", "cleanup-aborted");
+  const ensureCleanupNotAborted = () => abortGuard.check();
   ensureCleanupNotAborted();
   const recordedAccessAppId = managedAccessAppIdOf(main);
   let hostname;
@@ -5302,14 +5075,11 @@ async function cleanupFromUiLocked(ctx, headers, body, options = {}) {
     apiToken = await resolveCloudflareApiToken(ctx, body.apiToken);
   }
   const tokenState = await getTokenState(ctx.credentials);
-  const apiTokenState = await getApiTokenState(ctx.credentials, { strict: true });
+  const apiTokenState = await describeCredentialRef(ctx.credentials, CLOUDFLARE_API_TOKEN_REF, { strict: true });
   const preflightBody = { config: { ...current, enabled: false } };
   if (tokenState.tokenSource === "stored") preflightBody.clearTunnelToken = true;
   if (apiTokenState.stored) preflightBody.clearApiToken = true;
-  await prepareSavePlan(ctx, headers, preflightBody, {
-    remoteAddress,
-    forceCredentialRevision: true
-  });
+  await prepareSavePlan(ctx, headers, preflightBody, { remoteAddress });
   ensureCleanupNotAborted();
   let cleanupResult;
   if (deleteCloudflareResources) {
@@ -5614,86 +5384,186 @@ async function buildPushStatus(ctx, runtime) {
     }
   };
 }
+function requireMethod(res, method, allowed) {
+  if (allowed.includes(method)) return true;
+  sendJson(
+    res,
+    405,
+    { ok: false, code: "method-not-allowed", error: `\u53EA\u652F\u6301 ${allowed.join(" \u548C ")}` },
+    { allow: allowed.join(", ") }
+  );
+  return false;
+}
+async function runAbortablePost(req, res, action) {
+  const abort = createRequestAbort(req, res);
+  try {
+    const body = await readJsonBody(req);
+    sendJson(res, 200, await action(body, {
+      remoteAddress: req.socket?.remoteAddress,
+      signal: abort.controller.signal
+    }));
+  } finally {
+    abort.cleanup();
+  }
+}
+var PUSH_ROUTES = {
+  "/push/status": {
+    methods: ["GET"],
+    async handle({ ctx, res, runtime }) {
+      sendJson(res, 200, await buildPushStatus(ctx, runtime));
+    }
+  },
+  "/push/subscribe": {
+    methods: ["POST"],
+    async handle({ ctx, req, res, runtime, allowLoopbackEndpointsForTest }) {
+      const body = await readJsonBody(req);
+      const state = readRemoteAccessState(ctx);
+      if (!state.remoteEnabled) throw new AdminError("\u8FDC\u7A0B\u8BBF\u95EE\u672A\u542F\u7528\uFF0C\u65E0\u6CD5\u8BA2\u9605\u63A8\u9001\u901A\u77E5", 409, "remote-disabled");
+      if (!runtime.store.hasRecordStorage()) throw new AdminError("\u5F53\u524D DSH Credentials \u672A\u63D0\u4F9B\u8BB0\u5F55\u5B58\u50A8\u63A5\u53E3", 501, "push-storage-unsupported");
+      const normalized = parseSubscribePayload(body, {
+        allowLoopbackEndpointsForTest,
+        userAgent: typeof req.headers?.["user-agent"] === "string" ? req.headers["user-agent"] : ""
+      });
+      await runtime.store.ensureVapid();
+      const result = await runtime.store.subscribe(normalized);
+      sendJson(res, 200, {
+        ok: true,
+        id: result.id,
+        created: result.created,
+        subscriptionCount: result.subscriptionCount
+      });
+    }
+  },
+  "/push/unsubscribe": {
+    methods: ["POST"],
+    async handle({ req, res, runtime, allowLoopbackEndpointsForTest }) {
+      const body = await readJsonBody(req);
+      if (!runtime.store.hasRecordStorage()) throw new AdminError("\u5F53\u524D DSH Credentials \u672A\u63D0\u4F9B\u8BB0\u5F55\u5B58\u50A8\u63A5\u53E3", 501, "push-storage-unsupported");
+      const target = parseUnsubscribePayload(body, { allowLoopbackEndpointsForTest });
+      const result = await runtime.store.unsubscribe(target);
+      sendJson(res, 200, { ok: true, removed: result.removed, subscriptionCount: result.subscriptionCount });
+    }
+  },
+  "/push/test": {
+    methods: ["POST"],
+    async handle({ ctx, req, res, runtime }) {
+      const body = await readOptionalJsonBody(req);
+      const state = readRemoteAccessState(ctx);
+      if (!state.remoteEnabled) throw new AdminError("\u8FDC\u7A0B\u8BBF\u95EE\u672A\u542F\u7528\uFF0C\u65E0\u6CD5\u53D1\u9001\u6D4B\u8BD5\u901A\u77E5", 409, "remote-disabled");
+      if (!runtime.store.hasRecordStorage()) throw new AdminError("\u5F53\u524D DSH Credentials \u672A\u63D0\u4F9B\u8BB0\u5F55\u5B58\u50A8\u63A5\u53E3", 501, "push-storage-unsupported");
+      let targetId;
+      if (body.id !== void 0) {
+        if (typeof body.id !== "string" || !SUBSCRIPTION_ID_RE2.test(body.id)) {
+          throw new AdminError("id \u5FC5\u987B\u662F 16 \u4F4D\u5C0F\u5199\u5341\u516D\u8FDB\u5236\u8BBE\u5907\u6807\u8BC6", 400, "invalid-subscription-id");
+        }
+        targetId = body.id;
+      }
+      await runtime.store.ensureVapid();
+      const subscriptions = await runtime.store.listSubscriptions();
+      const targets = targetId === void 0 ? subscriptions : subscriptions.filter((entry) => entry.id === targetId);
+      if (targets.length === 0) throw new AdminError("\u5F53\u524D\u6CA1\u6709\u53EF\u7528\u7684\u63A8\u9001\u8BA2\u9605", 404, "no-subscriptions");
+      const result = await runtime.sender.test({ subscriptions: targets });
+      sendJson(res, 200, {
+        ok: true,
+        attempted: result.attempted,
+        delivered: result.delivered,
+        pruned: result.pruned,
+        failed: result.failed,
+        lastErrorCode: result.lastErrorCode
+      });
+    }
+  }
+};
+var API_ROUTES = {
+  "/config": {
+    methods: ["GET", "POST"],
+    async handle({ ctx, req, res }) {
+      if (req.method === "GET") {
+        sendJson(res, 200, await describeState(ctx, req.headers, req.socket?.remoteAddress));
+        return;
+      }
+      const body = await readJsonBody(req);
+      sendJson(res, 200, await saveConfig(ctx, req.headers, body, { remoteAddress: req.socket?.remoteAddress }));
+    }
+  },
+  "/update": {
+    methods: ["GET", "POST"],
+    async handle({ ctx, req, res, url, apiOptions }) {
+      if (req.method === "GET") {
+        const refresh = url.searchParams.get("refresh") === "1" || url.searchParams.get("refresh") === "true";
+        sendJson(res, 200, { ok: true, ...await updateChecker.check({ refresh }) });
+        return;
+      }
+      const body = await readOptionalJsonBody(req);
+      try {
+        const outcome = await updatePluginFromUi(ctx, { ...apiOptions, name: body.name });
+        sendJson(res, outcome.statusCode, outcome.payload);
+      } finally {
+        updateChecker.invalidate();
+      }
+    }
+  },
+  "/plugins": {
+    methods: ["GET"],
+    async handle({ res, url, apiOptions }) {
+      const profileDir = profileDirFromOptions(apiOptions);
+      if (typeof profileDir !== "string" || profileDir === "") {
+        throw new AdminError("\u5F53\u524D\u73AF\u5883\u65E0\u6CD5\u8BFB\u53D6\u81EA\u5199\u63D2\u4EF6\u5217\u8868\uFF08\u627E\u4E0D\u5230 DSH profile \u76EE\u5F55\uFF09\u3002", 503, "update-unavailable");
+      }
+      const exists = typeof apiOptions.exists === "function" ? apiOptions.exists : existsSync3;
+      const owned = listOwnedPackages(profileDir, { exists });
+      const refresh = url.searchParams.get("refresh") === "1" || url.searchParams.get("refresh") === "true";
+      const answer = await packageUpdatesChecker.check({ packages: owned, refresh });
+      const updates = new Map(answer.packages.map((pkg) => [pkg.name, pkg]));
+      sendJson(res, 200, {
+        ok: true,
+        checkedAt: answer.checkedAt,
+        plugins: owned.map((pkg) => {
+          const entry = updates.get(pkg.name);
+          return {
+            name: pkg.name,
+            version: pkg.version,
+            spec: pkg.spec,
+            latest: typeof entry?.latest === "string" ? entry.latest : null,
+            hasUpdate: entry?.hasUpdate === true,
+            ...typeof entry?.error === "string" ? { error: entry.error } : {}
+          };
+        })
+      });
+    }
+  },
+  "/provision": {
+    methods: ["POST"],
+    handle: ({ ctx, req, res }) => runAbortablePost(req, res, (body, opts) => provisionFromUi(ctx, req.headers, body, opts))
+  },
+  "/cleanup": {
+    methods: ["POST"],
+    handle: ({ ctx, req, res }) => runAbortablePost(req, res, (body, opts) => cleanupFromUi(ctx, req.headers, body, opts))
+  },
+  "/sessions/delete": {
+    methods: ["POST"],
+    async handle({ ctx, req, res }) {
+      const body = await readJsonBody(req);
+      sendJson(res, 200, await deleteSessionFromUi(ctx, body));
+    }
+  }
+};
 async function handlePushRequest(ctx, sub, req, res, apiOptions) {
   const runtime = getPushRuntime(ctx, apiOptions);
-  const { store, sender } = runtime;
   const method = String(req.method ?? "GET").toUpperCase();
-  const allowLoopbackEndpointsForTest = apiOptions.allowLoopbackEndpointsForTest === true;
-  if (sub === "/push/status") {
-    if (method !== "GET") {
-      sendJson(res, 405, { ok: false, code: "method-not-allowed", error: "\u53EA\u652F\u6301 GET" }, { allow: "GET" });
-      return;
-    }
-    sendJson(res, 200, await buildPushStatus(ctx, runtime));
+  const route = Object.hasOwn(PUSH_ROUTES, sub) ? PUSH_ROUTES[sub] : void 0;
+  if (route === void 0) {
+    sendJson(res, 404, { ok: false, code: "not-found", error: "\u672A\u627E\u5230\u8BE5\u63A5\u53E3" });
     return;
   }
-  if (sub === "/push/subscribe") {
-    if (method !== "POST") {
-      sendJson(res, 405, { ok: false, code: "method-not-allowed", error: "\u53EA\u652F\u6301 POST" }, { allow: "POST" });
-      return;
-    }
-    const body = await readJsonBody(req);
-    const state = readRemoteAccessState(ctx);
-    if (!state.remoteEnabled) throw new AdminError("\u8FDC\u7A0B\u8BBF\u95EE\u672A\u542F\u7528\uFF0C\u65E0\u6CD5\u8BA2\u9605\u63A8\u9001\u901A\u77E5", 409, "remote-disabled");
-    if (!store.hasRecordStorage()) throw new AdminError("\u5F53\u524D DSH Credentials \u672A\u63D0\u4F9B\u8BB0\u5F55\u5B58\u50A8\u63A5\u53E3", 501, "push-storage-unsupported");
-    const normalized = parseSubscribePayload(body, {
-      allowLoopbackEndpointsForTest,
-      userAgent: typeof req.headers?.["user-agent"] === "string" ? req.headers["user-agent"] : ""
-    });
-    await store.ensureVapid();
-    const result = await store.subscribe(normalized);
-    sendJson(res, 200, {
-      ok: true,
-      id: result.id,
-      created: result.created,
-      subscriptionCount: result.subscriptionCount
-    });
-    return;
-  }
-  if (sub === "/push/unsubscribe") {
-    if (method !== "POST") {
-      sendJson(res, 405, { ok: false, code: "method-not-allowed", error: "\u53EA\u652F\u6301 POST" }, { allow: "POST" });
-      return;
-    }
-    const body = await readJsonBody(req);
-    if (!store.hasRecordStorage()) throw new AdminError("\u5F53\u524D DSH Credentials \u672A\u63D0\u4F9B\u8BB0\u5F55\u5B58\u50A8\u63A5\u53E3", 501, "push-storage-unsupported");
-    const target = parseUnsubscribePayload(body, { allowLoopbackEndpointsForTest });
-    const result = await store.unsubscribe(target);
-    sendJson(res, 200, { ok: true, removed: result.removed, subscriptionCount: result.subscriptionCount });
-    return;
-  }
-  if (sub === "/push/test") {
-    if (method !== "POST") {
-      sendJson(res, 405, { ok: false, code: "method-not-allowed", error: "\u53EA\u652F\u6301 POST" }, { allow: "POST" });
-      return;
-    }
-    const body = await readOptionalJsonBody(req);
-    const state = readRemoteAccessState(ctx);
-    if (!state.remoteEnabled) throw new AdminError("\u8FDC\u7A0B\u8BBF\u95EE\u672A\u542F\u7528\uFF0C\u65E0\u6CD5\u53D1\u9001\u6D4B\u8BD5\u901A\u77E5", 409, "remote-disabled");
-    if (!store.hasRecordStorage()) throw new AdminError("\u5F53\u524D DSH Credentials \u672A\u63D0\u4F9B\u8BB0\u5F55\u5B58\u50A8\u63A5\u53E3", 501, "push-storage-unsupported");
-    let targetId;
-    if (body.id !== void 0) {
-      if (typeof body.id !== "string" || !SUBSCRIPTION_ID_RE2.test(body.id)) {
-        throw new AdminError("id \u5FC5\u987B\u662F 16 \u4F4D\u5C0F\u5199\u5341\u516D\u8FDB\u5236\u8BBE\u5907\u6807\u8BC6", 400, "invalid-subscription-id");
-      }
-      targetId = body.id;
-    }
-    await store.ensureVapid();
-    const subscriptions = await store.listSubscriptions();
-    const targets = targetId === void 0 ? subscriptions : subscriptions.filter((entry) => entry.id === targetId);
-    if (targets.length === 0) throw new AdminError("\u5F53\u524D\u6CA1\u6709\u53EF\u7528\u7684\u63A8\u9001\u8BA2\u9605", 404, "no-subscriptions");
-    const result = await sender.test({ subscriptions: targets });
-    sendJson(res, 200, {
-      ok: true,
-      attempted: result.attempted,
-      delivered: result.delivered,
-      pruned: result.pruned,
-      failed: result.failed,
-      lastErrorCode: result.lastErrorCode
-    });
-    return;
-  }
-  sendJson(res, 404, { ok: false, code: "not-found", error: "\u672A\u627E\u5230\u8BE5\u63A5\u53E3" });
+  if (!requireMethod(res, method, route.methods)) return;
+  await route.handle({
+    ctx,
+    req,
+    res,
+    runtime,
+    allowLoopbackEndpointsForTest: apiOptions.allowLoopbackEndpointsForTest === true
+  });
 }
 async function handleApi(ctx, req, res, peer, options = {}) {
   const apiOptions = isRecord5(options) ? options : {};
@@ -5701,117 +5571,17 @@ async function handleApi(ctx, req, res, peer, options = {}) {
     if (!isOwnerPeer(peer)) throw new AdminError("\u53EA\u6709 DSH owner \u624D\u80FD\u8BFB\u53D6\u6216\u4FEE\u6539\u6B64\u914D\u7F6E", 403, "owner-only");
     const url = new URL(req.url ?? "/", "http://localhost");
     const sub = url.pathname.startsWith(API_PREFIX) ? url.pathname.slice(API_PREFIX.length) : url.pathname;
-    if (sub !== "/config") {
-      if (sub === "/push/status" || sub === "/push/subscribe" || sub === "/push/unsubscribe" || sub === "/push/test") {
-        await handlePushRequest(ctx, sub, req, res, apiOptions);
-        return;
-      }
-      if (sub === "/update") {
-        if (req.method === "GET") {
-          const refresh = url.searchParams.get("refresh") === "1" || url.searchParams.get("refresh") === "true";
-          sendJson(res, 200, { ok: true, ...await updateChecker.check({ refresh }) });
-          return;
-        }
-        if (req.method === "POST") {
-          const body = await readOptionalJsonBody(req);
-          try {
-            const outcome = await updatePluginFromUi(ctx, { ...apiOptions, name: body.name });
-            sendJson(res, outcome.statusCode, outcome.payload);
-          } finally {
-            updateChecker.invalidate();
-          }
-          return;
-        }
-        sendJson(res, 405, { ok: false, code: "method-not-allowed", error: "\u53EA\u652F\u6301 GET \u548C POST" }, { allow: "GET, POST" });
-        return;
-      }
-      if (sub === "/plugins") {
-        if (req.method !== "GET") {
-          sendJson(res, 405, { ok: false, code: "method-not-allowed", error: "\u53EA\u652F\u6301 GET" }, { allow: "GET" });
-          return;
-        }
-        const profileDir = profileDirFromOptions(apiOptions);
-        if (typeof profileDir !== "string" || profileDir === "") {
-          throw new AdminError("\u5F53\u524D\u73AF\u5883\u65E0\u6CD5\u8BFB\u53D6\u81EA\u5199\u63D2\u4EF6\u5217\u8868\uFF08\u627E\u4E0D\u5230 DSH profile \u76EE\u5F55\uFF09\u3002", 503, "update-unavailable");
-        }
-        const exists = typeof apiOptions.exists === "function" ? apiOptions.exists : existsSync3;
-        const owned = listOwnedPackages(profileDir, { exists });
-        const refresh = url.searchParams.get("refresh") === "1" || url.searchParams.get("refresh") === "true";
-        const answer = await packageUpdatesChecker.check({ packages: owned, refresh });
-        const updates = new Map(answer.packages.map((pkg) => [pkg.name, pkg]));
-        sendJson(res, 200, {
-          ok: true,
-          checkedAt: answer.checkedAt,
-          plugins: owned.map((pkg) => {
-            const entry = updates.get(pkg.name);
-            return {
-              name: pkg.name,
-              version: pkg.version,
-              spec: pkg.spec,
-              latest: typeof entry?.latest === "string" ? entry.latest : null,
-              hasUpdate: entry?.hasUpdate === true,
-              ...typeof entry?.error === "string" ? { error: entry.error } : {}
-            };
-          })
-        });
-        return;
-      }
-      if (sub === "/provision") {
-        if (req.method !== "POST") {
-          sendJson(res, 405, { ok: false, code: "method-not-allowed", error: "\u53EA\u652F\u6301 POST" }, { allow: "POST" });
-          return;
-        }
-        const abort = createRequestAbort(req, res);
-        try {
-          const body = await readJsonBody(req);
-          sendJson(res, 200, await provisionFromUi(ctx, req.headers, body, {
-            remoteAddress: req.socket?.remoteAddress,
-            signal: abort.controller.signal
-          }));
-        } finally {
-          abort.cleanup();
-        }
-        return;
-      }
-      if (sub === "/cleanup") {
-        if (req.method !== "POST") {
-          sendJson(res, 405, { ok: false, code: "method-not-allowed", error: "\u53EA\u652F\u6301 POST" }, { allow: "POST" });
-          return;
-        }
-        const abort = createRequestAbort(req, res);
-        try {
-          const body = await readJsonBody(req);
-          sendJson(res, 200, await cleanupFromUi(ctx, req.headers, body, {
-            remoteAddress: req.socket?.remoteAddress,
-            signal: abort.controller.signal
-          }));
-        } finally {
-          abort.cleanup();
-        }
-        return;
-      }
-      if (sub === "/sessions/delete") {
-        if (req.method !== "POST") {
-          sendJson(res, 405, { ok: false, code: "method-not-allowed", error: "\u53EA\u652F\u6301 POST" }, { allow: "POST" });
-          return;
-        }
-        const body = await readJsonBody(req);
-        sendJson(res, 200, await deleteSessionFromUi(ctx, body));
-        return;
-      }
+    if (Object.hasOwn(PUSH_ROUTES, sub)) {
+      await handlePushRequest(ctx, sub, req, res, apiOptions);
+      return;
+    }
+    const route = Object.hasOwn(API_ROUTES, sub) ? API_ROUTES[sub] : void 0;
+    if (route === void 0) {
       sendJson(res, 404, { ok: false, code: "not-found", error: "\u672A\u627E\u5230\u8BE5\u63A5\u53E3" });
       return;
     }
-    if (req.method === "GET") {
-      sendJson(res, 200, await describeState(ctx, req.headers, req.socket?.remoteAddress));
-      return;
-    }
-    if (req.method === "POST") {
-      const body = await readJsonBody(req);
-      sendJson(res, 200, await saveConfig(ctx, req.headers, body, { remoteAddress: req.socket?.remoteAddress }));
-      return;
-    }
-    sendJson(res, 405, { ok: false, code: "method-not-allowed", error: "\u53EA\u652F\u6301 GET \u548C POST" }, { allow: "GET, POST" });
+    if (!requireMethod(res, req.method, route.methods)) return;
+    await route.handle({ ctx, req, res, url, apiOptions });
   } catch (error) {
     if (error instanceof AdminError) {
       const payload = { ok: false, code: error.code, error: error.message };

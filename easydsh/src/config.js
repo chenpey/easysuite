@@ -80,7 +80,7 @@ export function normalizePublicHostname(raw) {
   return hostname
 }
 
-export function requireAudience(raw) {
+function requireAudience(raw) {
   const value = typeof raw === 'string' ? raw.trim() : ''
   if (value === '') throw new Error('audience 必填：Cloudflare Access 应用的 Application Audience (AUD) Tag')
   if (/\s/.test(value)) throw new Error('audience 不能包含空白字符')
@@ -88,7 +88,7 @@ export function requireAudience(raw) {
 }
 
 /** Strict allowlist validation: the value must already be an array. */
-export function requireAllowedIdentities(raw) {
+function requireAllowedIdentities(raw) {
   if (!Array.isArray(raw)) throw new Error('allowedIdentities 必须是字符串数组')
   const identities = []
   for (const item of raw) {
@@ -105,13 +105,7 @@ export function requireAllowedIdentities(raw) {
   return identities
 }
 
-/** Lenient allowlist normalization used by config files with optional fields. */
-export function normalizeAllowedIdentities(raw) {
-  if (raw === undefined || raw === null) return []
-  return requireAllowedIdentities(raw)
-}
-
-export function requireClockSkew(raw) {
+function requireClockSkew(raw) {
   if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0 || raw > MAX_CLOCK_SKEW_SECONDS) {
     throw new Error('clockSkewSeconds 必须是 0–120 之间的数字')
   }

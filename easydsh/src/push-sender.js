@@ -113,7 +113,6 @@ export function createPushSender({
   let inFlight = 0
   let lastTestAt = null
   let disposed = false
-  let taskSeq = 0
 
   function logFailure(task, status, code) {
     logger?.warn?.('easydsh: 推送投递失败', {
@@ -133,8 +132,24 @@ export function createPushSender({
   function finish(task, outcome) {
     if (task.settled) return
     task.settled = true
-    task.outcome = outcome
     if (typeof task.resolve === 'function') task.resolve(outcome)
+  }
+
+  function fail(task, code, status = 0) {
+    recordError(code, task, status)
+    finish(task, 'failed')
+  }
+
+  function cancelTask(task) {
+    task.cancelled = true
+    finish(task, 'cancelled')
+  }
+
+  function cancelWaitingTask(task) {
+    clearTimeoutFn(task.timer)
+    task.timer = null
+    waiting.delete(task)
+    cancelTask(task)
   }
 
   function pendingCount() {
@@ -147,21 +162,14 @@ export function createPushSender({
     if (index === -1) {
       for (const task of waiting) {
         if (task.kind !== 'decision-required') {
-          clearTimeoutFn(task.timer)
-          task.timer = null
-          waiting.delete(task)
-          task.cancelled = true
-          finish(task, 'cancelled')
+          cancelWaitingTask(task)
           return
         }
       }
       index = 0
     }
     const [evicted] = queue.splice(index, 1)
-    if (evicted !== undefined) {
-      evicted.cancelled = true
-      finish(evicted, 'cancelled')
-    }
+    if (evicted !== undefined) cancelTask(evicted)
   }
 
   function pump() {
@@ -173,8 +181,7 @@ export function createPushSender({
       void runTask(task)
         .catch((error) => {
           logger?.warn?.('easydsh: 推送投递内部错误', { id: task.subscription.id, code: error?.code ?? 'unknown' })
-          recordError('push-delivery-failed', task, 0)
-          finish(task, 'failed')
+          fail(task, 'push-delivery-failed')
         })
         .finally(() => {
           inFlight -= 1
@@ -198,13 +205,11 @@ export function createPushSender({
       finish(task, 'cancelled')
       return
     }
-    task.waiting = true
     waiting.add(task)
     const delay = Math.max(0, Math.min(DISPATCH_EXPIRE_MS, delayMs))
     task.timer = setTimeoutFn(() => {
       task.timer = null
       waiting.delete(task)
-      task.waiting = false
       if (task.cancelled || task.settled) {
         finish(task, 'cancelled')
         return
@@ -221,9 +226,7 @@ export function createPushSender({
   }
 
   function makeTask({ subscription, payload, kind, ttl, urgency, topic, dispatchKey, track }) {
-    taskSeq += 1
     const task = {
-      seq: taskSeq,
       subscription,
       payload,
       kind,
@@ -235,9 +238,7 @@ export function createPushSender({
       authRetried: false,
       cancelled: false,
       settled: false,
-      waiting: false,
       timer: null,
-      outcome: null,
     }
     if (track === true) {
       task.done = new Promise((resolve) => { task.resolve = resolve })
@@ -263,8 +264,7 @@ export function createPushSender({
       return
     }
     if (status === 413) {
-      recordError('payload-too-large', task, status)
-      finish(task, 'failed')
+      fail(task, 'payload-too-large', status)
       return
     }
     if (status === 401 || status === 403) {
@@ -274,8 +274,7 @@ export function createPushSender({
         queue.unshift(task)
         return
       }
-      recordError('vapid-auth-rejected', task, status)
-      finish(task, 'failed')
+      fail(task, 'vapid-auth-rejected', status)
       return
     }
     if (status === 429) {
@@ -283,21 +282,14 @@ export function createPushSender({
         scheduleRetry(task, parseRetryAfter(res, now()))
         return
       }
-      recordError('push-rate-limited', task, status)
-      finish(task, 'failed')
+      fail(task, 'push-rate-limited', status)
       return
     }
-    if (status >= 500 || status === 0) {
-      if (task.attempts < maxAttempts) {
-        scheduleRetry(task, retryDelayFor(task.attempts))
-        return
-      }
-      recordError('push-delivery-failed', task, status)
-      finish(task, 'failed')
+    if ((status >= 500 || status === 0) && task.attempts < maxAttempts) {
+      scheduleRetry(task, retryDelayFor(task.attempts))
       return
     }
-    recordError('push-delivery-failed', task, status)
-    finish(task, 'failed')
+    fail(task, 'push-delivery-failed', status)
   }
 
   async function runTask(task) {
@@ -307,8 +299,7 @@ export function createPushSender({
     }
     const endpoint = task.subscription.endpoint
     if (!isAllowedPushEndpoint(endpoint, { allowLoopbackEndpointsForTest })) {
-      recordError('invalid-endpoint', task, 0)
-      finish(task, 'failed')
+      fail(task, 'invalid-endpoint')
       return
     }
     task.attempts += 1
@@ -317,15 +308,12 @@ export function createPushSender({
     try {
       vapid = await store.ensureVapid()
     } catch (error) {
-      const code = error instanceof PushStoreError ? error.code : 'vapid-unavailable'
-      recordError(code, task, 0)
-      finish(task, 'failed')
+      fail(task, error instanceof PushStoreError ? error.code : 'vapid-unavailable')
       return
     }
     const subject = typeof getSubject === 'function' ? getSubject() : null
     if (typeof subject !== 'string' || subject === '') {
-      recordError('vapid-unavailable', task, 0)
-      finish(task, 'failed')
+      fail(task, 'vapid-unavailable')
       return
     }
     const controller = new AbortController()
@@ -371,22 +359,15 @@ export function createPushSender({
         finish(task, 'cancelled')
         return
       }
-      if (error instanceof PushCryptoError) {
-        recordError(error.code, task, 0)
-        finish(task, 'failed')
-        return
-      }
-      if (error instanceof PushSenderError || error instanceof PushStoreError) {
-        recordError(error.code, task, 0)
-        finish(task, 'failed')
+      if (error instanceof PushCryptoError || error instanceof PushSenderError || error instanceof PushStoreError) {
+        fail(task, error.code)
         return
       }
       if (task.attempts < maxAttempts) {
         scheduleRetry(task, retryDelayFor(task.attempts))
         return
       }
-      recordError('push-delivery-failed', task, 0)
-      finish(task, 'failed')
+      fail(task, 'push-delivery-failed')
       return
     } finally {
       clearTimeoutFn(timer)
@@ -444,18 +425,12 @@ export function createPushSender({
     let cancelled = 0
     for (let i = queue.length - 1; i >= 0; i -= 1) {
       if (queue[i].dispatchKey !== dispatchKey) continue
-      const [task] = queue.splice(i, 1)
-      task.cancelled = true
-      finish(task, 'cancelled')
+      cancelTask(queue.splice(i, 1)[0])
       cancelled += 1
     }
     for (const task of [...waiting]) {
       if (task.dispatchKey !== dispatchKey) continue
-      clearTimeoutFn(task.timer)
-      task.timer = null
-      waiting.delete(task)
-      task.cancelled = true
-      finish(task, 'cancelled')
+      cancelWaitingTask(task)
       cancelled += 1
     }
     return cancelled
@@ -507,17 +482,8 @@ export function createPushSender({
 
   function dispose() {
     disposed = true
-    for (const task of queue.splice(0)) {
-      task.cancelled = true
-      finish(task, 'cancelled')
-    }
-    for (const task of [...waiting]) {
-      clearTimeoutFn(task.timer)
-      task.timer = null
-      waiting.delete(task)
-      task.cancelled = true
-      finish(task, 'cancelled')
-    }
+    for (const task of queue.splice(0)) cancelTask(task)
+    for (const task of [...waiting]) cancelWaitingTask(task)
   }
 
   return { notify, cancelPending, test, getDiagnostics, dispose }

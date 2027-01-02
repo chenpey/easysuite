@@ -6,33 +6,23 @@ import { join } from 'node:path'
 import { handleApi } from '../src/admin.js'
 import {
   compareVersions,
-  createPackageUpdatesChecker,
   createUpdateChecker,
-  packageManifestUrl,
   UPDATE_MANIFEST_URL,
 } from '../src/update-check.js'
+import {
+  createPackageUpdatesChecker,
+  packageManifestUrl,
+} from '../src/owned-plugins.js'
+import {
+  createFakeClock,
+  createFakeResponse,
+  ownerPeer,
+} from '../test-support/harness.mjs'
 
 const PACKAGE_VERSION = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8')).version
 
-function apiResponse() {
-  return {
-    headersSent: false,
-    destroyed: false,
-    writeHead(status, headers) { this.status = status; this.headers = headers },
-    end(text) { this.body = text },
-  }
-}
-
 function manifestResponse(version) {
   return { ok: true, status: 200, async json() { return { version } } }
-}
-
-function fixedClock(start = 1_000) {
-  let tick = start
-  return {
-    now: () => tick,
-    advance(ms) { tick += ms },
-  }
 }
 
 // The module-scope checker reads `installed` from the DSH profile on disk, so
@@ -168,7 +158,7 @@ test('createUpdateChecker separates the running version from the installed versi
 })
 
 test('createUpdateChecker caches within the TTL, re-fetches after it, and refresh bypasses the cache', async () => {
-  const clock = fixedClock(1_000)
+  const clock = createFakeClock(1_000)
   let fetches = 0
   const checker = createUpdateChecker({
     ttlMs: 600_000,
@@ -198,7 +188,7 @@ test('successful and failed checks are both cached for the TTL and re-fetched af
     { name: 'failure', fetch: async () => ({ ok: false, status: 500 }) },
   ]
   for (const scenario of scenarios) {
-    const clock = fixedClock(1_000)
+    const clock = createFakeClock(1_000)
     let fetches = 0
     const checker = createUpdateChecker({
       ttlMs: 60_000,
@@ -231,7 +221,7 @@ test('the default TTL is one minute for both successful and failed checks', asyn
     { name: 'failure', fetch: async () => { throw new Error('offline') } },
   ]
   for (const scenario of scenarios) {
-    const clock = fixedClock(1_000)
+    const clock = createFakeClock(1_000)
     let fetches = 0
     const checker = createUpdateChecker({
       now: clock.now,
@@ -310,13 +300,13 @@ test('the default version readers both see the installed easydsh package version
 
 test('the update API is owner-only, supports GET and POST, and caches GET across requests at module scope', async () => {
   await withDshHome(async () => {
-  const owner = { principal: { kind: 'owner' } }
-  const forbiddenRes = apiResponse()
+  const owner = ownerPeer
+  const forbiddenRes = createFakeResponse()
   await handleApi(undefined, { url: '/easydsh/api/update', method: 'GET', headers: {} }, forbiddenRes, { principal: { kind: 'share-viewer' } })
   assert.equal(forbiddenRes.status, 403)
   assert.equal(JSON.parse(forbiddenRes.body).code, 'owner-only')
 
-  const wrongMethodRes = apiResponse()
+  const wrongMethodRes = createFakeResponse()
   await handleApi(undefined, { url: '/easydsh/api/update', method: 'DELETE', headers: {} }, wrongMethodRes, owner)
   assert.equal(wrongMethodRes.status, 405)
   assert.equal(wrongMethodRes.headers.allow, 'GET, POST')
@@ -330,7 +320,7 @@ test('the update API is owner-only, supports GET and POST, and caches GET across
     return manifestResponse('999.0.0')
   }
   try {
-    const firstRes = apiResponse()
+    const firstRes = createFakeResponse()
     await handleApi(undefined, { url: '/easydsh/api/update', method: 'GET', headers: {} }, firstRes, owner)
     assert.equal(firstRes.status, 200)
     const first = JSON.parse(firstRes.body)
@@ -341,7 +331,7 @@ test('the update API is owner-only, supports GET and POST, and caches GET across
     assert.equal(first.installed, PACKAGE_VERSION)
     assert.equal(first.restartRequired, false)
     assert.equal(typeof first.checkedAt, 'number')
-    const secondRes = apiResponse()
+    const secondRes = createFakeResponse()
     await handleApi(undefined, { url: '/easydsh/api/update', method: 'GET', headers: {} }, secondRes, owner)
     assert.equal(secondRes.status, 200)
     assert.deepEqual(JSON.parse(secondRes.body), first)
@@ -359,8 +349,8 @@ test('the bundled dist admin resolves ../package.json from dist and serves /upda
   let fetches = 0
   globalThis.fetch = async () => { fetches += 1; return manifestResponse('999.0.0') }
   try {
-    const res = apiResponse()
-    await distHandleApi(undefined, { url: '/easydsh/api/update', method: 'GET', headers: {} }, res, { principal: { kind: 'owner' } })
+    const res = createFakeResponse()
+    await distHandleApi(undefined, { url: '/easydsh/api/update', method: 'GET', headers: {} }, res, ownerPeer)
     assert.equal(res.status, 200)
     const payload = JSON.parse(res.body)
     assert.equal(payload.ok, true)
@@ -377,14 +367,14 @@ test('the bundled dist admin resolves ../package.json from dist and serves /upda
 })
 
 test('GET /easydsh/api/update reads installed from the profile node_modules package.json and falls back to the module manifest', async () => {
-  const owner = { principal: { kind: 'owner' } }
+  const owner = ownerPeer
   const originalHome = process.env.DSH_HOME
   const originalFetch = globalThis.fetch
   const [major, minor, patch] = PACKAGE_VERSION.split('-')[0].split('.').map(Number)
   const olderInstalled = '0.0.1'
   const newerInstalled = `${major}.${minor}.${patch + 1}`
   const getUpdate = async (url) => {
-    const res = apiResponse()
+    const res = createFakeResponse()
     await handleApi(undefined, { url, method: 'GET', headers: {} }, res, owner)
     assert.equal(res.status, 200)
     return JSON.parse(res.body)
@@ -476,7 +466,7 @@ test('packageManifestUrl maps owned pnpm github specs and rejects every non-mapp
 })
 
 test('createPackageUpdatesChecker fetches per package, degrades silently, and caches on the list identity', async () => {
-  const clock = fixedClock()
+  const clock = createFakeClock(1_000)
   const requested = []
   const originalFetch = globalThis.fetch
   globalThis.fetch = async (url) => {
@@ -527,7 +517,7 @@ test('createPackageUpdatesChecker fetches per package, degrades silently, and ca
 })
 
 test('invalidate() keeps an in-flight check from re-caching its pre-update answer', async () => {
-  const clock = fixedClock(1_000)
+  const clock = createFakeClock(1_000)
   let installed = '0.15.2'
   let fetches = 0
   let releaseFirstFetch
@@ -580,12 +570,12 @@ test('a page reload right after POST /easydsh/api/update reports the installed v
       let upstream = '999.0.0'
       let fetches = 0
       globalThis.fetch = async () => { fetches += 1; return manifestResponse(upstream) }
-      const owner = { principal: { kind: 'owner' } }
+      const owner = ownerPeer
       // The GET path reads `installed` from the DSH profile resolved via
       // DSH_HOME (pinned empty by withDshHome), so it falls back to the
       // module's own package.json — the version the mocked update installed.
       const getUpdate = async () => {
-        const res = apiResponse()
+        const res = createFakeResponse()
         await handleApi(undefined, { url: '/easydsh/api/update', method: 'GET', headers: {} }, res, owner)
         assert.equal(res.status, 200)
         return JSON.parse(res.body)
@@ -602,7 +592,7 @@ test('a page reload right after POST /easydsh/api/update reports the installed v
         waterfall: async (_event, _arg, next) => next(),
       }
       const payload = Buffer.from('{}')
-      const postRes = apiResponse()
+      const postRes = createFakeResponse()
       await handleApi(ctx, {
         url: '/easydsh/api/update',
         method: 'POST',

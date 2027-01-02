@@ -6,9 +6,18 @@
  */
 import { performance } from 'node:perf_hooks'
 import { errorMessage } from './errors.js'
-import { buildChildEnv } from './cloudflared-env.js'
 
-export { buildChildEnv }
+export function buildChildEnv(ambient = process.env, { token } = {}) {
+  const env = { ...ambient }
+  for (const key of Object.keys(env)) {
+    // Intentional undefined tombstones: DSH merges this env over the host env,
+    // so deleting the key would let the host's TUNNEL_*/CLOUDFLARE_* value leak through.
+    if (/^(?:TUNNEL_|CLOUDFLARE_)/i.test(key)) env[key] = undefined
+  }
+  env.TUNNEL_LOGLEVEL = 'info'
+  if (token !== undefined) env.TUNNEL_TOKEN = token
+  return env
+}
 
 const MAX_BACKOFF_MS = 30_000
 const OUTPUT_RING_BYTES = 8 * 1024
@@ -266,11 +275,6 @@ export class CloudflaredSupervisor {
   }
 
   async #spawnLoop() {
-    if (this.#stopped || this.#record !== undefined) return
-    await this.#runSpawnLoop()
-  }
-
-  async #runSpawnLoop() {
     if (this.#stopped || this.#record !== undefined) return
 
     let executable

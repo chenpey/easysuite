@@ -1267,7 +1267,7 @@ var JwksCache = class {
     }
     this.#inFlight = void 0;
   }
-  #schedule(delay) {
+  #schedule(delay2) {
     if (this.#timer !== void 0) clearTimeout(this.#timer);
     if (this.#stopped) return;
     this.#timer = setTimeout(() => {
@@ -1275,10 +1275,13 @@ var JwksCache = class {
       void this.refresh().catch((error) => {
         this.#logger?.warn?.(`${this.#logPrefix}: JWKS \u5237\u65B0\u5F02\u5E38`, error);
       });
-    }, delay);
+    }, delay2);
     this.#timer.unref?.();
   }
 };
+
+// src/cloudflare.js
+import { setTimeout as sleep } from "node:timers/promises";
 
 // src/config.js
 var TUNNEL_TOKEN_REF = "CLOUDFLARE_TUNNEL_TOKEN";
@@ -1576,7 +1579,7 @@ function createCloudflareClient({
           const retryAfter = rawRetryAfter === "" ? Number.NaN : Number(rawRetryAfter);
           const waitMs = Number.isFinite(retryAfter) && retryAfter >= 0 ? Math.min(retryAfter * 1e3, 5e3) : 150 * 2 ** (attempt - 1);
           try {
-            await waitForRetry(waitMs, signal);
+            await sleep(waitMs, void 0, { signal });
           } catch {
             throw abortedError();
           }
@@ -1614,17 +1617,22 @@ function createCloudflareClient({
     }
     return email;
   }
+  async function collectPages(basePath) {
+    const separator = basePath.includes("?") ? "&" : "?";
+    const collected = [];
+    for (let page = 1; page <= MAX_PAGES; page += 1) {
+      const payload = await request("GET", `${basePath}${separator}per_page=${PAGE_SIZE}&page=${page}`);
+      const items = Array.isArray(payload.result) ? payload.result : [];
+      collected.push(...items);
+      if (!hasNextPage(payload, items.length, page)) break;
+    }
+    return collected;
+  }
   async function resolveZone(hostname) {
     const labels = hostname.split(".");
     for (let index = 0; index < labels.length - 1; index += 1) {
       const candidate = labels.slice(index).join(".");
-      const zones = [];
-      for (let page = 1; page <= MAX_PAGES; page += 1) {
-        const payload = await request("GET", `/zones?name=${encodeURIComponent(candidate)}&per_page=${PAGE_SIZE}&page=${page}`);
-        const items = Array.isArray(payload.result) ? payload.result : [];
-        zones.push(...items);
-        if (!hasNextPage(payload, items.length, page)) break;
-      }
+      const zones = await collectPages(`/zones?name=${encodeURIComponent(candidate)}`);
       const matches = zones.filter((item) => typeof item?.name === "string" && item.name.toLowerCase().replace(/\.$/, "") === candidate);
       if (matches.length === 0) continue;
       const active = matches.filter((item) => item.status === void 0 || item.status === "active");
@@ -1653,16 +1661,8 @@ function createCloudflareClient({
     );
   }
   async function listZones() {
-    const zones = [];
-    for (let page = 1; page <= MAX_PAGES; page += 1) {
-      const payload = await request("GET", `/zones?status=active&per_page=${PAGE_SIZE}&page=${page}`);
-      const items = Array.isArray(payload.result) ? payload.result : [];
-      for (const zone of items) {
-        if (typeof zone?.name === "string" && zone.name !== "") zones.push(zone);
-      }
-      if (!hasNextPage(payload, items.length, page)) break;
-    }
-    return zones;
+    const zones = await collectPages("/zones?status=active");
+    return zones.filter((zone) => typeof zone?.name === "string" && zone.name !== "");
   }
   async function getOrganization(accountId) {
     const payload = await request("GET", `/accounts/${encodeURIComponent(accountId)}/access/organizations`);
@@ -1675,46 +1675,20 @@ function createCloudflareClient({
     }
     return normalizeIssuer(authDomain);
   }
-  async function findAccessApplication(accountId, hostname) {
-    for (let page = 1; page <= MAX_PAGES; page += 1) {
-      const payload = await request(
-        "GET",
-        `/accounts/${encodeURIComponent(accountId)}/access/apps?domain=${encodeURIComponent(hostname)}&per_page=${PAGE_SIZE}&page=${page}`
-      );
-      const apps = Array.isArray(payload.result) ? payload.result : [];
-      const found = apps.find((app) => coversHostname(app, hostname));
-      if (found !== void 0) {
-        if (found.type !== "self_hosted") {
-          throw new CloudflareApiError(
-            `\u5DF2\u627E\u5230 Access \u5E94\u7528 ${hostname}\uFF0C\u4F46\u5176\u7C7B\u578B\u4E3A ${String(found.type ?? "\u672A\u77E5")}\uFF0C\u4E0D\u662F self_hosted\u3002\u8BF7\u5728 Cloudflare \u63A7\u5236\u53F0\u79FB\u9664\u6216\u6539\u540D\u8BE5\u5E94\u7528\u540E\u91CD\u8BD5\u3002`,
-            { code: "access-app-type-mismatch" }
-          );
-        }
-        return found;
-      }
-      if (!hasNextPage(payload, apps.length, page)) return void 0;
-    }
-    return void 0;
-  }
   async function listAccessApplications(accountId, hostname) {
+    const apps = await collectPages(
+      `/accounts/${encodeURIComponent(accountId)}/access/apps?domain=${encodeURIComponent(hostname)}`
+    );
     const found = [];
     const seen = /* @__PURE__ */ new Set();
-    for (let page = 1; page <= MAX_PAGES; page += 1) {
-      const payload = await request(
-        "GET",
-        `/accounts/${encodeURIComponent(accountId)}/access/apps?domain=${encodeURIComponent(hostname)}&per_page=${PAGE_SIZE}&page=${page}`
-      );
-      const apps = Array.isArray(payload.result) ? payload.result : [];
-      for (const app of apps) {
-        if (!targetsHostname(app, hostname)) continue;
-        const key = typeof app?.id === "string" ? `id:${app.id}` : void 0;
-        if (key !== void 0) {
-          if (seen.has(key)) continue;
-          seen.add(key);
-        }
-        found.push(app);
+    for (const app of apps) {
+      if (!targetsHostname(app, hostname)) continue;
+      const key = typeof app?.id === "string" ? `id:${app.id}` : void 0;
+      if (key !== void 0) {
+        if (seen.has(key)) continue;
+        seen.add(key);
       }
-      if (!hasNextPage(payload, apps.length, page)) break;
+      found.push(app);
     }
     return found;
   }
@@ -1775,17 +1749,9 @@ function createCloudflareClient({
     return payload.result;
   }
   async function listAccessPolicies(accountId, appId) {
-    const policies = [];
-    for (let page = 1; page <= MAX_PAGES; page += 1) {
-      const payload = await request(
-        "GET",
-        `/accounts/${encodeURIComponent(accountId)}/access/apps/${encodeURIComponent(appId)}/policies?per_page=${PAGE_SIZE}&page=${page}`
-      );
-      const items = Array.isArray(payload.result) ? payload.result : [];
-      policies.push(...items);
-      if (!hasNextPage(payload, items.length, page)) break;
-    }
-    return policies;
+    return collectPages(
+      `/accounts/${encodeURIComponent(accountId)}/access/apps/${encodeURIComponent(appId)}/policies`
+    );
   }
   async function updateAccessPolicy(accountId, appId, policyId, body) {
     const payload = await request(
@@ -1857,17 +1823,9 @@ function createCloudflareClient({
     );
   }
   async function listDnsRecords(zoneId, hostname) {
-    const records = [];
-    for (let page = 1; page <= MAX_PAGES; page += 1) {
-      const payload = await request(
-        "GET",
-        `/zones/${encodeURIComponent(zoneId)}/dns_records?name=${encodeURIComponent(hostname)}&per_page=${PAGE_SIZE}&page=${page}`
-      );
-      const items = Array.isArray(payload.result) ? payload.result : [];
-      records.push(...items);
-      if (!hasNextPage(payload, items.length, page)) break;
-    }
-    return records;
+    return collectPages(
+      `/zones/${encodeURIComponent(zoneId)}/dns_records?name=${encodeURIComponent(hostname)}`
+    );
   }
   async function createDnsRecord(zoneId, hostname, target) {
     const payload = await request("POST", `/zones/${encodeURIComponent(zoneId)}/dns_records`, {
@@ -1900,7 +1858,6 @@ function createCloudflareClient({
     resolveZone,
     listZones,
     getOrganization,
-    findAccessApplication,
     listAccessApplications,
     getAccessApplication,
     createAccessApplication,
@@ -1919,24 +1876,6 @@ function createCloudflareClient({
     patchDnsRecord,
     deleteDnsRecord
   };
-}
-function waitForRetry(ms, signal) {
-  if (signal === void 0) return new Promise((resolve2) => setTimeout(resolve2, ms));
-  return new Promise((resolve2, reject) => {
-    if (signal.aborted) {
-      reject(signal.reason);
-      return;
-    }
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(signal.reason);
-    };
-    const timer = setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve2();
-    }, ms);
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
 }
 function normalizeHostnameCandidate(value) {
   const trimmed = typeof value === "string" ? value.trim().toLowerCase() : "";
@@ -2020,18 +1959,29 @@ async function resolveSharedTunnel(api, accountId) {
   const tunnel = await api.findTunnel(accountId, SHARED_TUNNEL_NAME);
   return tunnel === void 0 ? void 0 : { name: SHARED_TUNNEL_NAME, tunnel };
 }
-function withPublishedApplication(current, hostname, service) {
+function hasIngressPath(rule) {
+  return typeof rule?.path === "string" && rule.path !== "";
+}
+function isIngressHostRule(rule, target) {
+  return typeof rule?.hostname === "string" && rule.hostname.trim().toLowerCase().replace(/\.$/, "") === target && !hasIngressPath(rule);
+}
+function partitionIngress(current, hostname) {
   const config = current !== null && typeof current === "object" && !Array.isArray(current) ? current : {};
   const ingress = Array.isArray(config.ingress) ? config.ingress : [];
   const target = hostname.trim().toLowerCase().replace(/\.$/, "");
-  const ruleHostname = (rule2) => typeof rule2?.hostname === "string" ? rule2.hostname.trim().toLowerCase().replace(/\.$/, "") : "";
-  const hasPath = (rule2) => typeof rule2?.path === "string" && rule2.path !== "";
-  const isTargetRule = (rule2) => ruleHostname(rule2) === target && !hasPath(rule2);
-  const isCatchAll = (rule2) => (rule2?.hostname === void 0 || rule2?.hostname === null || rule2?.hostname === "") && !hasPath(rule2);
-  const previous = ingress.find(isTargetRule);
-  const rest = ingress.filter((rule2) => !isTargetRule(rule2) && !isCatchAll(rule2));
+  const isTargetRule = (rule) => isIngressHostRule(rule, target);
+  const isCatchAll = (rule) => (rule?.hostname === void 0 || rule?.hostname === null || rule?.hostname === "") && !hasIngressPath(rule);
   const catchAlls = ingress.filter(isCatchAll);
-  const catchAll = catchAlls.length > 0 ? catchAlls[catchAlls.length - 1] : { service: "http_status:404" };
+  return {
+    config,
+    target,
+    previous: ingress.find(isTargetRule),
+    rest: ingress.filter((rule) => !isTargetRule(rule) && !isCatchAll(rule)),
+    catchAll: catchAlls.length > 0 ? catchAlls[catchAlls.length - 1] : { service: "http_status:404" }
+  };
+}
+function withPublishedApplication(current, hostname, service) {
+  const { config, target, previous, rest, catchAll } = partitionIngress(current, hostname);
   const rule = {
     ...previous !== null && typeof previous === "object" ? previous : {},
     hostname: target,
@@ -2070,7 +2020,7 @@ async function syncCloudflareIngress({
       budget,
       buildNext: (current) => {
         const ingress = Array.isArray(current?.ingress) ? current.ingress : [];
-        const published = ingress.find((rule) => typeof rule?.hostname === "string" && rule.hostname.trim().toLowerCase().replace(/\.$/, "") === host && !(typeof rule?.path === "string" && rule.path !== ""));
+        const published = ingress.find((rule) => isIngressHostRule(rule, host));
         if (published?.service === service) return void 0;
         return withPublishedApplication(current, host, service);
       }
@@ -2080,8 +2030,6 @@ async function syncCloudflareIngress({
 
 // src/cloudflared.js
 import { performance } from "node:perf_hooks";
-
-// src/cloudflared-env.js
 function buildChildEnv(ambient = process.env, { token } = {}) {
   const env = { ...ambient };
   for (const key of Object.keys(env)) {
@@ -2091,8 +2039,6 @@ function buildChildEnv(ambient = process.env, { token } = {}) {
   if (token !== void 0) env.TUNNEL_TOKEN = token;
   return env;
 }
-
-// src/cloudflared.js
 var MAX_BACKOFF_MS = 3e4;
 var OUTPUT_RING_BYTES = 8 * 1024;
 var CONNECTED_PATTERN = /Registered tunnel connection/i;
@@ -2314,10 +2260,6 @@ var CloudflaredSupervisor = class {
   }
   async #spawnLoop() {
     if (this.#stopped || this.#record !== void 0) return;
-    await this.#runSpawnLoop();
-  }
-  async #runSpawnLoop() {
-    if (this.#stopped || this.#record !== void 0) return;
     let executable;
     try {
       executable = await resolveCloudflaredExecutable(this.#subprocess);
@@ -2390,7 +2332,7 @@ var CloudflaredSupervisor = class {
   #backoff() {
     if (this.#stopped || this.#record !== void 0) return;
     const base = Math.min(1e3 * 2 ** Math.min(this.#restarts, 5), MAX_BACKOFF_MS);
-    const delay = Math.round(base * (0.8 + Math.random() * 0.4));
+    const delay2 = Math.round(base * (0.8 + Math.random() * 0.4));
     this.#restarts += 1;
     this.#clearRetryTimer();
     this.#retryTimer = this.#setTimer(() => {
@@ -2400,7 +2342,7 @@ var CloudflaredSupervisor = class {
         this.#logger?.warn?.(`easydsh: cloudflared \u76D1\u7763\u5FAA\u73AF\u5F02\u5E38\uFF08${errorMessage(error)}\uFF09`);
         this.#backoff();
       });
-    }, delay);
+    }, delay2);
   }
 };
 
@@ -2516,8 +2458,8 @@ var PeerStore = class {
   }
   #arm(entry) {
     if (entry.removed) return;
-    const delay = entry.expMs - this.#now();
-    if (delay <= 0) {
+    const delay2 = entry.expMs - this.#now();
+    if (delay2 <= 0) {
       this.#release(entry, true);
       return;
     }
@@ -2526,7 +2468,7 @@ var PeerStore = class {
       if (entry.removed) return;
       if (this.#now() >= entry.expMs) this.#release(entry, true);
       else this.#arm(entry);
-    }, Math.min(delay, MAX_TIMER_MS));
+    }, Math.min(delay2, MAX_TIMER_MS));
     entry.timer.unref?.();
   }
   #release(entry, disposePeer) {
@@ -2562,6 +2504,7 @@ var PeerStore = class {
 // src/trust-probe.js
 import http from "node:http";
 import https from "node:https";
+import { setTimeout as delay } from "node:timers/promises";
 function classifyProbeStatus(status) {
   if (status === 401) return "trusted";
   if (status === 403) return "untrusted";
@@ -2635,18 +2578,6 @@ function probeOnce(origin, hostname, timeoutMs, signal) {
     }
   });
 }
-function wait(ms, signal) {
-  if (signal?.aborted) return Promise.resolve();
-  return new Promise((resolve2) => {
-    const done = () => {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", done);
-      resolve2();
-    };
-    const timer = setTimeout(done, ms);
-    signal?.addEventListener("abort", done, { once: true });
-  });
-}
 async function probeTrustedHost(origin, hostname, { timeoutMs = 2e3, retries = 5, retryDelayMs = 200, signal } = {}) {
   let status = 0;
   for (let attempt = 0; attempt <= retries; attempt += 1) {
@@ -2655,7 +2586,8 @@ async function probeTrustedHost(origin, hostname, { timeoutMs = 2e3, retries = 5
     if (signal?.aborted) return { verdict: "unknown", status };
     const verdict = classifyProbeStatus(status);
     if (verdict !== "unknown") return { verdict, status };
-    if (attempt < retries) await wait(retryDelayMs, signal);
+    if (attempt < retries) await delay(retryDelayMs, void 0, { signal }).catch(() => {
+    });
   }
   return { verdict: "unknown", status };
 }

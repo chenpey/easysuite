@@ -11,6 +11,7 @@ import {
   ACCESS_OVERRIDES_API_VERSION,
   PWA_PUBLIC_OVERRIDE_PATHS,
 } from '../src/cloudflare.js'
+import { createCloudflareFakeApi } from '../test-support/cloudflare-fake-api.mjs'
 
 const HOST = 'dsh.example.com'
 const SERVICE = 'http://127.0.0.1:3080'
@@ -25,103 +26,13 @@ const neutralPolicyExtras = {
 }
 
 function makeFetch(handler) {
-  const calls = []
-  const fetchImpl = async (url, init = {}) => {
-    const parsed = new URL(url)
-    const method = init.method ?? 'GET'
-    const call = {
-      method,
-      pathname: parsed.pathname.replace(/^\/client\/v4/, ''),
-      query: parsed.searchParams,
-      body: typeof init.body === 'string' ? JSON.parse(init.body) : undefined,
-      headers: init.headers,
-      redirect: init.redirect,
-    }
-    calls.push(call)
-    let out = await handler(call, calls)
-    if (out === undefined) throw new Error(`unexpected request: ${method} ${call.pathname}${parsed.search}`)
-    // Mirror Cloudflare's server-side name filter for the shared tunnel name.
-    if (method === 'GET' && call.pathname === '/accounts/acct-1/cfd_tunnel' && Array.isArray(out.payload?.result)) {
-      const wanted = call.query.get('name')
-      out = { ...out, payload: { ...out.payload, result: out.payload.result.filter((tunnel) => tunnel?.name === wanted) } }
-    }
-    return {
-      ok: (out.status ?? 200) >= 200 && (out.status ?? 200) < 300,
-      status: out.status ?? 200,
-      async json() { return out.payload },
-    }
-  }
-  return { fetchImpl, calls }
+  return createCloudflareFakeApi({ defaults: false, onRequest: handler })
 }
 
 const verify = () => ({ status: 200, payload: { success: true, result: { id: 'token', status: 'active' } } })
-const activeZone = () => ({ payload: { success: true, result: [{ id: 'zone-1', name: 'example.com', status: 'active', account: { id: 'acct-1' } }] } })
 
 test('provisionCloudflare creates the Access app, tunnel, ingress and DNS from one token', async () => {
-  const { fetchImpl, calls } = makeFetch(({ method, pathname, query, body }) => {
-    if (method === 'GET' && pathname === '/user/tokens/verify') return verify()
-    if (method === 'GET' && pathname === '/user') return { payload: { success: true, result: { email: 'owner@example.com' } } }
-    if (method === 'GET' && pathname === '/zones' && query.get('name') === HOST) return { payload: { success: true, result: [] } }
-    if (method === 'GET' && pathname === '/zones' && query.get('name') === 'example.com') return activeZone()
-    if (method === 'GET' && pathname === '/accounts/acct-1/access/organizations') {
-      return { payload: { success: true, result: { auth_domain: 'team.cloudflareaccess.com' } } }
-    }
-    if (method === 'GET' && pathname === '/accounts/acct-1/access/apps') {
-      assert.equal(query.get('domain'), HOST)
-      return { payload: { success: true, result: [] } }
-    }
-    if (method === 'POST' && pathname === '/accounts/acct-1/access/apps') {
-      assert.equal(body.type, 'self_hosted')
-      assert.equal(body.domain, HOST)
-      assert.equal(body.policies.length, 1)
-      assert.equal(body.policies[0].decision, 'allow')
-      assert.deepEqual(body.policies[0].include, [{ email: { email: 'owner@example.com' } }])
-      assert.deepEqual(body.destinations, [{ type: 'public', uri: HOST, overrides: pwaOverrides() }])
-      return { status: 201, payload: { success: true, result: { id: 'app-1', aud: 'aud-1', domain: HOST } } }
-    }
-    if (method === 'GET' && pathname === '/accounts/acct-1/access/apps/app-1/policies') {
-      return { payload: { success: true, result: [{ id: 'policy-1', name: 'EasyDSH allow', decision: 'allow', include: [{ email: { email: 'owner@example.com' } }], exclude: [], require: [] }] } }
-    }
-    if (method === 'GET' && pathname === '/accounts/acct-1/access/apps/app-1') {
-      return { payload: { success: true, result: { id: 'app-1', aud: 'aud-1', domain: HOST, destinations: [{ type: 'public', uri: HOST, overrides: pwaOverrides() }] } } }
-    }
-    if (method === 'GET' && pathname === '/accounts/acct-1/cfd_tunnel') {
-      assert.equal(query.get('name'), 'easydsh')
-      return { payload: { success: true, result: [] } }
-    }
-    if (method === 'POST' && pathname === '/accounts/acct-1/cfd_tunnel') {
-      assert.deepEqual(body, { name: 'easydsh', config_src: 'cloudflare' })
-      return { status: 201, payload: { success: true, result: { id: 'tunnel-1', name: 'easydsh' } } }
-    }
-    if (method === 'GET' && pathname === '/accounts/acct-1/cfd_tunnel/tunnel-1/token') {
-      return { payload: { success: true, result: 'tunnel-token-1' } }
-    }
-    if (method === 'GET' && pathname === '/accounts/acct-1/cfd_tunnel/tunnel-1/configurations') {
-      return { payload: { success: true, result: { config: null } } }
-    }
-    if (method === 'PUT' && pathname === '/accounts/acct-1/cfd_tunnel/tunnel-1/configurations') {
-      assert.deepEqual(body.config.ingress, [
-        { hostname: HOST, service: SERVICE, originRequest: {} },
-        { service: 'http_status:404' },
-      ])
-      return { payload: { success: true, result: {} } }
-    }
-    if (method === 'GET' && pathname === '/zones/zone-1/dns_records') {
-      assert.equal(query.get('name'), HOST)
-      return { payload: { success: true, result: [] } }
-    }
-    if (method === 'POST' && pathname === '/zones/zone-1/dns_records') {
-      assert.deepEqual(body, {
-        type: 'CNAME',
-        name: HOST,
-        content: 'tunnel-1.cfargotunnel.com',
-        proxied: true,
-        ttl: 1,
-      })
-      return { status: 201, payload: { success: true, result: { id: 'dns-1' } } }
-    }
-    return undefined
-  })
+  const { fetchImpl, calls } = createCloudflareFakeApi({ createdAppId: 'app-1', createdAppAud: 'aud-1' })
 
   const result = await provisionCloudflare({
     token: 'secret-token',
@@ -131,6 +42,41 @@ test('provisionCloudflare creates the Access app, tunnel, ingress and DNS from o
     fetchImpl,
   })
 
+  const appsList = calls.find((call) => call.method === 'GET' && call.pathname === '/accounts/acct-1/access/apps')
+  assert.ok(appsList)
+  assert.equal(appsList.query.get('domain'), HOST)
+  const appPost = calls.find((call) => call.method === 'POST' && call.pathname === '/accounts/acct-1/access/apps')
+  assert.ok(appPost)
+  assert.equal(appPost.body.type, 'self_hosted')
+  assert.equal(appPost.body.domain, HOST)
+  assert.equal(appPost.body.policies.length, 1)
+  assert.equal(appPost.body.policies[0].decision, 'allow')
+  assert.deepEqual(appPost.body.policies[0].include, [{ email: { email: 'owner@example.com' } }])
+  assert.deepEqual(appPost.body.destinations, [{ type: 'public', uri: HOST, overrides: pwaOverrides() }])
+  const tunnelList = calls.find((call) => call.method === 'GET' && call.pathname === '/accounts/acct-1/cfd_tunnel')
+  assert.ok(tunnelList)
+  assert.equal(tunnelList.query.get('name'), 'easydsh')
+  const tunnelPost = calls.find((call) => call.method === 'POST' && call.pathname === '/accounts/acct-1/cfd_tunnel')
+  assert.ok(tunnelPost)
+  assert.deepEqual(tunnelPost.body, { name: 'easydsh', config_src: 'cloudflare' })
+  const configPut = calls.find((call) => call.method === 'PUT' && call.pathname === '/accounts/acct-1/cfd_tunnel/tunnel-1/configurations')
+  assert.ok(configPut)
+  assert.deepEqual(configPut.body.config.ingress, [
+    { hostname: HOST, service: SERVICE, originRequest: {} },
+    { service: 'http_status:404' },
+  ])
+  const dnsList = calls.find((call) => call.method === 'GET' && call.pathname === '/zones/zone-1/dns_records')
+  assert.ok(dnsList)
+  assert.equal(dnsList.query.get('name'), HOST)
+  const dnsPost = calls.find((call) => call.method === 'POST' && call.pathname === '/zones/zone-1/dns_records')
+  assert.ok(dnsPost)
+  assert.deepEqual(dnsPost.body, {
+    type: 'CNAME',
+    name: HOST,
+    content: 'tunnel-1.cfargotunnel.com',
+    proxied: true,
+    ttl: 1,
+  })
   assert.equal(result.publicHostname, HOST)
   assert.equal(result.teamDomain, 'https://team.cloudflareaccess.com')
   assert.equal(result.audience, 'aud-1')
@@ -147,76 +93,54 @@ test('provisionCloudflare creates the Access app, tunnel, ingress and DNS from o
 })
 
 test('provisionCloudflare reuses existing resources and keeps other ingress rules', async () => {
-  let existingApp = {
+  const existingApp = {
     id: 'app-existing', name: `EasyDSH ${HOST}`, aud: 'aud-existing', type: 'self_hosted',
     destinations: [{ type: 'public', uri: `https://${HOST}/` }],
   }
-  const scenario = makeFetch(({ method, pathname, query, body, headers }) => {
-    if (method === 'GET' && pathname === '/user/tokens/verify') return verify()
-    if (method === 'GET' && pathname === '/zones' && query.get('name') === HOST) return { payload: { success: true, result: [] } }
-    if (method === 'GET' && pathname === '/zones' && query.get('name') === 'example.com') return activeZone()
-    if (method === 'GET' && pathname === '/accounts/acct-1/access/organizations') {
-      return { payload: { success: true, result: { auth_domain: 'team.cloudflareaccess.com' } } }
-    }
-    if (method === 'GET' && pathname === '/accounts/acct-1/access/apps') {
-      return { payload: { success: true, result: [existingApp] } }
-    }
-    if (method === 'GET' && pathname === '/accounts/acct-1/access/apps/app-existing/policies') {
-      return { payload: { success: true, result: [{
+  const scenario = createCloudflareFakeApi({
+    accessApps: [existingApp],
+    policiesByApp: {
+      'app-existing': [{
         id: 'policy-existing', name: 'EasyDSH allow', decision: 'allow',
         include: [{ email: { email: 'alice@example.com' } }], exclude: [], require: [],
-      }] } }
-    }
-    if (method === 'GET' && pathname === '/accounts/acct-1/access/apps/app-existing') {
-      return { payload: { success: true, result: existingApp } }
-    }
-    if (method === 'PUT' && pathname === '/accounts/acct-1/access/apps/app-existing') {
-      assert.equal(headers['api-version'], ACCESS_OVERRIDES_API_VERSION)
-      assert.deepEqual(body.destinations, [{ type: 'public', uri: HOST, overrides: pwaOverrides() }])
-      assert.deepEqual(body.policies, [{
-        name: 'EasyDSH allow', decision: 'allow', include: [{ email: { email: 'alice@example.com' } }], precedence: 1,
-      }])
-      existingApp = { ...existingApp, ...body, id: 'app-existing', aud: 'aud-existing' }
-      return { payload: { success: true, result: existingApp } }
-    }
-    if (method === 'GET' && pathname === '/accounts/acct-1/cfd_tunnel') {
-      return { payload: { success: true, result: [{ id: 'tunnel-existing', name: body?.name ?? 'easydsh', config_src: 'cloudflare' }] } }
-    }
-    if (method === 'GET' && pathname === '/accounts/acct-1/cfd_tunnel/tunnel-existing/token') {
-      return { payload: { success: true, result: 'existing-token' } }
-    }
-    if (method === 'GET' && pathname === '/accounts/acct-1/cfd_tunnel/tunnel-existing/configurations') {
-      return { payload: { success: true, result: { config: {
-        'warp-routing': { enabled: true },
-        ingress: [
-          { hostname: 'other.example.com', service: 'http://127.0.0.1:9999', originRequest: { connectTimeout: 10 } },
-          { hostname: HOST, service: 'http://127.0.0.1:3080', originRequest: { keepAliveTimeout: 90 } },
-          { service: 'http_status:404' },
-        ],
-      } } } }
-    }
-    if (method === 'PUT' && pathname === '/accounts/acct-1/cfd_tunnel/tunnel-existing/configurations') {
-      assert.deepEqual(body.config['warp-routing'], { enabled: true })
-      assert.deepEqual(body.config.ingress, [
+      }],
+    },
+    tunnels: [{ id: 'tunnel-existing', name: 'easydsh', config_src: 'cloudflare' }],
+    tunnelToken: 'existing-token',
+    tunnelConfig: {
+      'warp-routing': { enabled: true },
+      ingress: [
         { hostname: 'other.example.com', service: 'http://127.0.0.1:9999', originRequest: { connectTimeout: 10 } },
         { hostname: HOST, service: 'http://127.0.0.1:3080', originRequest: { keepAliveTimeout: 90 } },
         { service: 'http_status:404' },
-      ])
-      return { payload: { success: true, result: {} } }
-    }
-    if (method === 'GET' && pathname === '/zones/zone-1/dns_records') {
-      return {
-        payload: {
-          success: true,
-          result: [{ id: 'dns-1', name: HOST, type: 'CNAME', content: 'tunnel-existing.cfargotunnel.com', proxied: false }],
-        },
-      }
-    }
-    if (method === 'PATCH' && pathname === '/zones/zone-1/dns_records/dns-1') {
-      assert.deepEqual(body, { proxied: true })
-      return { payload: { success: true, result: {} } }
-    }
-    return undefined
+      ],
+    },
+    dnsRecords: [{ id: 'dns-1', name: HOST, type: 'CNAME', content: 'tunnel-existing.cfargotunnel.com', proxied: false }],
+    overrides: {
+      'PUT /accounts/acct-1/access/apps/app-existing': ({ body, headers }, state) => {
+        assert.equal(headers['api-version'], ACCESS_OVERRIDES_API_VERSION)
+        assert.deepEqual(body.destinations, [{ type: 'public', uri: HOST, overrides: pwaOverrides() }])
+        assert.deepEqual(body.policies, [{
+          name: 'EasyDSH allow', decision: 'allow', include: [{ email: { email: 'alice@example.com' } }], precedence: 1,
+        }])
+        const next = { ...existingApp, ...body, id: 'app-existing', aud: 'aud-existing' }
+        state.apps.set('app-existing', next)
+        return { result: next }
+      },
+      'PUT /accounts/acct-1/cfd_tunnel/tunnel-existing/configurations': ({ body }) => {
+        assert.deepEqual(body.config['warp-routing'], { enabled: true })
+        assert.deepEqual(body.config.ingress, [
+          { hostname: 'other.example.com', service: 'http://127.0.0.1:9999', originRequest: { connectTimeout: 10 } },
+          { hostname: HOST, service: 'http://127.0.0.1:3080', originRequest: { keepAliveTimeout: 90 } },
+          { service: 'http_status:404' },
+        ])
+        return { result: {} }
+      },
+      'PATCH /zones/zone-1/dns_records/dns-1': ({ body }) => {
+        assert.deepEqual(body, { proxied: true })
+        return { result: {} }
+      },
+    },
   })
 
   const result = await provisionCloudflare({ token: 'secret-token', hostname: HOST, service: SERVICE, identities: ['alice@example.com'], fetchImpl: scenario.fetchImpl, })
@@ -240,24 +164,8 @@ test('provisionCloudflare reuses existing resources and keeps other ingress rule
 })
 
 test('a conflicting DNS record stops the run before any Cloudflare write', async () => {
-  const { fetchImpl, calls } = makeFetch(({ method, pathname, query }) => {
-    if (method === 'GET' && pathname === '/user/tokens/verify') return verify()
-    if (method === 'GET' && pathname === '/zones' && query.get('name') === HOST) return { payload: { success: true, result: [] } }
-    if (method === 'GET' && pathname === '/zones') return activeZone()
-    if (method === 'GET' && pathname === '/accounts/acct-1/access/organizations') {
-      return { payload: { success: true, result: { auth_domain: 'team.cloudflareaccess.com' } } }
-    }
-    if (method === 'GET' && pathname === '/accounts/acct-1/access/apps') return { payload: { success: true, result: [] } }
-    if (method === 'GET' && pathname === '/accounts/acct-1/cfd_tunnel') return { payload: { success: true, result: [] } }
-    if (method === 'GET' && pathname === '/zones/zone-1/dns_records') {
-      return {
-        payload: {
-          success: true,
-          result: [{ id: 'dns-1', name: HOST, type: 'CNAME', content: 'elsewhere.example.net', proxied: true }],
-        },
-      }
-    }
-    return undefined
+  const { fetchImpl, calls } = createCloudflareFakeApi({
+    dnsRecords: [{ id: 'dns-1', name: HOST, type: 'CNAME', content: 'elsewhere.example.net', proxied: true }],
   })
 
   await assert.rejects(
@@ -270,31 +178,17 @@ test('a conflicting DNS record stops the run before any Cloudflare write', async
 
 test('a DNS record created before ingress write is re-read after PUT and stops before any DNS write', async () => {
   let dnsReads = 0
-  const { fetchImpl, calls } = makeFetch(({ method, pathname, query }) => {
-    if (method === 'GET' && pathname === '/user/tokens/verify') return verify()
-    if (method === 'GET' && pathname === '/zones' && query.get('name') === HOST) return { payload: { success: true, result: [] } }
-    if (method === 'GET' && pathname === '/zones' && query.get('name') === 'example.com') return activeZone()
-    if (method === 'GET' && pathname === '/accounts/acct-1/access/organizations') return { payload: { success: true, result: { auth_domain: 'team.cloudflareaccess.com' } } }
-    if (method === 'GET' && pathname === '/accounts/acct-1/access/apps') return { payload: { success: true, result: [] } }
-    if (method === 'GET' && pathname === '/user') return { payload: { success: true, result: { email: 'owner@example.com' } } }
-    if (method === 'POST' && pathname === '/accounts/acct-1/access/apps') return { status: 201, payload: { success: true, result: { id: 'app-1', aud: 'aud-1', domain: HOST } } }
-    if (method === 'GET' && pathname === '/accounts/acct-1/access/apps/app-1/policies') {
-      return { payload: { success: true, result: [{ id: 'policy-1', name: 'EasyDSH allow', decision: 'allow', include: [{ email: { email: 'owner@example.com' } }], exclude: [], require: [] }] } }
-    }
-    if (method === 'GET' && pathname === '/accounts/acct-1/access/apps/app-1') {
-      return { payload: { success: true, result: { id: 'app-1', aud: 'aud-1', domain: HOST, destinations: [{ type: 'public', uri: HOST, overrides: pwaOverrides() }] } } }
-    }
-    if (method === 'GET' && pathname === '/accounts/acct-1/cfd_tunnel') return { payload: { success: true, result: [] } }
-    if (method === 'POST' && pathname === '/accounts/acct-1/cfd_tunnel') return { status: 201, payload: { success: true, result: { id: 'tunnel-1', name: 'easydsh' } } }
-    if (method === 'GET' && pathname === '/accounts/acct-1/cfd_tunnel/tunnel-1/token') return { payload: { success: true, result: 'tunnel-token' } }
-    if (method === 'GET' && pathname === '/accounts/acct-1/cfd_tunnel/tunnel-1/configurations') return { payload: { success: true, result: { config: null } } }
-    if (method === 'PUT' && pathname === '/accounts/acct-1/cfd_tunnel/tunnel-1/configurations') return { payload: { success: true, result: {} } }
-    if (method === 'GET' && pathname === '/zones/zone-1/dns_records') {
-      dnsReads += 1
-      if (dnsReads === 1) return { payload: { success: true, result: [] } }
-      return { payload: { success: true, result: [{ id: 'dns-added', name: HOST, type: 'CNAME', content: 'elsewhere.example.net', proxied: true }] } }
-    }
-    return undefined
+  const { fetchImpl, calls } = createCloudflareFakeApi({
+    createdAppId: 'app-1',
+    createdAppAud: 'aud-1',
+    tunnelToken: 'tunnel-token',
+    overrides: {
+      'GET /zones/zone-1/dns_records': () => {
+        dnsReads += 1
+        if (dnsReads === 1) return { result: [] }
+        return { result: [{ id: 'dns-added', name: HOST, type: 'CNAME', content: 'elsewhere.example.net', proxied: true }] }
+      },
+    },
   })
   await assert.rejects(
     provisionCloudflare({ token: 'secret-token', hostname: HOST, service: SERVICE, fetchImpl }),
@@ -311,11 +205,11 @@ test('a DNS record created before ingress write is re-read after PUT and stops b
 })
 
 test('API errors name the operation without returning the token', async () => {
-  const { fetchImpl } = makeFetch(({ pathname }) => {
-    if (pathname === '/user/tokens/verify') {
-      return { status: 403, payload: { success: false, errors: [{ code: 10000, message: 'Authentication error' }] } }
-    }
-    return undefined
+  const { fetchImpl } = createCloudflareFakeApi({
+    defaults: false,
+    overrides: {
+      '/user/tokens/verify': { status: 403, errors: [{ code: 10000, message: 'Authentication error' }] },
+    },
   })
   await assert.rejects(
     provisionCloudflare({ token: 'never-print-this-token', hostname: HOST, service: SERVICE, fetchImpl }),
@@ -330,11 +224,7 @@ test('API errors name the operation without returning the token', async () => {
 })
 
 test('a missing Cloudflare zone explains which permission or step is needed', async () => {
-  const { fetchImpl } = makeFetch(({ pathname }) => {
-    if (pathname === '/user/tokens/verify') return verify()
-    if (pathname === '/zones') return { payload: { success: true, result: [] } }
-    return undefined
-  })
+  const { fetchImpl } = createCloudflareFakeApi({ zones: [] })
   await assert.rejects(
     provisionCloudflare({ token: 'secret-token', hostname: HOST, service: SERVICE, fetchImpl }),
     /没有找到 dsh\.example\.com 所在的 Cloudflare Zone/,
@@ -519,13 +409,8 @@ test('API token normalization strips invisible copy artifacts before building th
 })
 
 test('reusing an Access application rejects a non-self-hosted app', async () => {
-  const { fetchImpl } = makeFetch(({ method, pathname, query }) => {
-    if (method === 'GET' && pathname === '/user/tokens/verify') return verify()
-    if (method === 'GET' && pathname === '/zones' && query.get('name') === 'example.com') return activeZone()
-    if (method === 'GET' && pathname === '/zones') return { payload: { success: true, result: [] } }
-    if (method === 'GET' && pathname === '/accounts/acct-1/access/organizations') return { payload: { success: true, result: { auth_domain: 'team.cloudflareaccess.com' } } }
-    if (method === 'GET' && pathname === '/accounts/acct-1/access/apps') return { payload: { success: true, result: [{ id: 'app-other', aud: 'aud-x', type: 'ssh', domain: HOST }] } }
-    return undefined
+  const { fetchImpl } = createCloudflareFakeApi({
+    accessApps: [{ id: 'app-other', aud: 'aud-x', type: 'ssh', domain: HOST }],
   })
   await assert.rejects(
     provisionCloudflare({ token: 'reuse-token', hostname: HOST, service: SERVICE, fetchImpl }),
@@ -534,22 +419,10 @@ test('reusing an Access application rejects a non-self-hosted app', async () => 
 })
 
 test('provisionCloudflare rejects a locally-managed tunnel with the same name', async () => {
-  const { fetchImpl } = makeFetch(({ method, pathname, query }) => {
-    if (method === 'GET' && pathname === '/user/tokens/verify') return verify()
-    if (method === 'GET' && pathname === '/zones' && query.get('name') === 'example.com') return activeZone()
-    if (method === 'GET' && pathname === '/zones') return { payload: { success: true, result: [] } }
-    if (method === 'GET' && pathname === '/accounts/acct-1/access/organizations') return { payload: { success: true, result: { auth_domain: 'team.cloudflareaccess.com' } } }
-    if (method === 'GET' && pathname === '/accounts/acct-1/access/apps') return { payload: { success: true, result: [] } }
-    if (method === 'GET' && pathname === '/user') return { payload: { success: true, result: { email: 'owner@example.com' } } }
-    if (method === 'POST' && pathname === '/accounts/acct-1/access/apps') return { status: 201, payload: { success: true, result: { id: 'app-1', aud: 'aud-1', domain: HOST } } }
-    if (method === 'GET' && pathname === '/accounts/acct-1/access/apps/app-1/policies') {
-      return { payload: { success: true, result: [{ id: 'policy-1', name: 'EasyDSH allow', decision: 'allow', include: [{ email: { email: 'owner@example.com' } }], exclude: [], require: [] }] } }
-    }
-    if (method === 'GET' && pathname === '/accounts/acct-1/access/apps/app-1') {
-      return { payload: { success: true, result: { id: 'app-1', aud: 'aud-1', domain: HOST, destinations: [{ type: 'public', uri: HOST, overrides: pwaOverrides() }] } } }
-    }
-    if (method === 'GET' && pathname === '/accounts/acct-1/cfd_tunnel') return { payload: { success: true, result: [{ id: 'tunnel-local', name: 'easydsh', config_src: 'local' }] } }
-    return undefined
+  const { fetchImpl } = createCloudflareFakeApi({
+    createdAppId: 'app-1',
+    createdAppAud: 'aud-1',
+    tunnels: [{ id: 'tunnel-local', name: 'easydsh', config_src: 'local' }],
   })
   await assert.rejects(
     provisionCloudflare({ token: 'secret-token', hostname: HOST, service: SERVICE, fetchImpl }),
@@ -558,36 +431,14 @@ test('provisionCloudflare rejects a locally-managed tunnel with the same name', 
 })
 
 test('provisionCloudflare only claims a reused Access app by recorded id or legacy signature', async () => {
-  const scenario = () => {
-    let existingApp = { id: 'app-ext', name: 'Custom Access', aud: 'aud-ext', type: 'self_hosted', destinations: [{ type: 'public', uri: `https://${HOST}/` }] }
-    const fetch = makeFetch(({ method, pathname, query, body }) => {
-      if (method === 'GET' && pathname === '/user/tokens/verify') return verify()
-      if (method === 'GET' && pathname === '/zones' && query.get('name') === HOST) return { payload: { success: true, result: [] } }
-      if (method === 'GET' && pathname === '/zones' && query.get('name') === 'example.com') return activeZone()
-      if (method === 'GET' && pathname === '/accounts/acct-1/access/organizations') return { payload: { success: true, result: { auth_domain: 'team.cloudflareaccess.com' } } }
-      if (method === 'GET' && pathname === '/accounts/acct-1/access/apps') {
-        return { payload: { success: true, result: [existingApp] } }
-      }
-      if (method === 'GET' && pathname === '/accounts/acct-1/access/apps/app-ext/policies') {
-        return { payload: { success: true, result: [{ id: 'policy-ext', name: 'Custom allow', decision: 'allow', include: [{ email: { email: 'alice@example.com' } }], exclude: [], require: [] }] } }
-      }
-      if (method === 'GET' && pathname === '/accounts/acct-1/access/apps/app-ext') {
-        return { payload: { success: true, result: existingApp } }
-      }
-      if (method === 'PUT' && pathname === '/accounts/acct-1/access/apps/app-ext') {
-        existingApp = { ...existingApp, ...body, id: 'app-ext', aud: 'aud-ext' }
-        return { payload: { success: true, result: existingApp } }
-      }
-      if (method === 'GET' && pathname === '/accounts/acct-1/cfd_tunnel') return { payload: { success: true, result: [{ id: 'tunnel-1', name: 'easydsh', config_src: 'cloudflare' }] } }
-      if (method === 'GET' && pathname === '/accounts/acct-1/cfd_tunnel/tunnel-1/token') return { payload: { success: true, result: 'tunnel-token' } }
-      if (method === 'GET' && pathname === '/accounts/acct-1/cfd_tunnel/tunnel-1/configurations') return { payload: { success: true, result: { config: null } } }
-      if (method === 'PUT' && pathname === '/accounts/acct-1/cfd_tunnel/tunnel-1/configurations') return { payload: { success: true, result: {} } }
-      if (method === 'GET' && pathname === '/zones/zone-1/dns_records') return { payload: { success: true, result: [] } }
-      if (method === 'POST' && pathname === '/zones/zone-1/dns_records') return { status: 201, payload: { success: true, result: { id: 'dns-1' } } }
-      return undefined
-    })
-    return fetch
-  }
+  const scenario = () => createCloudflareFakeApi({
+    accessApps: [{ id: 'app-ext', name: 'Custom Access', aud: 'aud-ext', type: 'self_hosted', destinations: [{ type: 'public', uri: `https://${HOST}/` }] }],
+    policiesByApp: {
+      'app-ext': [{ id: 'policy-ext', name: 'Custom allow', decision: 'allow', include: [{ email: { email: 'alice@example.com' } }], exclude: [], require: [] }],
+    },
+    tunnels: [{ id: 'tunnel-1', name: 'easydsh', config_src: 'cloudflare' }],
+    tunnelToken: 'tunnel-token',
+  })
   const external = scenario()
   const reused = await provisionCloudflare({ token: 'reuse-token', hostname: HOST, service: SERVICE, identities: ['alice@example.com'], fetchImpl: external.fetchImpl })
   assert.equal(reused.accessAppReused, true)
@@ -607,24 +458,13 @@ test('provisionCloudflare only claims a reused Access app by recorded id or lega
 })
 
 test('provisionCloudflare does not claim a same-name app whose policy is not managed', async () => {
-  const { fetchImpl } = makeFetch(({ method, pathname, query }) => {
-    if (method === 'GET' && pathname === '/user/tokens/verify') return verify()
-    if (method === 'GET' && pathname === '/zones' && query.get('name') === HOST) return { payload: { success: true, result: [] } }
-    if (method === 'GET' && pathname === '/zones' && query.get('name') === 'example.com') return activeZone()
-    if (method === 'GET' && pathname === '/accounts/acct-1/access/organizations') return { payload: { success: true, result: { auth_domain: 'team.cloudflareaccess.com' } } }
-    if (method === 'GET' && pathname === '/accounts/acct-1/access/apps') {
-      return { payload: { success: true, result: [{ id: 'app-same-name', name: `EasyDSH ${HOST}`, aud: 'aud-ext', type: 'self_hosted', destinations: [{ type: 'public', uri: `https://${HOST}/` }] }] } }
-    }
-    if (method === 'GET' && pathname === '/accounts/acct-1/access/apps/app-same-name/policies') {
-      return { payload: { success: true, result: [{ id: 'policy-custom', name: 'My custom allow', decision: 'allow', include: [{ email: { email: 'alice@example.com' } }], exclude: [], require: [] }] } }
-    }
-    if (method === 'GET' && pathname === '/accounts/acct-1/cfd_tunnel') return { payload: { success: true, result: [{ id: 'tunnel-1', name: 'easydsh', config_src: 'cloudflare' }] } }
-    if (method === 'GET' && pathname === '/accounts/acct-1/cfd_tunnel/tunnel-1/token') return { payload: { success: true, result: 'tunnel-token' } }
-    if (method === 'GET' && pathname === '/accounts/acct-1/cfd_tunnel/tunnel-1/configurations') return { payload: { success: true, result: { config: null } } }
-    if (method === 'PUT' && pathname === '/accounts/acct-1/cfd_tunnel/tunnel-1/configurations') return { payload: { success: true, result: {} } }
-    if (method === 'GET' && pathname === '/zones/zone-1/dns_records') return { payload: { success: true, result: [] } }
-    if (method === 'POST' && pathname === '/zones/zone-1/dns_records') return { status: 201, payload: { success: true, result: { id: 'dns-1' } } }
-    return undefined
+  const { fetchImpl } = createCloudflareFakeApi({
+    accessApps: [{ id: 'app-same-name', name: `EasyDSH ${HOST}`, aud: 'aud-ext', type: 'self_hosted', destinations: [{ type: 'public', uri: `https://${HOST}/` }] }],
+    policiesByApp: {
+      'app-same-name': [{ id: 'policy-custom', name: 'My custom allow', decision: 'allow', include: [{ email: { email: 'alice@example.com' } }], exclude: [], require: [] }],
+    },
+    tunnels: [{ id: 'tunnel-1', name: 'easydsh', config_src: 'cloudflare' }],
+    tunnelToken: 'tunnel-token',
   })
   const result = await provisionCloudflare({ token: 'reuse-token', hostname: HOST, service: SERVICE, identities: ['alice@example.com'], fetchImpl })
   assert.equal(result.accessAppReused, true)
@@ -656,47 +496,27 @@ test('provisionCloudflare reuses a shared Access app whose allow policy has null
 })
 
 function makeCleanupAccessFetch({ apps, policiesByApp = {}, onRequest } = {}) {
-  const calls = []
-  const fetchImpl = async (url, init = {}) => {
-    const parsed = new URL(url)
-    const method = init.method ?? 'GET'
-    const pathname = parsed.pathname.replace(/^\/client\/v4/, '')
-    calls.push({ method, pathname })
-    if (typeof onRequest === 'function') onRequest(method, pathname, init, calls)
-    const send = (result, status = 200) => ({ ok: status >= 200 && status < 300, status, async json() { return { success: true, result } } })
-    if (method === 'GET' && pathname === '/zones') return send(parsed.searchParams.get('name') === 'example.com' ? [{ id: 'zone-1', name: 'example.com', status: 'active', account: { id: 'acct-1' } }] : [])
-    if (method === 'GET' && pathname === '/accounts/acct-1/cfd_tunnel') return send([])
-    if (method === 'GET' && pathname === '/zones/zone-1/dns_records') return send([])
-    if (method === 'GET' && pathname === '/accounts/acct-1/access/apps') return send(apps)
-    const policy = /^\/accounts\/acct-1\/access\/apps\/([^/]+)\/policies$/.exec(pathname)
-    if (method === 'GET' && policy !== null) {
-      const entry = policiesByApp[decodeURIComponent(policy[1])]
-      if (entry?.status !== undefined) return send(undefined, entry.status)
-      return send(entry ?? [])
-    }
-    if (method === 'DELETE' && pathname.startsWith('/accounts/acct-1/access/apps/')) return send({ id: 'deleted' })
-    throw new Error(`unexpected ${method} ${pathname}`)
-  }
-  return { fetchImpl, calls }
+  const scenario = createCloudflareFakeApi({
+    accessApps: apps,
+    policiesByApp,
+    onRequest: typeof onRequest === 'function'
+      ? (call, _state, calls) => { onRequest(call.method, call.pathname, call, calls) }
+      : undefined,
+  })
+  return { fetchImpl: scenario.fetchImpl, calls: scenario.calls }
 }
 
 test('cleanupCloudflare rethrows an abort before the first cloud mutation even after tunnel lookup', async () => {
   const controller = new AbortController()
-  const calls = []
-  const fetchImpl = async (url, init = {}) => {
-    const parsed = new URL(url)
-    const method = init.method ?? 'GET'
-    const pathname = parsed.pathname.replace(/^\/client\/v4/, '')
-    calls.push({ method, pathname })
-    const send = (payload) => ({ ok: true, status: 200, async json() { return payload } })
-    if (method === 'GET' && pathname === '/zones') return send(activeZone().payload)
-    if (method === 'GET' && pathname === '/accounts/acct-1/cfd_tunnel') return send({ success: true, result: [{ id: 'tunnel-1', name: 'easydsh', config_src: 'cloudflare' }] })
-    if (method === 'GET' && pathname === '/accounts/acct-1/cfd_tunnel/tunnel-1/configurations') {
-      controller.abort()
-      return send({ success: true, result: { config: { ingress: [{ hostname: HOST, service: SERVICE }] } } })
-    }
-    throw new Error(`unexpected ${method} ${pathname}`)
-  }
+  const { fetchImpl, calls } = createCloudflareFakeApi({
+    tunnels: [{ id: 'tunnel-1', name: 'easydsh', config_src: 'cloudflare' }],
+    tunnelConfig: { ingress: [{ hostname: HOST, service: SERVICE }] },
+    onRequest(call) {
+      if (call.method === 'GET' && call.pathname === '/accounts/acct-1/cfd_tunnel/tunnel-1/configurations') {
+        controller.abort()
+      }
+    },
+  })
   await assert.rejects(
     cleanupCloudflare({ token: 'api-token-test', hostname: HOST, managedAccessAppId: 'app-1', signal: controller.signal, fetchImpl }),
     (error) => error instanceof CloudflareApiError && error.code === 'aborted',
@@ -801,21 +621,9 @@ test('syncCloudflareIngress updates a stale service and keeps every other ingres
       { service: 'http_status:404', originRequest: { disableChunkedEncoding: true } },
     ],
   }
-  const { fetchImpl, calls } = makeFetch(({ method, pathname, query }) => {
-    if (method === 'GET' && pathname === '/zones' && query.get('name') === HOST) return { payload: { success: true, result: [] } }
-    if (method === 'GET' && pathname === '/zones' && query.get('name') === 'example.com') return activeZone()
-    if (method === 'GET' && pathname === '/accounts/acct-1/cfd_tunnel') {
-      assert.equal(query.get('name'), 'easydsh')
-      assert.equal(query.get('is_deleted'), 'false')
-      return { payload: { success: true, result: [{ id: 'tunnel-1', name: 'easydsh', config_src: 'cloudflare' }] } }
-    }
-    if (method === 'GET' && pathname === '/accounts/acct-1/cfd_tunnel/tunnel-1/configurations') {
-      return { payload: { success: true, result: { config: current } } }
-    }
-    if (method === 'PUT' && pathname === '/accounts/acct-1/cfd_tunnel/tunnel-1/configurations') {
-      return { payload: { success: true, result: {} } }
-    }
-    return undefined
+  const { fetchImpl, calls } = createCloudflareFakeApi({
+    tunnels: [{ id: 'tunnel-1', name: 'easydsh', config_src: 'cloudflare' }],
+    tunnelConfig: current,
   })
 
   const status = await syncCloudflareIngress({
@@ -825,6 +633,10 @@ test('syncCloudflareIngress updates a stale service and keeps every other ingres
     fetchImpl,
   })
 
+  const tunnelList = calls.find((call) => call.method === 'GET' && call.pathname === '/accounts/acct-1/cfd_tunnel')
+  assert.ok(tunnelList)
+  assert.equal(tunnelList.query.get('name'), 'easydsh')
+  assert.equal(tunnelList.query.get('is_deleted'), 'false')
   assert.equal(status, 'updated')
   const puts = calls.filter((call) => call.method === 'PUT')
   assert.equal(puts.length, 1)
@@ -843,29 +655,15 @@ test('syncCloudflareIngress updates a stale service and keeps every other ingres
 })
 
 test('syncCloudflareIngress does not rewrite the tunnel when the service already matches', async () => {
-  const { fetchImpl, calls } = makeFetch(({ method, pathname, query }) => {
-    if (method === 'GET' && pathname === '/zones' && query.get('name') === HOST) return { payload: { success: true, result: [] } }
-    if (method === 'GET' && pathname === '/zones' && query.get('name') === 'example.com') return activeZone()
-    if (method === 'GET' && pathname === '/accounts/acct-1/cfd_tunnel') {
-      return { payload: { success: true, result: [{ id: 'tunnel-1', name: 'easydsh', config_src: 'cloudflare' }] } }
-    }
-    if (method === 'GET' && pathname === '/accounts/acct-1/cfd_tunnel/tunnel-1/configurations') {
-      return {
-        payload: {
-          success: true,
-          result: {
-            config: {
-              ingress: [
-                { hostname: HOST, path: '^/api', service: 'http://127.0.0.1:9000' },
-                { hostname: 'DSH.Example.com', service: SERVICE, originRequest: { keepAliveTimeout: 90 } },
-                { service: 'http_status:404' },
-              ],
-            },
-          },
-        },
-      }
-    }
-    return undefined
+  const { fetchImpl, calls } = createCloudflareFakeApi({
+    tunnels: [{ id: 'tunnel-1', name: 'easydsh', config_src: 'cloudflare' }],
+    tunnelConfig: {
+      ingress: [
+        { hostname: HOST, path: '^/api', service: 'http://127.0.0.1:9000' },
+        { hostname: 'DSH.Example.com', service: SERVICE, originRequest: { keepAliveTimeout: 90 } },
+        { service: 'http_status:404' },
+      ],
+    },
   })
 
   const status = await syncCloudflareIngress({ token: 'sync-test-token', hostname: HOST, service: SERVICE, fetchImpl })
@@ -921,83 +719,34 @@ function makeProvisionAccessFetch({
   createAppRejectStatus,
   onRequest,
 } = {}) {
-  const apps = new Map(Object.entries(appsById))
-  const policies = new Map(Object.entries(policiesByApp).map(([appId, list]) => [appId, list.map((policy) => ({ ...policy }))]))
   let createAppAttempts = 0
-  const findApp = (appId) => apps.get(appId) ?? accessApps.find((app) => app?.id === appId)
-  const scenario = makeFetch((call) => {
-    const { method, pathname, query, body, headers } = call
-    if (typeof onRequest === 'function') onRequest(call, { apps, policies, headers })
-    if (method === 'GET' && pathname === '/user/tokens/verify') return verify()
-    if (method === 'GET' && pathname === '/user') return { payload: { success: true, result: { email: 'owner@example.com' } } }
-    if (method === 'GET' && pathname === '/zones' && query.get('name') === HOST) return { payload: { success: true, result: [] } }
-    if (method === 'GET' && pathname === '/zones' && query.get('name') === 'example.com') return activeZone()
-    if (method === 'GET' && pathname === '/accounts/acct-1/access/organizations') return { payload: { success: true, result: { auth_domain: 'team.cloudflareaccess.com' } } }
-    if (method === 'GET' && pathname === '/accounts/acct-1/access/apps') return { payload: { success: true, result: accessApps } }
-    if (method === 'POST' && pathname === '/accounts/acct-1/access/apps') {
-      createAppAttempts += 1
-      if (createAppRejectStatus !== undefined && createAppAttempts === 1) {
-        return { status: createAppRejectStatus, payload: { success: false, errors: [{ code: 1000, message: 'overrides rejected by account plan' }] } }
+  return createCloudflareFakeApi({
+    accessApps,
+    policiesByApp,
+    appsById,
+    policyExtras,
+    applyAppPut,
+    tunnelToken: 'reuse-tunnel-token',
+    onRequest(call, state) {
+      if (typeof onRequest === 'function') {
+        onRequest(call, { apps: state.apps, policies: state.policies, headers: call.headers })
       }
-      const created = {
-        id: 'app-created', aud: 'aud-created', name: body.name, domain: body.domain, type: body.type,
-        ...(body.destinations === undefined ? {} : { destinations: body.destinations }),
-      }
-      apps.set('app-created', created)
-      policies.set('app-created', (body.policies ?? []).map((policy, index) => ({ id: `policy-created-${index + 1}`, ...policy })))
-      return { status: 201, payload: { success: true, result: created } }
-    }
-    const policyMatch = /^\/accounts\/acct-1\/access\/apps\/([^/]+)\/policies$/.exec(pathname)
-    if (policyMatch !== null) {
-      const appId = decodeURIComponent(policyMatch[1])
-      if (method === 'GET') {
-        const list = policies.get(appId) ?? []
-        return { payload: { success: true, result: list.map((policy) => (policyExtras === undefined ? policy : { ...policy, ...policyExtras })) } }
-      }
-      if (method === 'POST') {
-        if (policyRecoveryStatus !== 200) {
-          return { status: policyRecoveryStatus, payload: { success: false, errors: [{ code: 1000, message: 'policy create failed' }] } }
+      const { method, pathname } = call
+      if (method === 'POST' && pathname === '/accounts/acct-1/access/apps') {
+        createAppAttempts += 1
+        if (createAppRejectStatus !== undefined && createAppAttempts === 1) {
+          return { status: createAppRejectStatus, payload: { success: false, errors: [{ code: 1000, message: 'overrides rejected by account plan' }] } }
         }
-        const created = { id: 'policy-restored', ...body }
-        policies.set(appId, [created])
-        return { status: 201, payload: { success: true, result: created } }
       }
-    }
-    const policyIdMatch = /^\/accounts\/acct-1\/access\/apps\/([^/]+)\/policies\/([^/]+)$/.exec(pathname)
-    if (method === 'PUT' && policyIdMatch !== null) {
-      const appId = decodeURIComponent(policyIdMatch[1])
-      const policyId = decodeURIComponent(policyIdMatch[2])
-      const list = policies.get(appId) ?? []
-      policies.set(appId, list.map((policy) => (policy?.id === policyId ? { ...policy, ...body } : policy)))
-      return { payload: { success: true, result: list[0] ?? { id: policyId } } }
-    }
-    const appMatch = /^\/accounts\/acct-1\/access\/apps\/([^/]+)$/.exec(pathname)
-    if (appMatch !== null) {
-      const appId = decodeURIComponent(appMatch[1])
-      const current = findApp(appId)
-      if (method === 'GET') {
-        if (current === undefined) return undefined
-        return { payload: { success: true, result: current } }
+      if (method === 'POST' && policyRecoveryStatus !== 200 && /^\/accounts\/acct-1\/access\/apps\/[^/]+\/policies$/.test(pathname)) {
+        return { status: policyRecoveryStatus, payload: { success: false, errors: [{ code: 1000, message: 'policy create failed' }] } }
       }
-      if (method === 'PUT') {
-        if (appPutStatus !== 200) {
-          return { status: appPutStatus, payload: { success: false, errors: [{ code: 1000, message: 'app update failed' }] } }
-        }
-        if (applyAppPut) apps.set(appId, { ...current, ...body })
-        return { payload: { success: true, result: apps.get(appId) ?? { ...current, ...body } } }
+      if (method === 'PUT' && appPutStatus !== 200 && /^\/accounts\/acct-1\/access\/apps\/[^/]+$/.test(pathname)) {
+        return { status: appPutStatus, payload: { success: false, errors: [{ code: 1000, message: 'app update failed' }] } }
       }
-    }
-    if (method === 'GET' && pathname === '/accounts/acct-1/cfd_tunnel') return { payload: { success: true, result: [] } }
-    if (method === 'POST' && pathname === '/accounts/acct-1/cfd_tunnel') return { status: 201, payload: { success: true, result: { id: 'tunnel-1', name: 'easydsh' } } }
-    if (method === 'GET' && pathname === '/accounts/acct-1/cfd_tunnel/tunnel-1/token') return { payload: { success: true, result: 'reuse-tunnel-token' } }
-    if (method === 'GET' && pathname === '/accounts/acct-1/cfd_tunnel/tunnel-1/configurations') return { payload: { success: true, result: { config: null } } }
-    if (method === 'PUT' && pathname === '/accounts/acct-1/cfd_tunnel/tunnel-1/configurations') return { payload: { success: true, result: {} } }
-    if (method === 'GET' && pathname === '/zones/zone-1/dns_records') return { payload: { success: true, result: [] } }
-    if (method === 'POST' && pathname === '/zones/zone-1/dns_records') return { status: 201, payload: { success: true, result: { id: 'dns-1' } } }
-    return undefined
+      return undefined
+    },
   })
-  scenario.state = { apps, policies }
-  return scenario
 }
 
 test('provisionCloudflare rejects shared or multi-destination Access apps whose policy differs', async () => {

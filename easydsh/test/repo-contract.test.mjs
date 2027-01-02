@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { existsSync, readdirSync } from 'node:fs'
-import { cp, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -256,7 +256,7 @@ test('dist artifacts match src, carry the EasyDSH banner and never contain stale
 })
 
 test('runtime sources remove all old plugin branding and legacy resource names', async () => {
-  for (const file of ['index.js', 'admin.js', 'client.js', 'cloudflare.js', 'cloudflared-env.js', 'cloudflared.js', 'config.js', 'errors.js', 'jwt.js', 'owned-plugins.js', 'peers.js', 'trust-probe.js', 'access-login-retry.js', 'update-check.js', 'push-crypto.js', 'push-policy.js', 'push-sender.js', 'push-store.js', 'push-sw.js']) {
+  for (const file of ['index.js', 'admin.js', 'client.js', 'cloudflare.js', 'cloudflared.js', 'config.js', 'errors.js', 'jwt.js', 'owned-plugins.js', 'peers.js', 'trust-probe.js', 'access-login-retry.js', 'update-check.js', 'push-crypto.js', 'push-policy.js', 'push-sender.js', 'push-store.js', 'push-sw.js']) {
     const source = await read(`src/${file}`)
     for (const stale of ['@local/dsh-pi', 'DSH-Pi', 'dsh-pi', 'DSH-Remote', 'dsh-remote', 'dshRemote', 'LEGACY_DISPLAY_NAMES', 'LEGACY_SHARED_TUNNEL_NAMES']) {
       assert.equal(source.includes(stale), false, `${file} still references ${stale}`)
@@ -278,7 +278,13 @@ test('check-dist fails closed when esbuild is unavailable, dist is stale, or ext
     assert.notEqual(missingDeps.status, 0)
     assert.match(missingDeps.stderr, /npm ci --ignore-scripts/)
 
-    await symlink(join(root, 'node_modules'), join(fixture, 'node_modules'), 'dir')
+    const stubEsbuildDir = join(fixture, 'node_modules', 'esbuild')
+    await mkdir(stubEsbuildDir, { recursive: true })
+    await writeFile(join(stubEsbuildDir, 'package.json'), JSON.stringify({ name: 'esbuild', main: 'index.js' }))
+    await writeFile(
+      join(stubEsbuildDir, 'index.js'),
+      "const { writeFileSync } = require('node:fs')\nmodule.exports = { transformSync() {}, build(options) { writeFileSync(options.outfile, '// stub bundle\\n') } }\n",
+    )
     await writeFile(join(fixture, 'dist/index.js'), '// stale\n')
     const stale = spawnSync(process.execPath, ['scripts/check-dist.mjs'], { cwd: fixture, encoding: 'utf8' })
     assert.notEqual(stale.status, 0)

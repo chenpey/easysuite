@@ -16,11 +16,16 @@
  */
 import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
-import { EventEmitter } from 'node:events'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { handleApi } from '../src/admin.js'
+import {
+  createFakeCredentials,
+  createFakeResponse,
+  createJsonRequest,
+  ownerPeer,
+} from '../test-support/harness.mjs'
 
 const FIXTURE_ROOT = await mkdtemp(join(tmpdir(), 'easydsh-plugin-update-'))
 after(() => rm(FIXTURE_ROOT, { recursive: true, force: true }))
@@ -28,8 +33,6 @@ after(() => rm(FIXTURE_ROOT, { recursive: true, force: true }))
 const RUNTIME_PNPM = join(FIXTURE_ROOT, 'App', 'Contents', 'Resources', 'runtime', 'primary-runtime', 'dependencies', 'pnpm', 'bin', 'pnpm.mjs')
 await mkdir(dirname(RUNTIME_PNPM), { recursive: true })
 await writeFile(RUNTIME_PNPM, '// bundled pnpm entry fixture\n')
-
-const OWNER = { principal: { kind: 'owner' } }
 
 let profileSeq = 0
 /** Throwaway profile with owned/foreign dependencies and installed versions. */
@@ -74,44 +77,10 @@ function makeCtx({ agents = { list: async () => [] }, jobs = { list: () => [] },
       entries: () => [{ options: { id: 'easydsh' }, config: { enabled: false } }],
       editRow: async () => {},
     },
-    credentials: {
-      describe: async () => ({ configured: false }),
-      resolve: async () => undefined,
-      set: async () => {},
-      unset: async () => {},
-    },
+    credentials: createFakeCredentials().api,
     webServer: { getOrigin: () => 'http://127.0.0.1:3080' },
   }
   return { ctx, warnings }
-}
-
-function emitterResponse() {
-  const res = new EventEmitter()
-  res.headersSent = false
-  res.destroyed = false
-  res.writeHead = (status, headers) => { res.status = status; res.headers = headers }
-  res.end = (text) => { res.body = text; res.headersSent = true }
-  return res
-}
-
-function apiResponse() {
-  return {
-    headersSent: false,
-    destroyed: false,
-    writeHead(status, headers) { this.status = status; this.headers = headers },
-    end(text) { this.body = text; this.headersSent = true },
-  }
-}
-
-/** JSON POST request understood by `readJsonBody`. */
-function jsonRequest(url, body, headers = {}) {
-  const payload = Buffer.from(JSON.stringify(body))
-  return {
-    url,
-    method: 'POST',
-    headers: { 'content-type': 'application/json', 'content-length': String(payload.length), ...headers },
-    async *[Symbol.asyncIterator]() { yield payload },
-  }
 }
 
 /** Body-less POST request: no content-type, no async iterator (the v0.14.0 client shape). */
@@ -120,8 +89,8 @@ function bodylessRequest(url, headers = {}) {
 }
 
 function readConfig(ctx, state, profileDir) {
-  const res = apiResponse()
-  return handleApi(ctx, { method: 'GET', url: '/easydsh/api/config', headers: {} }, res, OWNER, { state, profileDir })
+  const res = createFakeResponse()
+  return handleApi(ctx, { method: 'GET', url: '/easydsh/api/config', headers: {} }, res, ownerPeer, { state, profileDir })
     .then(() => JSON.parse(res.body))
 }
 
@@ -138,18 +107,18 @@ test('GET /easydsh/api/plugins lists installed self-authored plugins with upstre
   t.after(() => { globalThis.fetch = originalFetch })
   const options = { profileDir }
 
-  const forbidden = apiResponse()
+  const forbidden = createFakeResponse()
   await handleApi(ctx, { method: 'GET', url: '/easydsh/api/plugins', headers: {} }, forbidden, { principal: { kind: 'share-viewer' } }, options)
   assert.equal(forbidden.status, 403)
   assert.equal(JSON.parse(forbidden.body).code, 'owner-only')
 
-  const wrongMethod = apiResponse()
-  await handleApi(ctx, { method: 'POST', url: '/easydsh/api/plugins', headers: {} }, wrongMethod, OWNER, options)
+  const wrongMethod = createFakeResponse()
+  await handleApi(ctx, { method: 'POST', url: '/easydsh/api/plugins', headers: {} }, wrongMethod, ownerPeer, options)
   assert.equal(wrongMethod.status, 405)
   assert.equal(JSON.parse(wrongMethod.body).code, 'method-not-allowed')
 
-  const res = apiResponse()
-  await handleApi(ctx, { method: 'GET', url: '/easydsh/api/plugins', headers: {} }, res, OWNER, options)
+  const res = createFakeResponse()
+  await handleApi(ctx, { method: 'GET', url: '/easydsh/api/plugins', headers: {} }, res, ownerPeer, options)
   assert.equal(res.status, 200)
   const payload = JSON.parse(res.body)
   assert.equal(payload.ok, true)
@@ -177,9 +146,9 @@ test('GET /easydsh/api/plugins lists installed self-authored plugins with upstre
   ])
 
   // A second identical request is served from the 60s cache; ?refresh=1 re-asks.
-  await handleApi(ctx, { method: 'GET', url: '/easydsh/api/plugins', headers: {} }, apiResponse(), OWNER, options)
+  await handleApi(ctx, { method: 'GET', url: '/easydsh/api/plugins', headers: {} }, createFakeResponse(), ownerPeer, options)
   assert.equal(requested.length, 2)
-  await handleApi(ctx, { method: 'GET', url: '/easydsh/api/plugins?refresh=1', headers: {} }, apiResponse(), OWNER, options)
+  await handleApi(ctx, { method: 'GET', url: '/easydsh/api/plugins?refresh=1', headers: {} }, createFakeResponse(), ownerPeer, options)
   assert.equal(requested.length, 4)
 })
 
@@ -188,9 +157,9 @@ test('POST /easydsh/api/update updates a named owned plugin and answers with its
   const { ctx, warnings } = makeCtx()
   const state = { inFlight: false }
   const runCalls = []
-  const res = emitterResponse()
+  const res = createFakeResponse({ emitter: true })
 
-  await handleApi(ctx, jsonRequest('/easydsh/api/update', { name: 'easydev' }), res, OWNER, {
+  await handleApi(ctx, createJsonRequest('/easydsh/api/update', { method: 'POST', body: { name: 'easydev' } }), res, ownerPeer, {
     state,
     profileDir,
     pnpm: RUNTIME_PNPM,
@@ -225,9 +194,9 @@ test('POST /easydsh/api/update reports up-to-date for an unchanged installed ver
   const profileDir = await makeProfile()
   const { ctx } = makeCtx()
   const state = { inFlight: false }
-  const res = emitterResponse()
+  const res = createFakeResponse({ emitter: true })
 
-  await handleApi(ctx, jsonRequest('/easydsh/api/update', { name: 'easydev' }), res, OWNER, {
+  await handleApi(ctx, createJsonRequest('/easydsh/api/update', { method: 'POST', body: { name: 'easydev' } }), res, ownerPeer, {
     state,
     profileDir,
     pnpm: RUNTIME_PNPM,
@@ -250,15 +219,15 @@ test('POST /easydsh/api/update without a JSON body still updates easydsh', async
   const variants = [
     { label: 'no headers at all', request: bodylessRequest('/easydsh/api/update') },
     { label: 'explicit zero content-length', request: bodylessRequest('/easydsh/api/update', { 'content-length': '0' }) },
-    { label: 'empty JSON object body', request: jsonRequest('/easydsh/api/update', {}) },
+    { label: 'empty JSON object body', request: createJsonRequest('/easydsh/api/update', { method: 'POST', body: {} }) },
   ]
 
   for (const variant of variants) {
     const { ctx } = makeCtx()
     const state = { inFlight: false }
     const runCalls = []
-    const res = emitterResponse()
-    await handleApi(ctx, variant.request, res, OWNER, {
+    const res = createFakeResponse({ emitter: true })
+    await handleApi(ctx, variant.request, res, ownerPeer, {
       state,
       profileDir,
       pnpm: RUNTIME_PNPM,
@@ -288,13 +257,13 @@ test('POST /easydsh/api/update without a JSON body still updates easydsh', async
 test('POST /easydsh/api/update refuses unsafe names, non-owned plugins and a busy/unknown DSH', async () => {
   const profileDir = await makeProfile()
   const cases = [
-    { label: 'path traversal name', request: jsonRequest('/easydsh/api/update', { name: '../evil' }), status: 400, code: 'invalid-package-name' },
-    { label: 'option-looking name', request: jsonRequest('/easydsh/api/update', { name: '--flag' }), status: 400, code: 'invalid-package-name' },
-    { label: 'empty name', request: jsonRequest('/easydsh/api/update', { name: '' }), status: 400, code: 'invalid-package-name' },
-    { label: 'non-string name', request: jsonRequest('/easydsh/api/update', { name: 42 }), status: 400, code: 'invalid-package-name' },
-    { label: 'non-owned dependency', request: jsonRequest('/easydsh/api/update', { name: 'lodash' }), status: 403, code: 'package-not-allowed' },
-    { label: 'declared but not installed owned plugin', request: jsonRequest('/easydsh/api/update', { name: 'easyfoo' }), status: 403, code: 'package-not-allowed' },
-    { label: 'EasyDev manages its own update flow', request: jsonRequest('/easydsh/api/update', { name: '@local/easydev' }), status: 403, code: 'package-not-allowed' },
+    { label: 'path traversal name', request: createJsonRequest('/easydsh/api/update', { method: 'POST', body: { name: '../evil' } }), status: 400, code: 'invalid-package-name' },
+    { label: 'option-looking name', request: createJsonRequest('/easydsh/api/update', { method: 'POST', body: { name: '--flag' } }), status: 400, code: 'invalid-package-name' },
+    { label: 'empty name', request: createJsonRequest('/easydsh/api/update', { method: 'POST', body: { name: '' } }), status: 400, code: 'invalid-package-name' },
+    { label: 'non-string name', request: createJsonRequest('/easydsh/api/update', { method: 'POST', body: { name: 42 } }), status: 400, code: 'invalid-package-name' },
+    { label: 'non-owned dependency', request: createJsonRequest('/easydsh/api/update', { method: 'POST', body: { name: 'lodash' } }), status: 403, code: 'package-not-allowed' },
+    { label: 'declared but not installed owned plugin', request: createJsonRequest('/easydsh/api/update', { method: 'POST', body: { name: 'easyfoo' } }), status: 403, code: 'package-not-allowed' },
+    { label: 'EasyDev manages its own update flow', request: createJsonRequest('/easydsh/api/update', { method: 'POST', body: { name: '@local/easydev' } }), status: 403, code: 'package-not-allowed' },
     {
       label: 'unsupported media type',
       request: {
@@ -308,28 +277,28 @@ test('POST /easydsh/api/update refuses unsafe names, non-owned plugins and a bus
     },
     {
       label: 'running agent',
-      request: jsonRequest('/easydsh/api/update', { name: 'easydev' }),
+      request: createJsonRequest('/easydsh/api/update', { method: 'POST', body: { name: 'easydev' } }),
       busy: { agents: { list: async () => [{ id: 'a1', status: 'running', inbox: { nextTurn: [], nextStep: [] } }] } },
       status: 409,
       code: 'dsh-busy',
     },
     {
       label: 'queued inbox turn',
-      request: jsonRequest('/easydsh/api/update', { name: 'easydev' }),
+      request: createJsonRequest('/easydsh/api/update', { method: 'POST', body: { name: 'easydev' } }),
       busy: { agents: { list: async () => [{ id: 'a1', status: 'idle', inbox: { nextTurn: [{}], nextStep: [] } }] } },
       status: 409,
       code: 'dsh-busy',
     },
     {
       label: 'running job',
-      request: jsonRequest('/easydsh/api/update', { name: 'easydev' }),
+      request: createJsonRequest('/easydsh/api/update', { method: 'POST', body: { name: 'easydev' } }),
       busy: { jobs: { list: () => [{ status: 'running' }] } },
       status: 409,
       code: 'dsh-busy',
     },
     {
       label: 'scheduled reminder',
-      request: jsonRequest('/easydsh/api/update', { name: 'easydev' }),
+      request: createJsonRequest('/easydsh/api/update', { method: 'POST', body: { name: 'easydev' } }),
       busy: {
         agents: { list: async () => [{ id: 'a1', status: 'idle', inbox: { nextTurn: [], nextStep: [] } }] },
         waterfall: async () => [{ kind: 'schedule' }],
@@ -339,14 +308,14 @@ test('POST /easydsh/api/update refuses unsafe names, non-owned plugins and a bus
     },
     {
       label: 'missing agents service',
-      request: jsonRequest('/easydsh/api/update', { name: 'easydev' }),
+      request: createJsonRequest('/easydsh/api/update', { method: 'POST', body: { name: 'easydev' } }),
       busy: { agents: null },
       status: 503,
       code: 'busy-unknown',
     },
     {
       label: 'probe throws',
-      request: jsonRequest('/easydsh/api/update', { name: 'easydev' }),
+      request: createJsonRequest('/easydsh/api/update', { method: 'POST', body: { name: 'easydev' } }),
       busy: { agents: { list: async () => { throw new Error('probe exploded') } } },
       status: 503,
       code: 'busy-unknown',
@@ -357,8 +326,8 @@ test('POST /easydsh/api/update refuses unsafe names, non-owned plugins and a bus
     const { ctx } = makeCtx(entry.busy ?? {})
     const state = { inFlight: false }
     const runCalls = []
-    const res = emitterResponse()
-    await handleApi(ctx, entry.request, res, OWNER, {
+    const res = createFakeResponse({ emitter: true })
+    await handleApi(ctx, entry.request, res, ownerPeer, {
       state,
       profileDir,
       pnpm: RUNTIME_PNPM,

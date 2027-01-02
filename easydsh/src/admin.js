@@ -37,8 +37,8 @@ import {
   runPnpmUpdateAsync,
   withProfileLock,
 } from '../scripts/lifecycle-core.mjs'
-import { listOwnedPackages, probeDshBusy } from './owned-plugins.js'
-import { createPackageUpdatesChecker, createUpdateChecker, readModulePackageVersion } from './update-check.js'
+import { createPackageUpdatesChecker, listOwnedPackages, probeDshBusy } from './owned-plugins.js'
+import { createUpdateChecker, readModulePackageVersion } from './update-check.js'
 import { createPushPolicy } from './push-policy.js'
 import { createPushSender, PushSenderError } from './push-sender.js'
 import {
@@ -320,41 +320,32 @@ function sourceFromDescribe(info) {
   return typeof info.source === 'string' && info.source !== '' ? info.source : 'env'
 }
 
-/**
- * Read whether a Tunnel token is available and where it comes from.
- * @param credentials - DSH credentials service.
- * @returns tokenSource: stored/env/project-env/user-env/null.
- */
-export async function getTokenState(credentials) {
-  let info
+async function describeCredentialRef(credentials, ref, { strict = false } = {}) {
   try {
-    info = await credentials.describe(TUNNEL_TOKEN_REF)
-  } catch (error) {
-    throw new AdminError(`读取 DSH Credentials 失败：${errorMessage(error)}`, 500, 'credentials-error')
-  }
-  const described = sourceFromDescribe(info)
-  return described !== null
-    ? { tokenConfigured: true, tokenSource: described }
-    : { tokenConfigured: false, tokenSource: null }
-}
-
-async function getApiTokenState(credentials, { strict = false } = {}) {
-  try {
-    const info = await credentials.describe(CLOUDFLARE_API_TOKEN_REF)
+    const info = await credentials.describe(ref)
     const described = sourceFromDescribe(info)
     return { configured: described !== null, stored: described === 'stored', source: described }
   } catch (error) {
     if (strict) {
       throw new AdminError(`读取 DSH Credentials 失败：${errorMessage(error)}`, 500, 'credentials-error')
     }
-    // The API token is optional state for the UI; a describe failure must not
-    // make the main config endpoint or a successful save response unreadable.
+    // Optional credential metadata must not break the config endpoint or save response.
     return { configured: false, stored: false, source: null }
   }
 }
 
+/**
+ * Read whether a Tunnel token is available and where it comes from.
+ * @param credentials - DSH credentials service.
+ * @returns tokenSource: stored/env/project-env/user-env/null.
+ */
+export async function getTokenState(credentials) {
+  const state = await describeCredentialRef(credentials, TUNNEL_TOKEN_REF, { strict: true })
+  return { tokenConfigured: state.configured, tokenSource: state.source }
+}
+
 async function snapshotStoredApiToken(ctx) {
-  const state = await getApiTokenState(ctx.credentials, { strict: true })
+  const state = await describeCredentialRef(ctx.credentials, CLOUDFLARE_API_TOKEN_REF, { strict: true })
   if (!state.stored) return { stored: false, value: undefined }
   let hit
   try {
@@ -386,7 +377,7 @@ async function describeState(ctx, headers, remoteAddress = '', { strictApiToken 
   if (main === undefined) throw new AdminError('找不到 easydsh 配置行（插件未安装或未正确加载）', 404, 'missing-entry')
   const effective = entryConfig(main)
   const config = projectConfig(effective)
-  const apiTokenState = await getApiTokenState(ctx.credentials, { strict: strictApiToken })
+  const apiTokenState = await describeCredentialRef(ctx.credentials, CLOUDFLARE_API_TOKEN_REF, { strict: strictApiToken })
   const token = await getTokenState(ctx.credentials)
   const trusted = effectiveTrustedHosts(connection)
   const hostTrusted = isPublicHostTrusted(trusted, config.publicHostname)
@@ -461,12 +452,6 @@ async function readOptionalJsonBody(req) {
   return {}
 }
 
-/**
- * Apply one settings save with preflight validation and compensating rollback.
- * @param ctx - admin plugin Context.
- * @param headers - request headers (used for the remote-save guard).
- * @param body - parsed POST body: { config, tunnelToken?, clearTunnelToken? }.
- */
 const writeQueues = new WeakMap()
 const pendingWrites = new WeakMap()
 
@@ -480,6 +465,27 @@ function pendingWriteCount(ctx) {
 function assertUpdateIdle(state = defaultUpdateState) {
   if (state?.inFlight === true) {
     throw new AdminError('插件正在更新，配置暂时只读；请稍后重试。', 409, 'update-in-progress')
+  }
+}
+
+function prepareLocalWrite(ctx, headers, body, remoteAddress = '') {
+  const { main, connection } = findEntries(ctx)
+  if (main === undefined) throw new AdminError('找不到 easydsh 配置行（插件未安装或未正确加载）', 404, 'missing-entry')
+  const current = projectConfig(entryConfig(main))
+  if (isViaCloudflare(headers, current.publicHostname, remoteAddress)) {
+    throw new AdminError('正在经 Cloudflare 公网访问：保存会重启隧道并断开当前连接，此处只读。请在本机 DSH 页面（localOrigin）的 Plugins 配置页修改并保存。', 403, 'remote-save-disabled')
+  }
+  if (!isRecord(body)) throw new AdminError('请求体必须是 JSON 对象', 400, 'invalid-json')
+  return { main, connection, current }
+}
+
+function createAbortGuard(signal, message, code) {
+  const abortError = () => new AdminError(message, 503, code)
+  return {
+    abortError,
+    check() {
+      if (signal?.aborted === true) throw abortError()
+    },
   }
 }
 
@@ -504,19 +510,18 @@ function enqueueWrite(ctx, task) {
   return current
 }
 
+/**
+ * Apply one settings save with preflight validation and compensating rollback.
+ * @param ctx - admin plugin Context.
+ * @param headers - request headers (used for the remote-save guard).
+ * @param body - parsed POST body: { config, tunnelToken?, clearTunnelToken? }.
+ */
 export async function saveConfig(ctx, headers, body, options = {}) {
   return enqueueWrite(ctx, () => saveConfigLocked(ctx, headers, body, options))
 }
 
 async function prepareSavePlan(ctx, headers, body, { remoteAddress = '', forceCredentialRevision = false, internalPatch } = {}) {
-  const { main, connection } = findEntries(ctx)
-  if (main === undefined) throw new AdminError('找不到 easydsh 配置行（插件未安装或未正确加载）', 404, 'missing-entry')
-  const effective = entryConfig(main)
-  const current = projectConfig(effective)
-  if (isViaCloudflare(headers, current.publicHostname, remoteAddress)) {
-    throw new AdminError('正在经 Cloudflare 公网访问：保存会重启隧道并断开当前连接，此处只读。请在本机 DSH 页面（localOrigin）的 Plugins 配置页修改并保存。', 403, 'remote-save-disabled')
-  }
-  if (!isRecord(body)) throw new AdminError('请求体必须是 JSON 对象', 400, 'invalid-json')
+  const { main, connection, current } = prepareLocalWrite(ctx, headers, body, remoteAddress)
   const patch = sanitizeUiConfig(body.config)
   if (body.tunnelToken !== undefined && typeof body.tunnelToken !== 'string') throw new AdminError('tunnelToken 必须是字符串', 400, 'invalid-config')
   const tunnelToken = typeof body.tunnelToken === 'string' ? body.tunnelToken.trim() : ''
@@ -533,7 +538,7 @@ async function prepareSavePlan(ctx, headers, body, { remoteAddress = '', forceCr
     throw new AdminError('不能同时设置和清除 Cloudflare API Token', 400, 'invalid-config')
   }
   if (clearApiToken) {
-    const apiState = await getApiTokenState(ctx.credentials, { strict: true })
+    const apiState = await describeCredentialRef(ctx.credentials, CLOUDFLARE_API_TOKEN_REF, { strict: true })
     if (!apiState.stored) {
       throw new AdminError('只有保存在 DSH Credentials 中的 Cloudflare API Token 才能在这里清除；当前来源无法在界面清除。', 400, 'api-token-not-stored')
     }
@@ -542,13 +547,7 @@ async function prepareSavePlan(ctx, headers, body, { remoteAddress = '', forceCr
     ? await snapshotStoredApiToken(ctx)
     : undefined
 
-  let tokenState
-  try {
-    tokenState = await getTokenState(ctx.credentials)
-  } catch (error) {
-    if (error instanceof AdminError) throw error
-    throw new AdminError(`读取 DSH Credentials 失败：${errorMessage(error)}`, 500, 'credentials-error')
-  }
+  const tokenState = await getTokenState(ctx.credentials)
   if (tokenAction === 'clear' && tokenState.tokenSource !== 'stored') {
     throw new AdminError('只有保存在 DSH Credentials 中的 Tunnel Token 才能在这里清除；当前来源无法在界面清除。', 400, 'token-not-stored')
   }
@@ -567,8 +566,6 @@ async function prepareSavePlan(ctx, headers, body, { remoteAddress = '', forceCr
     // load see exactly the hostname/issuer that verification will use.
     patch.publicHostname = normalized.publicHostname
     patch.teamDomain = normalized.issuer
-  }
-  if (normalized !== undefined) {
     const available = tokenAction === 'set' ? true : tokenAction === 'clear' ? false : tokenState.tokenConfigured
     if (!available) {
       const message = tokenAction === 'clear'
@@ -643,210 +640,202 @@ async function prepareSavePlan(ctx, headers, body, { remoteAddress = '', forceCr
   }
 }
 
-async function executeSavePlan(ctx, plan, { beforeRollbackReload } = {}) {
+async function applySaveCredentials(ctx, plan, state) {
+  const { tokenAction, tunnelToken, clearApiToken, apiToken } = plan
+  if (tokenAction === 'set' || tokenAction === 'clear') {
+    try {
+      if (tokenAction === 'set') await ctx.credentials.set(TUNNEL_TOKEN_REF, tunnelToken)
+      else await ctx.credentials.unset(TUNNEL_TOKEN_REF)
+    } catch (error) {
+      const verb = tokenAction === 'set' ? '保存 Tunnel Token 到' : '从 DSH Credentials 清除 Tunnel Token'
+      const msg = tokenAction === 'set' ? `${verb} DSH Credentials 失败：` : `${verb}失败：`
+      throw new AdminError(`${msg}${errorMessage(error)}`, 500, 'credentials-error')
+    }
+    state.credentialChanged = true
+    state.tunnelTokenChanged = true
+  }
+  if (clearApiToken || apiToken !== '') {
+    try {
+      if (clearApiToken) await ctx.credentials.unset(CLOUDFLARE_API_TOKEN_REF)
+      else await ctx.credentials.set(CLOUDFLARE_API_TOKEN_REF, apiToken)
+    } catch (error) {
+      throw new AdminError(
+        `保存 Cloudflare API Token 到 DSH Credentials 失败：${errorMessage(error)}`,
+        500,
+        'api-token-save-failed',
+      )
+    }
+    state.apiTokenChanged = true
+    state.credentialChanged = true
+  }
+}
+
+async function applySaveTrustedHosts(ctx, plan, state) {
   const {
-    main,
     connection,
     patch,
-    tokenAction,
-    tunnelToken,
-    oldStoredToken,
     trustedBefore,
     needTrust,
-    oldTrustedHostsPresent,
     needTrustUpdate,
     removeHosts,
     releaseCandidates,
     expressionPreserved,
     managedTrustedHostsBefore,
-    internalPatch,
+  } = plan
+  if (needTrustUpdate && (needTrust || removeHosts.length > 0)) {
+    let changed = false
+    await ctx.configEditor.edit(connection, (currentConnection) => {
+      const base = Array.isArray(currentConnection?.trustedHosts)
+        ? [...currentConnection.trustedHosts]
+        : (Array.isArray(trustedBefore) ? [...trustedBefore] : [])
+      const kept = []
+      const removals = []
+      base.forEach((entry, index) => {
+        const key = trustedHostEntryKey(entry)
+        if (key !== '' && removeHosts.includes(key)) removals.push({ index, entry })
+        else kept.push(entry)
+      })
+      const next = [...kept]
+      const additions = []
+      if (needTrust && patch.publicHostname !== '' && !next.some((entry) => trustedHostEntryKey(entry) === patch.publicHostname)) {
+        next.push(patch.publicHostname)
+        additions.push(patch.publicHostname)
+      }
+      state.addedHosts = additions
+      state.removedHosts = removals
+      if (additions.length === 0 && removals.length === 0) return currentConnection
+      changed = true
+      return { ...currentConnection, trustedHosts: next }
+    })
+    state.connectionChanged = changed
+  }
+  if (expressionPreserved) {
+    state.managedHostsAfter = managedTrustedHostsBefore
+    state.trustedHostsCleanup = 'expression-preserved'
+    return
+  }
+  const nextOwned = managedTrustedHostsBefore.filter((host) => !releaseCandidates.includes(host))
+  for (const host of state.addedHosts) {
+    if (!nextOwned.includes(host)) nextOwned.push(host)
+  }
+  state.managedHostsAfter = nextOwned
+}
+
+async function rollbackSavePlan(ctx, plan, state, { beforeRollbackReload, error }) {
+  const {
+    connection,
+    oldStoredToken,
+    oldTrustedHostsPresent,
     oldTrustedHostsRaw,
     mainConfigBefore,
-    forceCredentialRevision,
-    apiToken,
-    clearApiToken,
     apiTokenRollback,
   } = plan
-  let credentialChanged = false
-  let connectionChanged = false
-  let apiTokenChanged = false
-  let tunnelTokenChanged = false
-  let addedHosts = []
-  let removedHosts = []
-  let managedHostsAfter = managedTrustedHostsBefore
-  let trustedHostsCleanup
-  try {
-    if (tokenAction === 'set') {
-      try {
-        await ctx.credentials.set(TUNNEL_TOKEN_REF, tunnelToken)
-      } catch (error) {
-        throw new AdminError(`保存 Tunnel Token 到 DSH Credentials 失败：${errorMessage(error)}`, 500, 'credentials-error')
-      }
-      credentialChanged = true
-      tunnelTokenChanged = true
-    } else if (tokenAction === 'clear') {
-      try {
-        await ctx.credentials.unset(TUNNEL_TOKEN_REF)
-      } catch (error) {
-        throw new AdminError(`从 DSH Credentials 清除 Tunnel Token 失败：${errorMessage(error)}`, 500, 'credentials-error')
-      }
-      credentialChanged = true
-      tunnelTokenChanged = true
-    }
-    if (clearApiToken || apiToken !== '') {
-      try {
-        if (clearApiToken) await ctx.credentials.unset(CLOUDFLARE_API_TOKEN_REF)
-        else await ctx.credentials.set(CLOUDFLARE_API_TOKEN_REF, apiToken)
-      } catch (error) {
-        throw new AdminError(
-          `保存 Cloudflare API Token 到 DSH Credentials 失败：${errorMessage(error)}`,
-          500,
-          'api-token-save-failed',
-        )
-      }
-      apiTokenChanged = true
-      credentialChanged = true
-    }
-    if (needTrustUpdate && (needTrust || removeHosts.length > 0)) {
-      let changed = false
+  const rollbackErrors = []
+  if (state.connectionChanged) {
+    try {
+      const originalWasStaticArray = oldTrustedHostsPresent && Array.isArray(oldTrustedHostsRaw)
       await ctx.configEditor.edit(connection, (currentConnection) => {
-        const currentValue = currentConnection?.trustedHosts
-        const base = Array.isArray(currentValue)
-          ? [...currentValue]
-          : (Array.isArray(trustedBefore) ? [...trustedBefore] : [])
-        const kept = []
-        const removals = []
-        base.forEach((entry, index) => {
-          const key = trustedHostEntryKey(entry)
-          if (key !== '' && removeHosts.includes(key)) removals.push({ index, entry })
-          else kept.push(entry)
-        })
-        const next = [...kept]
-        const additions = []
-        if (needTrust && patch.publicHostname !== '' && !next.some((entry) => trustedHostEntryKey(entry) === patch.publicHostname)) {
-          next.push(patch.publicHostname)
-          additions.push(patch.publicHostname)
-        }
-        addedHosts = additions
-        removedHosts = removals
-        if (additions.length === 0 && removals.length === 0) return currentConnection
-        changed = true
-        return {
-          ...currentConnection,
-          trustedHosts: next,
-        }
-      })
-      connectionChanged = changed
-    }
-    if (expressionPreserved) {
-      managedHostsAfter = managedTrustedHostsBefore
-      trustedHostsCleanup = 'expression-preserved'
-    } else {
-      const nextOwned = managedTrustedHostsBefore.filter((host) => !releaseCandidates.includes(host))
-      for (const host of addedHosts) {
-        if (!nextOwned.includes(host)) nextOwned.push(host)
-      }
-      managedHostsAfter = nextOwned
-    }
-    const finalPatch = { ...patch, ...internalPatch }
-    if (managedHostsAfter.length !== managedTrustedHostsBefore.length
-      || managedHostsAfter.some((host, index) => host !== managedTrustedHostsBefore[index])) {
-      finalPatch.managedTrustedHosts = managedHostsAfter
-    }
-    if (tokenAction !== 'none' || apiTokenChanged || forceCredentialRevision) finalPatch.credentialRevision = randomUUID()
-    await ctx.configEditor.editRow(main, (currentMain) => ({ ...currentMain, ...finalPatch }))
-  } catch (error) {
-    const rollbackErrors = []
-    if (connectionChanged) {
-      try {
-        const originalWasStaticArray = oldTrustedHostsPresent && Array.isArray(oldTrustedHostsRaw)
-        await ctx.configEditor.edit(connection, (currentConnection) => {
-          const next = { ...currentConnection }
-          if (!originalWasStaticArray) {
-            if (!oldTrustedHostsPresent) delete next.trustedHosts
-            else next.trustedHosts = structuredClone(oldTrustedHostsRaw)
-            return next
-          }
-          const currentValue = currentConnection?.trustedHosts
-          if (!Array.isArray(currentValue)) {
-            next.trustedHosts = structuredClone(oldTrustedHostsRaw)
-            return next
-          }
-          const list = [...currentValue]
-          for (const added of addedHosts) {
-            const index = list.lastIndexOf(added)
-            if (index !== -1) list.splice(index, 1)
-          }
-          const restored = [...removedHosts].sort((left, right) => left.index - right.index)
-          for (const item of restored) {
-            const index = Math.min(Math.max(item.index, 0), list.length)
-            list.splice(index, 0, item.entry)
-          }
-          next.trustedHosts = list
+        const next = { ...currentConnection }
+        if (!originalWasStaticArray || !Array.isArray(currentConnection?.trustedHosts)) {
+          if (!oldTrustedHostsPresent) delete next.trustedHosts
+          else next.trustedHosts = structuredClone(oldTrustedHostsRaw)
           return next
-        })
-      } catch (rollbackError) {
-        rollbackErrors.push(`connection.trustedHosts: ${errorMessage(rollbackError)}`)
-      }
-    }
-    if (credentialChanged) {
-      if (apiTokenChanged) {
-        try {
-          if (apiTokenRollback?.stored) await ctx.credentials.set(CLOUDFLARE_API_TOKEN_REF, apiTokenRollback.value)
-          else await ctx.credentials.unset(CLOUDFLARE_API_TOKEN_REF)
-        } catch (rollbackError) {
-          rollbackErrors.push(`api-credentials: ${errorMessage(rollbackError)}`)
         }
-      }
-      if (tunnelTokenChanged) {
-        try {
-          if (oldStoredToken !== undefined) await ctx.credentials.set(TUNNEL_TOKEN_REF, oldStoredToken)
-          else await ctx.credentials.unset(TUNNEL_TOKEN_REF)
-        } catch (rollbackError) {
-          rollbackErrors.push(`credentials: ${errorMessage(rollbackError)}`)
+        const list = [...currentConnection.trustedHosts]
+        for (const added of state.addedHosts) {
+          const index = list.lastIndexOf(added)
+          if (index !== -1) list.splice(index, 1)
         }
-      }
-    }
-    let beforeRollbackReloadFailed = false
-    if (typeof beforeRollbackReload === 'function') {
-      try {
-        await beforeRollbackReload()
-      } catch (hookError) {
-        beforeRollbackReloadFailed = true
-        rollbackErrors.push(`credentials: ${errorMessage(hookError)}`)
-      }
-    }
-    if (credentialChanged && !beforeRollbackReloadFailed) {
-      // DSH's rejected editRow reconciles the prior patches again. If that
-      // rollback (or a connection rollback) restarted the active main plugin,
-      // it may hold the new token; reload once after restoring credentials. A
-      // schema-rejected edit never touched the fiber's raw config, so it does
-      // not need a second activation attempt (which could mask a clean 400
-      // with a redundant reload failure).
-      const currentMain = findEntries(ctx).main
-      const mayHoldNewToken = connectionChanged
-        || (currentMain !== undefined && currentMain.fiber?.config !== mainConfigBefore)
-      if (mayHoldNewToken && currentMain?.fiber?.state === FIBER_STATE_ACTIVE) {
-        try {
-          await ctx.configEditor.editRow(currentMain, (config) => ({ ...config, credentialRevision: randomUUID() }))
-        } catch (rollbackError) {
-          rollbackErrors.push(`reload: ${errorMessage(rollbackError)}`)
+        for (const item of [...state.removedHosts].sort((left, right) => left.index - right.index)) {
+          list.splice(Math.min(Math.max(item.index, 0), list.length), 0, item.entry)
         }
-      }
+        next.trustedHosts = list
+        return next
+      })
+    } catch (rollbackError) {
+      rollbackErrors.push(`connection.trustedHosts: ${errorMessage(rollbackError)}`)
     }
-    if (rollbackErrors.length > 0) {
-      throw new AdminError(
-        `保存失败，且补偿未完全成功：${errorMessage(error)}；${rollbackErrors.join('；')}`,
-        500,
-        'partial-save',
-        { partial: true, partialDetails: rollbackErrors },
-      )
-    }
-    if (error instanceof AdminError) throw error
-    const systemError = typeof error?.code === 'string' && /^(?:E[A-Z0-9]+|ERR_[A-Z0-9_]+)$/.test(error.code)
-    throw new AdminError(errorMessage(error), systemError ? 500 : 400, 'save-failed')
   }
-  return trustedHostsCleanup === undefined ? {} : { trustedHostsCleanup }
+  if (state.credentialChanged && state.apiTokenChanged) {
+    try {
+      if (apiTokenRollback?.stored) await ctx.credentials.set(CLOUDFLARE_API_TOKEN_REF, apiTokenRollback.value)
+      else await ctx.credentials.unset(CLOUDFLARE_API_TOKEN_REF)
+    } catch (rollbackError) {
+      rollbackErrors.push(`api-credentials: ${errorMessage(rollbackError)}`)
+    }
+  }
+  if (state.credentialChanged && state.tunnelTokenChanged) {
+    try {
+      if (oldStoredToken !== undefined) await ctx.credentials.set(TUNNEL_TOKEN_REF, oldStoredToken)
+      else await ctx.credentials.unset(TUNNEL_TOKEN_REF)
+    } catch (rollbackError) {
+      rollbackErrors.push(`credentials: ${errorMessage(rollbackError)}`)
+    }
+  }
+  let beforeRollbackReloadFailed = false
+  if (typeof beforeRollbackReload === 'function') {
+    try {
+      await beforeRollbackReload()
+    } catch (hookError) {
+      beforeRollbackReloadFailed = true
+      rollbackErrors.push(`credentials: ${errorMessage(hookError)}`)
+    }
+  }
+  if (state.credentialChanged && !beforeRollbackReloadFailed) {
+    // DSH's rejected editRow reconciles prior patches again; if that rollback
+    // (or a connection rollback) restarted the active main plugin, reload once
+    // after restoring credentials. Schema-rejected edits keep fiber.config untouched.
+    const currentMain = findEntries(ctx).main
+    const mayHoldNewToken = state.connectionChanged
+      || (currentMain !== undefined && currentMain.fiber?.config !== mainConfigBefore)
+    if (mayHoldNewToken && currentMain?.fiber?.state === FIBER_STATE_ACTIVE) {
+      try {
+        await ctx.configEditor.editRow(currentMain, (config) => ({ ...config, credentialRevision: randomUUID() }))
+      } catch (rollbackError) {
+        rollbackErrors.push(`reload: ${errorMessage(rollbackError)}`)
+      }
+    }
+  }
+  if (rollbackErrors.length > 0) {
+    throw new AdminError(
+      `保存失败，且补偿未完全成功：${errorMessage(error)}；${rollbackErrors.join('；')}`,
+      500,
+      'partial-save',
+      { partial: true, partialDetails: rollbackErrors },
+    )
+  }
+  if (error instanceof AdminError) throw error
+  const systemError = typeof error?.code === 'string' && /^(?:E[A-Z0-9]+|ERR_[A-Z0-9_]+)$/.test(error.code)
+  throw new AdminError(errorMessage(error), systemError ? 500 : 400, 'save-failed')
+}
+
+async function executeSavePlan(ctx, plan, { beforeRollbackReload } = {}) {
+  const state = {
+    credentialChanged: false,
+    connectionChanged: false,
+    apiTokenChanged: false,
+    tunnelTokenChanged: false,
+    addedHosts: [],
+    removedHosts: [],
+    managedHostsAfter: plan.managedTrustedHostsBefore,
+    trustedHostsCleanup: undefined,
+  }
+  try {
+    await applySaveCredentials(ctx, plan, state)
+    await applySaveTrustedHosts(ctx, plan, state)
+    const finalPatch = { ...plan.patch, ...plan.internalPatch }
+    if (state.managedHostsAfter.length !== plan.managedTrustedHostsBefore.length
+      || state.managedHostsAfter.some((host, index) => host !== plan.managedTrustedHostsBefore[index])) {
+      finalPatch.managedTrustedHosts = state.managedHostsAfter
+    }
+    if (plan.tokenAction !== 'none' || state.apiTokenChanged || plan.forceCredentialRevision) {
+      finalPatch.credentialRevision = randomUUID()
+    }
+    await ctx.configEditor.editRow(plan.main, (currentMain) => ({ ...currentMain, ...finalPatch }))
+  } catch (error) {
+    await rollbackSavePlan(ctx, plan, state, { beforeRollbackReload, error })
+  }
+  return state.trustedHostsCleanup === undefined ? {} : { trustedHostsCleanup: state.trustedHostsCleanup }
 }
 
 async function describeStateAfterWrite(ctx, headers, remoteAddress = '') {
@@ -929,14 +918,11 @@ async function resolveCloudflareApiToken(ctx, input) {
 /**
  * One-click setup: use a Cloudflare API token to find-or-create the Access
  * application/policy, tunnel, ingress rule and DNS record, then save the
- * resulting plugin config through the normal validated save path.
+ * resulting plugin config through the normal validated save path. Serialized
+ * per admin instance so two tabs cannot race find-or-create calls.
  * @param ctx - admin plugin Context.
  * @param headers - request headers (remote-save guard).
  * @param body - { config, apiToken? }.
- */
-/**
- * Serialize provisioning per admin instance so two tabs cannot race the
- * find-or-create Cloudflare calls for the same hostname.
  */
 export async function provisionFromUi(ctx, headers, body, options = {}) {
   return enqueueWrite(ctx, () => provisionFromUiLocked(ctx, headers, body, options))
@@ -944,19 +930,10 @@ export async function provisionFromUi(ctx, headers, body, options = {}) {
 
 async function provisionFromUiLocked(ctx, headers, body, options = {}) {
   assertUpdateIdle()
-  const { main } = findEntries(ctx)
-  if (main === undefined) throw new AdminError('找不到 easydsh 配置行（插件未安装或未正确加载）', 404, 'missing-entry')
-  const current = projectConfig(entryConfig(main))
   const remoteAddress = typeof options.remoteAddress === 'string' ? options.remoteAddress : ''
-  if (isViaCloudflare(headers, current.publicHostname, remoteAddress)) {
-    throw new AdminError('正在经 Cloudflare 公网访问：保存会重启隧道并断开当前连接，此处只读。请在本机 DSH 页面（localOrigin）的 Plugins 配置页修改并保存。', 403, 'remote-save-disabled')
-  }
-  const signal = options.signal
-  const abortProvision = () => new AdminError('一键配置已取消（客户端断开连接），未修改本地配置与凭据。', 503, 'provision-aborted')
-  const ensureNotAborted = () => {
-    if (signal?.aborted === true) throw abortProvision()
-  }
-  if (!isRecord(body)) throw new AdminError('请求体必须是 JSON 对象', 400, 'invalid-json')
+  const { main } = prepareLocalWrite(ctx, headers, body, remoteAddress)
+  const abortGuard = createAbortGuard(options.signal, '一键配置已取消（客户端断开连接），未修改本地配置与凭据。', 'provision-aborted')
+  const ensureNotAborted = () => abortGuard.check()
   const patch = sanitizeUiConfig(body.config)
   ensureNotAborted()
   const apiTokenInput = readApiTokenInput(body)
@@ -981,7 +958,7 @@ async function provisionFromUiLocked(ctx, headers, body, options = {}) {
       }
     } catch (error) {
       if (error instanceof CloudflareApiError) {
-        if (error.code === 'aborted') throw abortProvision()
+        if (error.code === 'aborted') throw abortGuard.abortError()
         throw new AdminError(error.message, 502, error.code)
       }
       throw error
@@ -1026,7 +1003,7 @@ async function provisionFromUiLocked(ctx, headers, body, options = {}) {
     })
   } catch (error) {
     if (error instanceof CloudflareApiError) {
-      if (error.code === 'aborted') throw abortProvision()
+      if (error.code === 'aborted') throw abortGuard.abortError()
       let statusCode = 502
       if (error.code === 'unsupported-identity') statusCode = 400
       else if (error.code === 'access-policy-mismatch') statusCode = 409
@@ -1166,23 +1143,14 @@ function validateDestructiveCleanupHostname(body, current) {
 
 async function cleanupFromUiLocked(ctx, headers, body, options = {}) {
   assertUpdateIdle()
-  const { main } = findEntries(ctx)
-  if (main === undefined) throw new AdminError('找不到 easydsh 配置行（插件未安装或未正确加载）', 404, 'missing-entry')
-  const current = projectConfig(entryConfig(main))
   const remoteAddress = typeof options.remoteAddress === 'string' ? options.remoteAddress : ''
-  if (isViaCloudflare(headers, current.publicHostname, remoteAddress)) {
-    throw new AdminError('正在经 Cloudflare 公网访问：保存会重启隧道并断开当前连接，此处只读。请在本机 DSH 页面（localOrigin）的 Plugins 配置页修改并保存。', 403, 'remote-save-disabled')
-  }
-  if (!isRecord(body)) throw new AdminError('请求体必须是 JSON 对象', 400, 'invalid-json')
+  const { main, current } = prepareLocalWrite(ctx, headers, body, remoteAddress)
   if (body.deleteCloudflareResources !== undefined && typeof body.deleteCloudflareResources !== 'boolean') {
     throw new AdminError('deleteCloudflareResources 必须是布尔值', 400, 'invalid-config')
   }
   const deleteCloudflareResources = body.deleteCloudflareResources === true
-  const signal = options.signal
-  const abortCleanup = () => new AdminError('清理已取消（客户端断开连接），未修改本地配置与凭据。', 503, 'cleanup-aborted')
-  const ensureCleanupNotAborted = () => {
-    if (signal?.aborted === true) throw abortCleanup()
-  }
+  const abortGuard = createAbortGuard(options.signal, '清理已取消（客户端断开连接），未修改本地配置与凭据。', 'cleanup-aborted')
+  const ensureCleanupNotAborted = () => abortGuard.check()
   ensureCleanupNotAborted()
   const recordedAccessAppId = managedAccessAppIdOf(main)
 
@@ -1196,17 +1164,14 @@ async function cleanupFromUiLocked(ctx, headers, body, options = {}) {
     apiToken = await resolveCloudflareApiToken(ctx, body.apiToken)
   }
   const tokenState = await getTokenState(ctx.credentials)
-  const apiTokenState = await getApiTokenState(ctx.credentials, { strict: true })
+  const apiTokenState = await describeCredentialRef(ctx.credentials, CLOUDFLARE_API_TOKEN_REF, { strict: true })
 
   // Preflight local disable & credential clear plan before deleting any cloud
   // resources so local credential/config validation failures abort cleanly.
   const preflightBody = { config: { ...current, enabled: false } }
   if (tokenState.tokenSource === 'stored') preflightBody.clearTunnelToken = true
   if (apiTokenState.stored) preflightBody.clearApiToken = true
-  await prepareSavePlan(ctx, headers, preflightBody, {
-    remoteAddress,
-    forceCredentialRevision: true,
-  })
+  await prepareSavePlan(ctx, headers, preflightBody, { remoteAddress })
   ensureCleanupNotAborted()
 
   let cleanupResult
@@ -1574,86 +1539,191 @@ async function buildPushStatus(ctx, runtime) {
   }
 }
 
+function requireMethod(res, method, allowed) {
+  if (allowed.includes(method)) return true
+  sendJson(
+    res,
+    405,
+    { ok: false, code: 'method-not-allowed', error: `只支持 ${allowed.join(' 和 ')}` },
+    { allow: allowed.join(', ') },
+  )
+  return false
+}
+
+async function runAbortablePost(req, res, action) {
+  const abort = createRequestAbort(req, res)
+  try {
+    const body = await readJsonBody(req)
+    sendJson(res, 200, await action(body, {
+      remoteAddress: req.socket?.remoteAddress,
+      signal: abort.controller.signal,
+    }))
+  } finally {
+    abort.cleanup()
+  }
+}
+
+const PUSH_ROUTES = {
+  '/push/status': {
+    methods: ['GET'],
+    async handle({ ctx, res, runtime }) {
+      sendJson(res, 200, await buildPushStatus(ctx, runtime))
+    },
+  },
+  '/push/subscribe': {
+    methods: ['POST'],
+    async handle({ ctx, req, res, runtime, allowLoopbackEndpointsForTest }) {
+      const body = await readJsonBody(req)
+      const state = readRemoteAccessState(ctx)
+      if (!state.remoteEnabled) throw new AdminError('远程访问未启用，无法订阅推送通知', 409, 'remote-disabled')
+      if (!runtime.store.hasRecordStorage()) throw new AdminError('当前 DSH Credentials 未提供记录存储接口', 501, 'push-storage-unsupported')
+      const normalized = parseSubscribePayload(body, {
+        allowLoopbackEndpointsForTest,
+        userAgent: typeof req.headers?.['user-agent'] === 'string' ? req.headers['user-agent'] : '',
+      })
+      await runtime.store.ensureVapid()
+      const result = await runtime.store.subscribe(normalized)
+      sendJson(res, 200, {
+        ok: true,
+        id: result.id,
+        created: result.created,
+        subscriptionCount: result.subscriptionCount,
+      })
+    },
+  },
+  '/push/unsubscribe': {
+    methods: ['POST'],
+    async handle({ req, res, runtime, allowLoopbackEndpointsForTest }) {
+      const body = await readJsonBody(req)
+      if (!runtime.store.hasRecordStorage()) throw new AdminError('当前 DSH Credentials 未提供记录存储接口', 501, 'push-storage-unsupported')
+      const target = parseUnsubscribePayload(body, { allowLoopbackEndpointsForTest })
+      const result = await runtime.store.unsubscribe(target)
+      sendJson(res, 200, { ok: true, removed: result.removed, subscriptionCount: result.subscriptionCount })
+    },
+  },
+  '/push/test': {
+    methods: ['POST'],
+    async handle({ ctx, req, res, runtime }) {
+      const body = await readOptionalJsonBody(req)
+      const state = readRemoteAccessState(ctx)
+      if (!state.remoteEnabled) throw new AdminError('远程访问未启用，无法发送测试通知', 409, 'remote-disabled')
+      if (!runtime.store.hasRecordStorage()) throw new AdminError('当前 DSH Credentials 未提供记录存储接口', 501, 'push-storage-unsupported')
+      let targetId
+      if (body.id !== undefined) {
+        if (typeof body.id !== 'string' || !SUBSCRIPTION_ID_RE.test(body.id)) {
+          throw new AdminError('id 必须是 16 位小写十六进制设备标识', 400, 'invalid-subscription-id')
+        }
+        targetId = body.id
+      }
+      await runtime.store.ensureVapid()
+      const subscriptions = await runtime.store.listSubscriptions()
+      const targets = targetId === undefined ? subscriptions : subscriptions.filter((entry) => entry.id === targetId)
+      if (targets.length === 0) throw new AdminError('当前没有可用的推送订阅', 404, 'no-subscriptions')
+      const result = await runtime.sender.test({ subscriptions: targets })
+      sendJson(res, 200, {
+        ok: true,
+        attempted: result.attempted,
+        delivered: result.delivered,
+        pruned: result.pruned,
+        failed: result.failed,
+        lastErrorCode: result.lastErrorCode,
+      })
+    },
+  },
+}
+
+const API_ROUTES = {
+  '/config': {
+    methods: ['GET', 'POST'],
+    async handle({ ctx, req, res }) {
+      if (req.method === 'GET') {
+        sendJson(res, 200, await describeState(ctx, req.headers, req.socket?.remoteAddress))
+        return
+      }
+      const body = await readJsonBody(req)
+      sendJson(res, 200, await saveConfig(ctx, req.headers, body, { remoteAddress: req.socket?.remoteAddress }))
+    },
+  },
+  '/update': {
+    methods: ['GET', 'POST'],
+    async handle({ ctx, req, res, url, apiOptions }) {
+      if (req.method === 'GET') {
+        const refresh = url.searchParams.get('refresh') === '1' || url.searchParams.get('refresh') === 'true'
+        sendJson(res, 200, { ok: true, ...(await updateChecker.check({ refresh })) })
+        return
+      }
+      const body = await readOptionalJsonBody(req)
+      try {
+        const outcome = await updatePluginFromUi(ctx, { ...apiOptions, name: body.name })
+        sendJson(res, outcome.statusCode, outcome.payload)
+      } finally {
+        // Drop the cached /update answer so the next load reflects what is on disk now.
+        updateChecker.invalidate()
+      }
+    },
+  },
+  '/plugins': {
+    methods: ['GET'],
+    async handle({ res, url, apiOptions }) {
+      const profileDir = profileDirFromOptions(apiOptions)
+      if (typeof profileDir !== 'string' || profileDir === '') {
+        throw new AdminError('当前环境无法读取自写插件列表（找不到 DSH profile 目录）。', 503, 'update-unavailable')
+      }
+      const exists = typeof apiOptions.exists === 'function' ? apiOptions.exists : existsSync
+      const owned = listOwnedPackages(profileDir, { exists })
+      const refresh = url.searchParams.get('refresh') === '1' || url.searchParams.get('refresh') === 'true'
+      const answer = await packageUpdatesChecker.check({ packages: owned, refresh })
+      const updates = new Map(answer.packages.map((pkg) => [pkg.name, pkg]))
+      sendJson(res, 200, {
+        ok: true,
+        checkedAt: answer.checkedAt,
+        plugins: owned.map((pkg) => {
+          const entry = updates.get(pkg.name)
+          return {
+            name: pkg.name,
+            version: pkg.version,
+            spec: pkg.spec,
+            latest: typeof entry?.latest === 'string' ? entry.latest : null,
+            hasUpdate: entry?.hasUpdate === true,
+            ...(typeof entry?.error === 'string' ? { error: entry.error } : {}),
+          }
+        }),
+      })
+    },
+  },
+  '/provision': {
+    methods: ['POST'],
+    handle: ({ ctx, req, res }) => runAbortablePost(req, res, (body, opts) => provisionFromUi(ctx, req.headers, body, opts)),
+  },
+  '/cleanup': {
+    methods: ['POST'],
+    handle: ({ ctx, req, res }) => runAbortablePost(req, res, (body, opts) => cleanupFromUi(ctx, req.headers, body, opts)),
+  },
+  '/sessions/delete': {
+    methods: ['POST'],
+    async handle({ ctx, req, res }) {
+      const body = await readJsonBody(req)
+      sendJson(res, 200, await deleteSessionFromUi(ctx, body))
+    },
+  },
+}
+
 async function handlePushRequest(ctx, sub, req, res, apiOptions) {
   const runtime = getPushRuntime(ctx, apiOptions)
-  const { store, sender } = runtime
   const method = String(req.method ?? 'GET').toUpperCase()
-  const allowLoopbackEndpointsForTest = apiOptions.allowLoopbackEndpointsForTest === true
-  if (sub === '/push/status') {
-    if (method !== 'GET') {
-      sendJson(res, 405, { ok: false, code: 'method-not-allowed', error: '只支持 GET' }, { allow: 'GET' })
-      return
-    }
-    sendJson(res, 200, await buildPushStatus(ctx, runtime))
+  const route = Object.hasOwn(PUSH_ROUTES, sub) ? PUSH_ROUTES[sub] : undefined
+  if (route === undefined) {
+    sendJson(res, 404, { ok: false, code: 'not-found', error: '未找到该接口' })
     return
   }
-  if (sub === '/push/subscribe') {
-    if (method !== 'POST') {
-      sendJson(res, 405, { ok: false, code: 'method-not-allowed', error: '只支持 POST' }, { allow: 'POST' })
-      return
-    }
-    const body = await readJsonBody(req)
-    const state = readRemoteAccessState(ctx)
-    if (!state.remoteEnabled) throw new AdminError('远程访问未启用，无法订阅推送通知', 409, 'remote-disabled')
-    if (!store.hasRecordStorage()) throw new AdminError('当前 DSH Credentials 未提供记录存储接口', 501, 'push-storage-unsupported')
-    const normalized = parseSubscribePayload(body, {
-      allowLoopbackEndpointsForTest,
-      userAgent: typeof req.headers?.['user-agent'] === 'string' ? req.headers['user-agent'] : '',
-    })
-    await store.ensureVapid()
-    const result = await store.subscribe(normalized)
-    sendJson(res, 200, {
-      ok: true,
-      id: result.id,
-      created: result.created,
-      subscriptionCount: result.subscriptionCount,
-    })
-    return
-  }
-  if (sub === '/push/unsubscribe') {
-    if (method !== 'POST') {
-      sendJson(res, 405, { ok: false, code: 'method-not-allowed', error: '只支持 POST' }, { allow: 'POST' })
-      return
-    }
-    const body = await readJsonBody(req)
-    if (!store.hasRecordStorage()) throw new AdminError('当前 DSH Credentials 未提供记录存储接口', 501, 'push-storage-unsupported')
-    const target = parseUnsubscribePayload(body, { allowLoopbackEndpointsForTest })
-    const result = await store.unsubscribe(target)
-    sendJson(res, 200, { ok: true, removed: result.removed, subscriptionCount: result.subscriptionCount })
-    return
-  }
-  if (sub === '/push/test') {
-    if (method !== 'POST') {
-      sendJson(res, 405, { ok: false, code: 'method-not-allowed', error: '只支持 POST' }, { allow: 'POST' })
-      return
-    }
-    const body = await readOptionalJsonBody(req)
-    const state = readRemoteAccessState(ctx)
-    if (!state.remoteEnabled) throw new AdminError('远程访问未启用，无法发送测试通知', 409, 'remote-disabled')
-    if (!store.hasRecordStorage()) throw new AdminError('当前 DSH Credentials 未提供记录存储接口', 501, 'push-storage-unsupported')
-    let targetId
-    if (body.id !== undefined) {
-      if (typeof body.id !== 'string' || !SUBSCRIPTION_ID_RE.test(body.id)) {
-        throw new AdminError('id 必须是 16 位小写十六进制设备标识', 400, 'invalid-subscription-id')
-      }
-      targetId = body.id
-    }
-    await store.ensureVapid()
-    const subscriptions = await store.listSubscriptions()
-    const targets = targetId === undefined ? subscriptions : subscriptions.filter((entry) => entry.id === targetId)
-    if (targets.length === 0) throw new AdminError('当前没有可用的推送订阅', 404, 'no-subscriptions')
-    const result = await sender.test({ subscriptions: targets })
-    sendJson(res, 200, {
-      ok: true,
-      attempted: result.attempted,
-      delivered: result.delivered,
-      pruned: result.pruned,
-      failed: result.failed,
-      lastErrorCode: result.lastErrorCode,
-    })
-    return
-  }
-  sendJson(res, 404, { ok: false, code: 'not-found', error: '未找到该接口' })
+  if (!requireMethod(res, method, route.methods)) return
+  await route.handle({
+    ctx,
+    req,
+    res,
+    runtime,
+    allowLoopbackEndpointsForTest: apiOptions.allowLoopbackEndpointsForTest === true,
+  })
 }
 
 export async function handleApi(ctx, req, res, peer, options = {}) {
@@ -1662,120 +1732,17 @@ export async function handleApi(ctx, req, res, peer, options = {}) {
     if (!isOwnerPeer(peer)) throw new AdminError('只有 DSH owner 才能读取或修改此配置', 403, 'owner-only')
     const url = new URL(req.url ?? '/', 'http://localhost')
     const sub = url.pathname.startsWith(API_PREFIX) ? url.pathname.slice(API_PREFIX.length) : url.pathname
-    if (sub !== '/config') {
-      if (sub === '/push/status' || sub === '/push/subscribe' || sub === '/push/unsubscribe' || sub === '/push/test') {
-        await handlePushRequest(ctx, sub, req, res, apiOptions)
-        return
-      }
-      if (sub === '/update') {
-        if (req.method === 'GET') {
-          const refresh = url.searchParams.get('refresh') === '1' || url.searchParams.get('refresh') === 'true'
-          sendJson(res, 200, { ok: true, ...(await updateChecker.check({ refresh })) })
-          return
-        }
-        if (req.method === 'POST') {
-          const body = await readOptionalJsonBody(req)
-          try {
-            const outcome = await updatePluginFromUi(ctx, { ...apiOptions, name: body.name })
-            sendJson(res, outcome.statusCode, outcome.payload)
-          } finally {
-            // An update attempt may have replaced the package on disk: drop the
-            // cached /update answer so the next page load reports `installed` and
-            // `restartRequired` from what is on disk now, not the pre-update TTL.
-            updateChecker.invalidate()
-          }
-          return
-        }
-        sendJson(res, 405, { ok: false, code: 'method-not-allowed', error: '只支持 GET 和 POST' }, { allow: 'GET, POST' })
-        return
-      }
-      if (sub === '/plugins') {
-        if (req.method !== 'GET') {
-          sendJson(res, 405, { ok: false, code: 'method-not-allowed', error: '只支持 GET' }, { allow: 'GET' })
-          return
-        }
-        const profileDir = profileDirFromOptions(apiOptions)
-        if (typeof profileDir !== 'string' || profileDir === '') {
-          throw new AdminError('当前环境无法读取自写插件列表（找不到 DSH profile 目录）。', 503, 'update-unavailable')
-        }
-        const exists = typeof apiOptions.exists === 'function' ? apiOptions.exists : existsSync
-        const owned = listOwnedPackages(profileDir, { exists })
-        const refresh = url.searchParams.get('refresh') === '1' || url.searchParams.get('refresh') === 'true'
-        const answer = await packageUpdatesChecker.check({ packages: owned, refresh })
-        const updates = new Map(answer.packages.map((pkg) => [pkg.name, pkg]))
-        sendJson(res, 200, {
-          ok: true,
-          checkedAt: answer.checkedAt,
-          plugins: owned.map((pkg) => {
-            const entry = updates.get(pkg.name)
-            return {
-              name: pkg.name,
-              version: pkg.version,
-              spec: pkg.spec,
-              latest: typeof entry?.latest === 'string' ? entry.latest : null,
-              hasUpdate: entry?.hasUpdate === true,
-              ...(typeof entry?.error === 'string' ? { error: entry.error } : {}),
-            }
-          }),
-        })
-        return
-      }
-      if (sub === '/provision') {
-        if (req.method !== 'POST') {
-          sendJson(res, 405, { ok: false, code: 'method-not-allowed', error: '只支持 POST' }, { allow: 'POST' })
-          return
-        }
-        const abort = createRequestAbort(req, res)
-        try {
-          const body = await readJsonBody(req)
-          sendJson(res, 200, await provisionFromUi(ctx, req.headers, body, {
-            remoteAddress: req.socket?.remoteAddress,
-            signal: abort.controller.signal,
-          }))
-        } finally {
-          abort.cleanup()
-        }
-        return
-      }
-      if (sub === '/cleanup') {
-        if (req.method !== 'POST') {
-          sendJson(res, 405, { ok: false, code: 'method-not-allowed', error: '只支持 POST' }, { allow: 'POST' })
-          return
-        }
-        const abort = createRequestAbort(req, res)
-        try {
-          const body = await readJsonBody(req)
-          sendJson(res, 200, await cleanupFromUi(ctx, req.headers, body, {
-            remoteAddress: req.socket?.remoteAddress,
-            signal: abort.controller.signal,
-          }))
-        } finally {
-          abort.cleanup()
-        }
-        return
-      }
-      if (sub === '/sessions/delete') {
-        if (req.method !== 'POST') {
-          sendJson(res, 405, { ok: false, code: 'method-not-allowed', error: '只支持 POST' }, { allow: 'POST' })
-          return
-        }
-        const body = await readJsonBody(req)
-        sendJson(res, 200, await deleteSessionFromUi(ctx, body))
-        return
-      }
+    if (Object.hasOwn(PUSH_ROUTES, sub)) {
+      await handlePushRequest(ctx, sub, req, res, apiOptions)
+      return
+    }
+    const route = Object.hasOwn(API_ROUTES, sub) ? API_ROUTES[sub] : undefined
+    if (route === undefined) {
       sendJson(res, 404, { ok: false, code: 'not-found', error: '未找到该接口' })
       return
     }
-    if (req.method === 'GET') {
-      sendJson(res, 200, await describeState(ctx, req.headers, req.socket?.remoteAddress))
-      return
-    }
-    if (req.method === 'POST') {
-      const body = await readJsonBody(req)
-      sendJson(res, 200, await saveConfig(ctx, req.headers, body, { remoteAddress: req.socket?.remoteAddress }))
-      return
-    }
-    sendJson(res, 405, { ok: false, code: 'method-not-allowed', error: '只支持 GET 和 POST' }, { allow: 'GET, POST' })
+    if (!requireMethod(res, req.method, route.methods)) return
+    await route.handle({ ctx, req, res, url, apiOptions })
   } catch (error) {
     if (error instanceof AdminError) {
       const payload = { ok: false, code: error.code, error: error.message }

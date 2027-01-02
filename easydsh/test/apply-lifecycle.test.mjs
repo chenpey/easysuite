@@ -2,32 +2,17 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { generateKeyPairSync, sign as cryptoSign } from 'node:crypto'
 import { EventEmitter } from 'node:events'
-import http from 'node:http'
 import { ACCESS_LOGIN_RETRY_CLEAR_COOKIE, ACCESS_LOGIN_RETRY_COOKIE } from '../src/access-login-retry.js'
 import { TUNNEL_TOKEN_REF } from '../src/config.js'
 import { apply } from '../src/index.js'
+import { baseUiConfig, startLocalServer } from '../test-support/harness.mjs'
 const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
 const JWK = { ...publicKey.export({ format: 'jwk' }), kid: 'kid-1', alg: 'RS256', use: 'sig' }
 const JWKS = async () => ({ ok: true, status: 200, headers: new Headers(), async text() { return JSON.stringify({ keys: [JWK] }) }, })
-function config(overrides = {}) {
-  return {
-    enabled: true,
-    publicHostname: 'dsh.example.com',
-    teamDomain: 'https://team.cloudflareaccess.com',
-    audience: 'aud-1',
-    allowedIdentities: ['you@example.com'],
-    clockSkewSeconds: 30,
-    ...overrides,
-  }
-}
+const config = baseUiConfig
 async function withServer(status, run) {
-  const server = http.createServer((req, res) => { res.writeHead(status) ; res.end() })
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
-  try {
-    await run(`http://127.0.0.1:${server.address().port}`)
-  } finally {
-    await new Promise((resolve) => server.close(resolve))
-  }
+  const { origin, close } = await startLocalServer((req, res) => { res.writeHead(status); res.end() })
+  try { await run(origin) } finally { await close() }
 }
 function makeCtx(origin, overrides = {}) {
   const { protocol = 'http:', disposers = [], ...rest } = overrides

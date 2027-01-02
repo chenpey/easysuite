@@ -105,10 +105,6 @@ function pathWithin(rootDir, value, { allowSame = false } = {}) {
   return !rel.startsWith('..') && !isAbsolute(rel)
 }
 
-function isLexicallyInside(parentDir, childPath) {
-  return pathWithin(parentDir, childPath)
-}
-
 function isStrictlyInside(parentDir, childPath) {
   return pathWithin(realpathOrSelf(parentDir), realpathOrSelf(childPath))
 }
@@ -127,8 +123,33 @@ function deriveDshHome(profileDir, env, home) {
   return configured === '' ? join(home, '.dsh') : resolve(expandHome(configured, home))
 }
 
-function eolOf(text) {
-  return text.includes('\r\n') ? '\r\n' : '\n'
+function splitLines(text) {
+  const eol = text.includes('\r\n') ? '\r\n' : '\n'
+  const lines = text.split(/\r?\n/u)
+  const trailing = lines.at(-1) === ''
+  if (trailing) lines.pop()
+  return { eol, lines, trailing }
+}
+
+function joinLines(lines, eol, trailing) {
+  return `${lines.join(eol)}${trailing ? eol : ''}`
+}
+
+function isTriviaLine(line) {
+  const trimmed = line.trim()
+  return trimmed === '' || trimmed.startsWith('#')
+}
+
+function readOptionalRegularFile(path, label, insideDir) {
+  const stat = lstatOrUndefined(path)
+  if (stat === undefined) return { status: 'missing' }
+  if (stat.isSymbolicLink() || !stat.isFile()) return { status: 'skipped', reason: `${label} 不是普通文件，已跳过` }
+  if (insideDir !== undefined && !isStrictlyInside(insideDir, path)) {
+    return { status: 'skipped', reason: `${label} 路径位于 DSH_HOME 之外，已跳过` }
+  }
+  const text = readTextOrUndefined(path)
+  if (text === undefined) return { status: 'skipped', reason: `${label} 无法读取，已跳过` }
+  return { status: 'ok', text }
 }
 
 /** Write a file atomically next to its target, preserving the existing mode. */
@@ -247,7 +268,7 @@ function packageInstalled(profileDir, manifest, name) {
   return Object.keys(dependencies).some((key) => {
     if (key === name) return true
     const installed = join(nodeModules, key)
-    return isLexicallyInside(nodeModules, installed) && readJson(join(installed, 'package.json'))?.name === name
+    return pathWithin(nodeModules, installed) && readJson(join(installed, 'package.json'))?.name === name
   })
 }
 
@@ -257,7 +278,7 @@ function ownedDependencyKeys(profileDir, manifest) {
   return Object.keys(dependencies).filter((key) => {
     if (key === PACKAGE_NAME) return true
     const installed = join(nodeModules, key)
-    return isLexicallyInside(nodeModules, installed) && readJson(join(installed, 'package.json'))?.name === PACKAGE_NAME
+    return pathWithin(nodeModules, installed) && readJson(join(installed, 'package.json'))?.name === PACKAGE_NAME
   })
 }
 
@@ -266,7 +287,7 @@ function removableOrphanInstall(profileDir, depKeys) {
   const nodeModules = join(profileDir, 'node_modules')
   const installed = join(nodeModules, PACKAGE_NAME)
   const stat = lstatOrUndefined(installed)
-  if (stat === undefined || !isLexicallyInside(nodeModules, installed)) return false
+  if (stat === undefined || !pathWithin(nodeModules, installed)) return false
   if (stat.isSymbolicLink()) return true
   return stat.isDirectory() && isStrictlyInside(nodeModules, installed)
     && readJson(join(installed, 'package.json'))?.name === PACKAGE_NAME
@@ -295,7 +316,7 @@ function dropDependency(profileDir, keys) {
   const skipped = []
   for (const key of keys) {
     const installed = join(nodeModules, key)
-    if (!isLexicallyInside(nodeModules, installed)) {
+    if (!pathWithin(nodeModules, installed)) {
       skipped.push(installed)
       continue
     }
@@ -446,17 +467,18 @@ function itemTopKeys(body) {
   return keys
 }
 
-/** Exclusive end index of the nested block opened at `startIndex`. */
-function nestedRange(lines, startIndex, parentIndent) {
+/** Exclusive end index of a block opened at `startIndex`. */
+function blockEndOf(lines, startIndex, { limit = lines.length, stopOnBlank = false, stop } = {}) {
   let end = startIndex + 1
-  while (end < lines.length) {
+  while (end < limit) {
     const line = lines[end]
     const trimmed = line.trim()
     if (trimmed === '' || trimmed.startsWith('#')) {
+      if (stopOnBlank) break
       end += 1
       continue
     }
-    if (/^\s*/u.exec(line)[0].length <= parentIndent) break
+    if (stop(/^\s*/u.exec(line)[0].length, trimmed)) break
     end += 1
   }
   return end
@@ -469,22 +491,9 @@ function valueAfterKey(raw) {
 
 /** Exclusive end of a block sequence that may sit at its key's own indent. */
 function sequenceBlockEnd(lines, keyIndex, parentIndent) {
-  let end = keyIndex + 1
-  while (end < lines.length) {
-    const line = lines[end]
-    const trimmed = line.trim()
-    if (trimmed === '' || trimmed.startsWith('#')) {
-      end += 1
-      continue
-    }
-    const indent = /^\s*/u.exec(line)[0].length
-    if (indent > parentIndent || (indent === parentIndent && /^-(?:\s|$)/u.test(trimmed))) {
-      end += 1
-      continue
-    }
-    break
-  }
-  return end
+  return blockEndOf(lines, keyIndex, {
+    stop: (indent, trimmed) => indent < parentIndent || (indent === parentIndent && !/^-(?:\s|$)/u.test(trimmed)),
+  })
 }
 
 function findChildIndent(lines, from, to, parentIndent) {
@@ -551,8 +560,7 @@ function parseStringList(lines, keyIndex, blockEnd, key, parentIndent) {
   const values = []
   for (let i = keyIndex + 1; i < end; i += 1) {
     const line = lines[i]
-    const trimmed = line.trim()
-    if (trimmed === '' || trimmed.startsWith('#')) continue
+    if (isTriviaLine(line)) continue
     const item = /^(\s*)-\s*(.*)$/u.exec(line)
     if (item !== null && item[1].length >= parentIndent) {
       values.push(scalarValue(item[2]))
@@ -563,24 +571,29 @@ function parseStringList(lines, keyIndex, blockEnd, key, parentIndent) {
   return values
 }
 
-function parseRowConfig(body) {
-  const info = { publicHostname: undefined, publicHostnameExpression: false, managedAccessAppId: '', managedTrustedHosts: [], notes: [] }
+function openConfigSection(body) {
   const keyIndent = itemKeyIndent(body)
-  if (keyIndent === undefined) return info
+  if (keyIndent === undefined) return undefined
   const lines = normalizeItemLines(body)
   const configIndex = lines.findIndex((line) => {
     const match = keyMatch(line)
     return match !== undefined && match.indent === keyIndent && match.key === 'config'
   })
-  if (configIndex === -1) return info
-  const configKey = keyMatch(lines[configIndex])
-  const configValue = valueAfterKey(configKey.raw)
+  if (configIndex === -1) return undefined
+  const end = blockEndOf(lines, configIndex, { stop: (indent) => indent <= keyIndent })
+  return { lines, configIndex, end, childIndent: findChildIndent(lines, configIndex + 1, end, keyIndent) }
+}
+
+function parseRowConfig(body) {
+  const info = { publicHostname: undefined, publicHostnameExpression: false, managedAccessAppId: '', managedTrustedHosts: [], notes: [] }
+  const section = openConfigSection(body)
+  if (section === undefined) return info
+  const { lines, configIndex, end, childIndent } = section
+  const configValue = valueAfterKey(keyMatch(lines[configIndex]).raw)
   if (configValue !== '') {
     if (!/^\{\s*\}$/u.test(configValue)) info.notes.push('config 使用行内写法，未解析；该行的云端资源与 trustedHosts 未自动清理')
     return info
   }
-  const end = nestedRange(lines, configIndex, keyIndent)
-  const childIndent = findChildIndent(lines, configIndex + 1, end, keyIndent)
   if (childIndent === undefined) return info
   for (let i = configIndex + 1; i < end; i += 1) {
     const match = keyMatch(lines[i])
@@ -638,17 +651,9 @@ function hostEntryKey(raw) {
 
 function rewriteConnectionTrustedHosts(body, removalKeys) {
   const result = { body, changed: false, removed: [], notes: [] }
-  const keyIndent = itemKeyIndent(body)
-  if (keyIndent === undefined) return result
-  const lines = normalizeItemLines(body)
-  const configIndex = lines.findIndex((line) => {
-    const match = keyMatch(line)
-    return match !== undefined && match.indent === keyIndent && match.key === 'config'
-  })
-  if (configIndex === -1) return result
-  const configEnd = nestedRange(lines, configIndex, keyIndent)
-  const childIndent = findChildIndent(lines, configIndex + 1, configEnd, keyIndent)
-  if (childIndent === undefined) return result
+  const section = openConfigSection(body)
+  if (section === undefined || section.childIndent === undefined) return result
+  const { lines, configIndex, end: configEnd, childIndent } = section
   const index = lines.findIndex((line, i) => {
     if (i <= configIndex || i >= configEnd) return false
     const match = keyMatch(line)
@@ -713,10 +718,7 @@ function rewriteConnectionTrustedHosts(body, removalKeys) {
  * Every other line — rows, comments, blank lines — is kept byte for byte.
  */
 export function rewriteProfilePatch(text, { legacyRemovable = true } = {}) {
-  const eol = eolOf(text)
-  const lines = text.split(/\r?\n/u)
-  const trailing = lines.at(-1) === ''
-  if (trailing) lines.pop()
+  const { eol, lines, trailing } = splitLines(text)
   const { head, items, tail } = splitPatchItems(lines)
   const result = {
     text,
@@ -794,7 +796,7 @@ export function rewriteProfilePatch(text, { legacyRemovable = true } = {}) {
   out.push(...tail)
   if (keptItems === 0 && !out.some((line) => line.trim() === '[]')) out.push('[]')
   result.changed = result.removedRows.length > 0 || result.trustedHostsRemoved.length > 0
-  if (result.changed) result.text = `${out.join(eol)}${trailing ? eol : ''}`
+  if (result.changed) result.text = joinLines(out, eol, trailing)
   return result
 }
 
@@ -813,30 +815,14 @@ function unquoteKey(raw) {
 function locateSectionBlock(lines, section) {
   const start = lines.findIndex((line) => new RegExp(`^${section}:\\s*(?:#.*)?$`, 'u').test(line))
   if (start === -1) return undefined
-  let end = start + 1
-  while (end < lines.length) {
-    const line = lines[end]
-    const trimmed = line.trim()
-    if (trimmed === '' || trimmed.startsWith('#')) {
-      end += 1
-      continue
-    }
-    if (!/^\s/u.test(line)) break
-    end += 1
-  }
+  const end = blockEndOf(lines, start, { stop: (indent) => indent === 0 })
   let entryIndent
   for (let i = start + 1; i < end; i += 1) {
-    const trimmed = lines[i].trim()
-    if (trimmed === '' || trimmed.startsWith('#')) continue
+    if (isTriviaLine(lines[i])) continue
     entryIndent = /^\s*/u.exec(lines[i])[0].length
     break
   }
   return { start, end, entryIndent }
-}
-
-/** Locate the top-level `refs:` block ranges; undefined when no block exists. */
-function locateRefsBlock(lines) {
-  return locateSectionBlock(lines, 'refs')
 }
 
 /** Records keys are `<scope>/<id>`; plain YAML scalars may contain `/` and `-`. */
@@ -851,8 +837,7 @@ function sectionEntries(lines, block, matchKey) {
   const entries = []
   for (let i = block.start + 1; i < block.end; ) {
     const line = lines[i]
-    const trimmed = line.trim()
-    if (trimmed === '' || trimmed.startsWith('#')) {
+    if (isTriviaLine(line)) {
       i += 1
       continue
     }
@@ -862,88 +847,28 @@ function sectionEntries(lines, block, matchKey) {
       i += 1
       continue
     }
-    let end = i + 1
-    while (end < block.end) {
-      const next = lines[end]
-      const nextTrimmed = next.trim()
-      if (nextTrimmed === '' || nextTrimmed.startsWith('#')) break
-      if (/^\s*/u.exec(next)[0].length <= block.entryIndent) break
-      end += 1
-    }
+    const end = blockEndOf(lines, i, {
+      limit: block.end,
+      stopOnBlank: true,
+      stop: (nextIndent) => nextIndent <= block.entryIndent,
+    })
     entries.push({ start: i, end, key: match.key })
     i = end
   }
   return entries
 }
 
-function refEntries(lines, block) {
-  return sectionEntries(lines, block, keyMatch)
-}
-
-/**
- * Remove the given reference keys from a DSH credentials document. Only the
- * matching lines are deleted; other refs, records, comments and the file's EOL
- * stay as they are. Unknown layouts leave the text untouched.
- */
-export function rewriteCredentialRefs(text, keys = CREDENTIAL_REFS) {
-  const eol = eolOf(text)
-  const lines = text.split(/\r?\n/u)
-  const trailing = lines.at(-1) === ''
-  if (trailing) lines.pop()
+function rewriteCredentialSection(text, section, matchKey, keys, { checkFlat = false } = {}) {
+  const { eol, lines, trailing } = splitLines(text)
   const result = { text, changed: false, removedKeys: [], notes: [] }
-  const block = locateRefsBlock(lines)
+  const block = locateSectionBlock(lines, section)
   if (block === undefined) {
-    const flat = lines.some((line) => keys.some((key) => new RegExp(`^${key}:`, 'u').test(line)))
-    if (flat) result.notes.push('DSH Credentials 使用旧版扁平布局，跳过自动清理')
+    if (checkFlat && lines.some((line) => keys.some((key) => new RegExp(`^${key}:`, 'u').test(line)))) {
+      result.notes.push('DSH Credentials 使用旧版扁平布局，跳过自动清理')
+    }
     return result
   }
-  const entries = refEntries(lines, block)
-  const removable = entries.filter((entry) => keys.includes(entry.key))
-  if (removable.length === 0) return result
-  const drop = new Set()
-  for (const entry of removable) {
-    result.removedKeys.push(entry.key)
-    for (let i = entry.start; i < entry.end; i += 1) drop.add(i)
-  }
-  let keptInsideRefs = false
-  for (let i = block.start + 1; i < block.end; i += 1) {
-    if (drop.has(i)) continue
-    const trimmed = lines[i].trim()
-    if (trimmed !== '' && !trimmed.startsWith('#')) {
-      keptInsideRefs = true
-      break
-    }
-  }
-  const out = []
-  for (let i = 0; i < lines.length; i += 1) {
-    if (drop.has(i)) continue
-    if (i === block.start && !keptInsideRefs) {
-      const headerComment = /^refs:\s*(#.*)$/u.exec(lines[i])
-      out.push(headerComment === null ? 'refs: {}' : `refs: {} ${headerComment[1]}`)
-      continue
-    }
-    out.push(lines[i])
-  }
-  result.changed = true
-  result.text = `${out.join(eol)}${trailing ? eol : ''}`
-  return result
-}
-
-/**
- * Remove the given record keys from the top-level `records:` block of a DSH
- * credentials document. Only the matching entries (key line plus nested
- * fields) are deleted; every other ref, record, comment and EOL stays as it is.
- */
-export function rewriteCredentialRecords(text, keys = CREDENTIAL_RECORD_KEYS) {
-  const eol = eolOf(text)
-  const lines = text.split(/\r?\n/u)
-  const trailing = lines.at(-1) === ''
-  if (trailing) lines.pop()
-  const result = { text, changed: false, removedKeys: [], notes: [] }
-  const block = locateSectionBlock(lines, 'records')
-  if (block === undefined) return result
-  const entries = sectionEntries(lines, block, recordKeyMatch)
-  const removable = entries.filter((entry) => keys.includes(entry.key))
+  const removable = sectionEntries(lines, block, matchKey).filter((entry) => keys.includes(entry.key))
   if (removable.length === 0) return result
   const drop = new Set()
   for (const entry of removable) {
@@ -952,26 +877,43 @@ export function rewriteCredentialRecords(text, keys = CREDENTIAL_RECORD_KEYS) {
   }
   let keptInside = false
   for (let i = block.start + 1; i < block.end; i += 1) {
-    if (drop.has(i)) continue
-    const trimmed = lines[i].trim()
-    if (trimmed !== '' && !trimmed.startsWith('#')) {
+    if (!drop.has(i) && !isTriviaLine(lines[i])) {
       keptInside = true
       break
     }
   }
+  const headerRe = new RegExp(`^${section}:\\s*(#.*)$`, 'u')
   const out = []
   for (let i = 0; i < lines.length; i += 1) {
     if (drop.has(i)) continue
     if (i === block.start && !keptInside) {
-      const headerComment = /^records:\s*(#.*)$/u.exec(lines[i])
-      out.push(headerComment === null ? 'records: {}' : `records: {} ${headerComment[1]}`)
+      const headerComment = headerRe.exec(lines[i])
+      out.push(headerComment === null ? `${section}: {}` : `${section}: {} ${headerComment[1]}`)
       continue
     }
     out.push(lines[i])
   }
   result.changed = true
-  result.text = `${out.join(eol)}${trailing ? eol : ''}`
+  result.text = joinLines(out, eol, trailing)
   return result
+}
+
+/**
+ * Remove the given reference keys from a DSH credentials document. Only the
+ * matching lines are deleted; other refs, records, comments and the file's EOL
+ * stay as they are. Unknown layouts leave the text untouched.
+ */
+export function rewriteCredentialRefs(text, keys = CREDENTIAL_REFS) {
+  return rewriteCredentialSection(text, 'refs', keyMatch, keys, { checkFlat: true })
+}
+
+/**
+ * Remove the given record keys from the top-level `records:` block of a DSH
+ * credentials document. Only the matching entries (key line plus nested
+ * fields) are deleted; every other ref, record, comment and EOL stays as it is.
+ */
+export function rewriteCredentialRecords(text, keys = CREDENTIAL_RECORD_KEYS) {
+  return rewriteCredentialSection(text, 'records', recordKeyMatch, keys)
 }
 
 /** Apply both ref and record cleanup to one credentials document text. */
@@ -989,9 +931,9 @@ function rewriteCredentialsDocument(text) {
 /** The stored value for one credentials ref, or '' when absent/unreadable. */
 function readCredentialRef(text, key) {
   const lines = text.split(/\r?\n/u)
-  const block = locateRefsBlock(lines)
+  const block = locateSectionBlock(lines, 'refs')
   if (block === undefined) return ''
-  for (const entry of refEntries(lines, block)) {
+  for (const entry of sectionEntries(lines, block, keyMatch)) {
     if (entry.key !== key) continue
     const match = keyMatch(lines[entry.start])
     if (match === undefined) return ''
@@ -1005,10 +947,7 @@ function readCredentialRef(text, key) {
 // --- pnpm build approvals & state files ---------------------------------------
 
 export function rewriteWorkspaceAllowBuilds(text, { legacyRemovable = true } = {}) {
-  const eol = eolOf(text)
-  const lines = text.split(/\r?\n/u)
-  const trailing = lines.at(-1) === ''
-  if (trailing) lines.pop()
+  const { eol, lines, trailing } = splitLines(text)
   const result = { text, changed: false, removedKeys: [], notes: [] }
   const out = []
   let changed = false
@@ -1024,22 +963,12 @@ export function rewriteWorkspaceAllowBuilds(text, { legacyRemovable = true } = {
       out.push(lines[i])
       continue
     }
-    let end = i + 1
-    while (end < lines.length) {
-      const trimmed = lines[end].trim()
-      if (trimmed === '' || trimmed.startsWith('#')) {
-        end += 1
-        continue
-      }
-      if (!/^\s/u.test(lines[end])) break
-      end += 1
-    }
+    const end = blockEndOf(lines, i, { stop: (indent) => indent === 0 })
     const kept = []
     const removed = []
     for (let j = i + 1; j < end; j += 1) {
       const line = lines[j]
-      const trimmed = line.trim()
-      if (trimmed === '' || trimmed.startsWith('#')) {
+      if (isTriviaLine(line)) {
         kept.push(line)
         continue
       }
@@ -1057,18 +986,18 @@ export function rewriteWorkspaceAllowBuilds(text, { legacyRemovable = true } = {
     } else {
       changed = true
       result.removedKeys.push(...removed)
-      const hasEntries = kept.some((line) => line.trim() !== '' && !line.trim().startsWith('#'))
+      const hasEntries = kept.some((line) => !isTriviaLine(line))
       if (hasEntries) out.push(lines[i], ...kept)
       else for (const line of kept) if (line.trim().startsWith('#')) out.push(line)
     }
     i = end - 1
   }
-  if (changed) result.text = `${out.join(eol)}${trailing ? eol : ''}`
+  if (changed) result.text = joinLines(out, eol, trailing)
   result.changed = changed
   return result
 }
 
-function rewriteStateDocument(text, mutate) {
+function rewriteStateDocument(text, sections, legacyRemovable) {
   const trailing = text.endsWith('\n')
   let data
   try {
@@ -1076,58 +1005,44 @@ function rewriteStateDocument(text, mutate) {
   } catch {
     return { changed: false, notes: ['状态文件无法解析，保持原样'] }
   }
-  const removed = mutate(data)
+  const removed = []
+  if (isPlainObject(data)) {
+    for (const [getMap, match] of sections) {
+      const map = getMap(data)
+      if (!isPlainObject(map)) continue
+      for (const key of Object.keys(map)) {
+        if (match(key, legacyRemovable)) {
+          delete map[key]
+          removed.push(key)
+        }
+      }
+    }
+  }
   if (removed.length === 0) return { changed: false, removed: [], removedKeys: [] }
   return { changed: true, removed, removedKeys: removed, text: `${JSON.stringify(data, undefined, 2)}${trailing ? '\n' : ''}`, notes: [] }
 }
 
+const MODULES_STATE_SECTIONS = [
+  [(data) => data.allowBuilds, ownedBuildApproval],
+  [(data) => data.hoistedLocations, ownedStateKey],
+]
+const WORKSPACE_STATE_SECTIONS = [
+  [(data) => data.settings?.allowBuilds, ownedBuildApproval],
+  [(data) => data.hoistedLocations, ownedStateKey],
+]
+
 export function rewriteModulesState(text, { legacyRemovable = true } = {}) {
-  return rewriteStateDocument(text, (data) => {
-    if (!isPlainObject(data)) return []
-    const removed = []
-    if (isPlainObject(data.allowBuilds)) {
-      for (const key of Object.keys(data.allowBuilds)) {
-        if (ownedBuildApproval(key, legacyRemovable)) {
-          delete data.allowBuilds[key]
-          removed.push(key)
-        }
-      }
-    }
-    if (isPlainObject(data.hoistedLocations)) {
-      for (const key of Object.keys(data.hoistedLocations)) {
-        if (ownedStateKey(key, legacyRemovable)) {
-          delete data.hoistedLocations[key]
-          removed.push(key)
-        }
-      }
-    }
-    return removed
-  })
+  return rewriteStateDocument(text, MODULES_STATE_SECTIONS, legacyRemovable)
 }
 
 export function rewriteWorkspaceState(text, { legacyRemovable = true } = {}) {
-  return rewriteStateDocument(text, (data) => {
-    if (!isPlainObject(data)) return []
-    const removed = []
-    if (isPlainObject(data.settings?.allowBuilds)) {
-      for (const key of Object.keys(data.settings.allowBuilds)) {
-        if (ownedBuildApproval(key, legacyRemovable)) {
-          delete data.settings.allowBuilds[key]
-          removed.push(key)
-        }
-      }
-    }
-    if (isPlainObject(data.hoistedLocations)) {
-      for (const key of Object.keys(data.hoistedLocations)) {
-        if (ownedStateKey(key, legacyRemovable)) {
-          delete data.hoistedLocations[key]
-          removed.push(key)
-        }
-      }
-    }
-    return removed
-  })
+  return rewriteStateDocument(text, WORKSPACE_STATE_SECTIONS, legacyRemovable)
 }
+
+const STATE_FILES = Object.freeze([
+  ['node_modules/.modules.yaml', rewriteModulesState],
+  ['node_modules/.pnpm-workspace-state-v1.json', rewriteWorkspaceState],
+])
 
 // --- Cloudflare token & pnpm invocation --------------------------------------
 
@@ -1183,72 +1098,41 @@ function accessAppSkippedNote(hostname, reason) {
 
 // --- plan --------------------------------------------------------------------
 
+function planYamlFile(path, label, empty, rewrite) {
+  const read = readOptionalRegularFile(path, label)
+  if (read.status === 'missing') return empty
+  if (read.status === 'skipped') return { ...empty, notes: [read.reason] }
+  return { exists: true, ...rewrite(read.text) }
+}
+
 function planProfileFiles(profileDir, dshHome, manifest, env) {
   const legacyRemovable = !packageInstalled(profileDir, manifest, LEGACY_PACKAGE_NAME)
   const emptyPatch = { exists: false, changed: false, removedRows: [], keptLegacyRows: [], hostnames: [], removalHosts: [], trustedHostsRemoved: [], notes: [] }
-  const patchPath = join(profileDir, 'cordis.patch.yml')
-  const patchStat = lstatOrUndefined(patchPath)
-  let patch
-  if (patchStat === undefined) {
-    patch = emptyPatch
-  } else if (patchStat.isSymbolicLink() || !patchStat.isFile()) {
-    patch = { ...emptyPatch, notes: ['cordis.patch.yml 不是普通文件，已跳过'] }
-  } else {
-    const patchText = readTextOrUndefined(patchPath)
-    patch = patchText === undefined
-      ? { ...emptyPatch, notes: ['cordis.patch.yml 无法读取，已跳过'] }
-      : { exists: true, ...rewriteProfilePatch(patchText, { legacyRemovable }) }
-  }
+  const patch = planYamlFile(join(profileDir, 'cordis.patch.yml'), 'cordis.patch.yml', emptyPatch, (text) => rewriteProfilePatch(text, { legacyRemovable }))
   const credentialsPath = join(dshHome, '.credentials.yaml')
-  const credentialsStat = lstatOrUndefined(credentialsPath)
   const credentials = { path: credentialsPath, exists: false, removedKeys: [], notes: [], skipped: undefined, apiToken: 'none' }
-  if (credentialsStat !== undefined) {
-    if (credentialsStat.isSymbolicLink() || !credentialsStat.isFile()) {
-      credentials.skipped = 'DSH Credentials 不是普通文件，已跳过'
-    } else if (!isStrictlyInside(dshHome, credentialsPath)) {
-      credentials.skipped = 'DSH Credentials 路径位于 DSH_HOME 之外，已跳过'
-    } else {
-      const text = readTextOrUndefined(credentialsPath)
-      if (text === undefined) {
-        credentials.skipped = 'DSH Credentials 无法读取，已跳过'
-      } else {
-        credentials.exists = true
-        const rewrite = rewriteCredentialsDocument(text)
-        credentials.removedKeys = rewrite.removedKeys
-        credentials.notes = rewrite.notes
-        if (readCredentialRef(text, API_TOKEN_REF).trim() !== '') credentials.apiToken = 'stored'
-      }
-    }
+  const credentialsRead = readOptionalRegularFile(credentialsPath, 'DSH Credentials', dshHome)
+  if (credentialsRead.status === 'skipped') {
+    credentials.skipped = credentialsRead.reason
+  } else if (credentialsRead.status === 'ok') {
+    credentials.exists = true
+    const rewrite = rewriteCredentialsDocument(credentialsRead.text)
+    credentials.removedKeys = rewrite.removedKeys
+    credentials.notes = rewrite.notes
+    if (readCredentialRef(credentialsRead.text, API_TOKEN_REF).trim() !== '') credentials.apiToken = 'stored'
   }
   if (credentials.apiToken === 'none') {
     const fromEnv = typeof env[API_TOKEN_ENV] === 'string' ? env[API_TOKEN_ENV].trim() : ''
     if (fromEnv !== '') credentials.apiToken = 'env'
   }
   const emptyWorkspace = { exists: false, changed: false, removedKeys: [], notes: [] }
-  const workspacePath = join(profileDir, 'pnpm-workspace.yaml')
-  const workspaceStat = lstatOrUndefined(workspacePath)
-  let workspace
-  if (workspaceStat === undefined) {
-    workspace = emptyWorkspace
-  } else if (workspaceStat.isSymbolicLink() || !workspaceStat.isFile()) {
-    workspace = { ...emptyWorkspace, notes: ['pnpm-workspace.yaml 不是普通文件，已跳过'] }
-  } else {
-    const workspaceText = readTextOrUndefined(workspacePath)
-    workspace = workspaceText === undefined
-      ? { ...emptyWorkspace, notes: ['pnpm-workspace.yaml 无法读取，已跳过'] }
-      : { exists: true, ...rewriteWorkspaceAllowBuilds(workspaceText, { legacyRemovable }) }
-  }
+  const workspace = planYamlFile(join(profileDir, 'pnpm-workspace.yaml'), 'pnpm-workspace.yaml', emptyWorkspace, (text) => rewriteWorkspaceAllowBuilds(text, { legacyRemovable }))
   const stateFiles = []
-  for (const [name, rewrite] of [
-    ['node_modules/.modules.yaml', rewriteModulesState],
-    ['node_modules/.pnpm-workspace-state-v1.json', rewriteWorkspaceState],
-  ]) {
+  for (const [name, rewrite] of STATE_FILES) {
     const path = join(profileDir, name)
-    const stat = lstatOrUndefined(path)
-    if (stat === undefined || stat.isSymbolicLink() || !stat.isFile()) continue
-    const text = readTextOrUndefined(path)
-    if (text === undefined) continue
-    const result = rewrite(text, { legacyRemovable })
+    const read = readOptionalRegularFile(path, name)
+    if (read.status !== 'ok') continue
+    const result = rewrite(read.text, { legacyRemovable })
     if (result.changed) stateFiles.push({ path, keys: result.removedKeys ?? result.removed ?? [] })
   }
   return { patch, credentials, workspace, stateFiles, legacyRemovable }
@@ -1302,13 +1186,10 @@ export function planUninstall(options = {}) {
 function credentialCleanup(credentialsPath, dshHome) {
   const lockPath = `${credentialsPath}.lock`
   const outcome = withFileLockSync(lockPath, () => {
-    const stat = lstatOrUndefined(credentialsPath)
-    if (stat === undefined) return { changed: false, removedKeys: [], notes: [] }
-    if (stat.isSymbolicLink() || !stat.isFile()) return { changed: false, removedKeys: [], notes: [], skipped: 'DSH Credentials 不是普通文件，已跳过' }
-    if (!isStrictlyInside(dshHome, credentialsPath)) return { changed: false, removedKeys: [], notes: [], skipped: 'DSH Credentials 路径位于 DSH_HOME 之外，已跳过' }
-    const text = readTextOrUndefined(credentialsPath)
-    if (text === undefined) return { changed: false, removedKeys: [], notes: [], skipped: 'DSH Credentials 无法读取，已跳过' }
-    const result = rewriteCredentialsDocument(text)
+    const read = readOptionalRegularFile(credentialsPath, 'DSH Credentials', dshHome)
+    if (read.status === 'missing') return { changed: false, removedKeys: [], notes: [] }
+    if (read.status === 'skipped') return { changed: false, removedKeys: [], notes: [], skipped: read.reason }
+    const result = rewriteCredentialsDocument(read.text)
     if (result.changed) writeFileAtomicSync(credentialsPath, result.text)
     return result
   })
@@ -1482,10 +1363,7 @@ export async function applyUninstall(options = {}) {
     // 6. pnpm state files after `pnpm remove` refreshed them (best effort; DSH
     // ships pnpm 11 whose `.modules.yaml`/workspace state are JSON documents —
     // an older YAML layout is left untouched with a note).
-    for (const [name, rewrite] of [
-      ['node_modules/.modules.yaml', rewriteModulesState],
-      ['node_modules/.pnpm-workspace-state-v1.json', rewriteWorkspaceState],
-    ]) {
+    for (const [name, rewrite] of STATE_FILES) {
       const path = join(plan.profileDir, name)
       if (lstatOrUndefined(path) === undefined) continue
       const edited = editLocalFile(path, (text) => rewrite(text, { legacyRemovable }), name)

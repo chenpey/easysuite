@@ -48,10 +48,6 @@ function truncateText(text, max) {
   return value.length > max ? `${value.slice(0, max - 1)}…` : value
 }
 
-export function profilePackageFile(profileDir) {
-  return join(profileDir, 'node_modules', PACKAGE_NAME, 'package.json')
-}
-
 /** Installed version of any package in the profile; '' when unreadable. */
 export function readInstalledPackageVersion(profileDir, name) {
   try {
